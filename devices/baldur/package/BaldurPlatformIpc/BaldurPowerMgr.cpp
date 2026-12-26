@@ -15,6 +15,9 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #ifdef KERNEL
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -36,6 +39,7 @@ int native_ufs_part_find_ab(const char *baseName, uint32_t *lun, uint64_t *first
 char native_ufs_active_slot_suffix(void) __attribute__((weak_import));
 int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
     __attribute__((weak_import));
+extern void (*baldur_demand_sleep_hook)(uint32_t) __attribute__((weak_import));
 }
 
 volatile uint32_t baldur_rpmh_drv2_owner    = 0U;
@@ -132,6 +136,10 @@ static IOLock  *gSpmiLock = nullptr;
 static IOLock  *gSmmuLock = nullptr;
 static IOLock  *gTlmmLock = nullptr;
 static IOLock  *gUfsLock  = nullptr;
+static IOLock  *gSleepReqLock = nullptr;
+static volatile uint64_t gSleepReqPacked = 0ULL;
+static volatile uint64_t gSleepReqLastAbs = 0ULL;
+static volatile uint32_t gSleepReqLastFlags = 0U;
 static char     gBootResetReason[256] = {};
 static uint32_t gBootResetLogged = 0U;
 static uint32_t gRscTimeoutCount = 0U;
@@ -1143,6 +1151,109 @@ c4_mask_ctl SYSCTL_HANDLER_ARGS
 	return (e || !req->newptr) ? e : baldur_c4_mask_set(v);
 }
 
+static int
+c4_auto_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+
+	int v = baldur_c4_auto_get();
+
+	if (req->newptr && req->newlen != sizeof(v))
+		return EINVAL;
+
+	int e = sysctl_handle_int(oidp, &v, 0, req);
+
+	return (e || !req->newptr) ? e : baldur_c4_auto_set(v);
+}
+
+static int
+poweroff_ready_read SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int v = baldur_poweroff_ready() ? 1 : 0;
+	return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+extern "C" void
+baldur_request_display_sleep(bool lock_screen)
+{
+	IOLock *l = getAtomicLock(&gSleepReqLock);
+	if (!l) return;
+	const uint32_t flags = lock_screen ? BALDUR_SLEEP_REQ_LOCK : BALDUR_SLEEP_REQ_MENU;
+	uint64_t nowAbs = mach_absolute_time();
+	uint64_t debAbs = 0ULL;
+	nanoseconds_to_absolutetime(300ULL * NSEC_PER_MSEC, &debAbs);
+	IOLockLock(l);
+	const uint64_t prevAbs = __atomic_load_n(&gSleepReqLastAbs, __ATOMIC_RELAXED);
+	const uint32_t prevFlags = __atomic_load_n(&gSleepReqLastFlags, __ATOMIC_RELAXED);
+	if (prevAbs && nowAbs >= prevAbs && (nowAbs - prevAbs) < debAbs && prevFlags == flags) {
+		IOLockUnlock(l);
+		return;
+	}
+	const uint64_t cur = __atomic_load_n(&gSleepReqPacked, __ATOMIC_RELAXED);
+	const uint64_t nextSeq = (cur >> 8) + 1ULL;
+	const uint64_t packed = (nextSeq << 8) | (uint64_t)(flags & 0xFFU);
+	__atomic_store_n(&gSleepReqLastAbs, nowAbs, __ATOMIC_RELAXED);
+	__atomic_store_n(&gSleepReqLastFlags, flags, __ATOMIC_RELAXED);
+	__atomic_store_n(&gSleepReqPacked, packed, __ATOMIC_RELEASE);
+	IOLockWakeup(l, (void *)&gSleepReqPacked, false);
+	IOLockUnlock(l);
+	baldur_boot_log("BALDUR-PM: display sleep request seq=%llu flags=0x%x\n",
+	                (unsigned long long)nextSeq, (unsigned)flags);
+}
+
+extern "C" void
+baldur_on_demand_sleep_request(uint32_t reason)
+{
+	(void)reason;
+	baldur_request_display_sleep(false);
+}
+
+static int
+sleep_req_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	uint64_t v = __atomic_load_n(&gSleepReqPacked, __ATOMIC_ACQUIRE);
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+static int
+sleep_wait_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	IOLock *l = getAtomicLock(&gSleepReqLock);
+	if (!l) return ENOMEM;
+	uint64_t cur = __atomic_load_n(&gSleepReqPacked, __ATOMIC_ACQUIRE);
+	if (!req->newptr) {
+		/* Non-blocking read for `sysctl -a` / `sysctl hw`. Only callers passing
+		 * `seen` via newptr (e.g. baldur-powerd) block for the next sleep event. */
+		return SYSCTL_OUT(req, &cur, sizeof(cur));
+	}
+	uint64_t seen = cur;
+	if (req->newlen != sizeof(seen)) return EINVAL;
+	int err = SYSCTL_IN(req, &seen, sizeof(seen));
+	if (err) return err;
+	cur = __atomic_load_n(&gSleepReqPacked, __ATOMIC_ACQUIRE);
+	if (cur == seen) {
+		uint64_t dl = 0ULL;
+		clock_interval_to_deadline(30000U, NSEC_PER_MSEC, &dl);
+		IOLockLock(l);
+		cur = __atomic_load_n(&gSleepReqPacked, __ATOMIC_ACQUIRE);
+		int wr = THREAD_AWAKENED;
+		if (cur == seen) {
+			wr = IOLockSleepDeadline(l, (void *)&gSleepReqPacked, dl, THREAD_INTERRUPTIBLE);
+			cur = __atomic_load_n(&gSleepReqPacked, __ATOMIC_ACQUIRE);
+		}
+		IOLockUnlock(l);
+		if (wr == THREAD_INTERRUPTED && cur == seen) {
+			return EINTR;
+		}
+	}
+	return SYSCTL_OUT(req, &cur, sizeof(cur));
+}
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cf_diag_read, "A",
@@ -1153,10 +1264,30 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_psci_c4,
     NULL, 0, c4_ctl, "I",
     "0 WFI, 1 eligible per-core retention");
 
+SYSCTL_PROC(_hw, OID_AUTO, baldur_psci_c4_auto,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, c4_auto_ctl, "I",
+    "0 manual C4, 1 auto-enable C4 on screen-off or Low Power Mode");
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_psci_c4_mask,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, c4_mask_ctl, "IU",
     "Eligible logical CPU bitmask for per-core C4 retention (writable when C4=0)");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_poweroff_ready,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, poweroff_ready_read, "I",
+    "1 when PSCI SYSTEM_OFF (0x84000008) is installed for soft poweroff");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_req,
+    CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_req_read, "Q",
+    "Latest display sleep/lock request ((seq << 8) | flags)");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_wait,
+    CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_wait_ctl, "Q",
+    "Blocking wait for next display sleep/lock request (input=last seen, output=latest)");
 #endif
 
 extern "C" size_t
@@ -1179,6 +1310,12 @@ baldur_platform_ipc_start(void)
 	(void)getAtomicLock(&gSmmuLock);
 	(void)getAtomicLock(&gTlmmLock);
 	(void)getAtomicLock(&gUfsLock);
+#ifdef KERNEL
+	(void)getAtomicLock(&gSleepReqLock);
+	if (&baldur_demand_sleep_hook != nullptr) {
+		__atomic_store_n(&baldur_demand_sleep_hook, &baldur_on_demand_sleep_request, __ATOMIC_RELEASE);
+	}
+#endif
 	baldur_boot_log("BALDUR-IPC: SM8850P platform core online\n");
 	baldur_log_boot_reset_reason_once();
 	baldur_cpufreq_schedule_start();

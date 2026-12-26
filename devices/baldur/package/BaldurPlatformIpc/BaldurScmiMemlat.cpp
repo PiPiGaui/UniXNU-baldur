@@ -209,6 +209,10 @@ static void initML(thread_call_param_t,
 extern "C" void baldur_memlat_hint(int up)
 {
 	if (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) != 2 || !voteML) return;
+	if (up && (((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) ||
+	           baldur_power_mode_get() == 1)) {
+		up = 0;
+	}
 	uint64_t end = 0;
 	if (up) clock_interval_to_deadline(1500, NSEC_PER_MSEC, &end);
 	const uint64_t prev = __atomic_exchange_n(&untilML, end, __ATOMIC_ACQ_REL);

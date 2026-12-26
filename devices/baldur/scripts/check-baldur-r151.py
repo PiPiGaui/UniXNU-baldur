@@ -258,7 +258,48 @@ int main(void) {
         assert(!g.batt_small_unlocked && out[0] == expected_cap);
     }
 
-    puts("PASS CPUFREQ Joint DVFS + R161 AC/Battery dual-profile (Prime-first, small cap, FPS unlock, thermal wall, legacy)");
+    /* 6. R170 Low Power Mode (WUJI_THERM_LOW_POWER): 50% Perf / 65% Prime caps, 75% saturated unlock, no peak burst, faster step-down */
+    {
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.joint_policy = WUJI_CPU_JOINT_MASK;
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        const uint32_t lpm_flags = WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_LOW_POWER | WUJI_THERM_DISP_ACTIVE;
+        const uint32_t lpm_d0 = (g.max_idx[0] * 50U) / 100U;
+        const uint32_t lpm_d0_sat = (g.max_idx[0] * 75U) / 100U;
+        const uint32_t lpm_d1 = (g.max_idx[1] * 65U) / 100U;
+
+        /* 6a. High load + touch event: peak_until_ms stays 0, Perf <= 50%, Prime <= 65% */
+        uint16_t busy_lpm[2] = {950, 800};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10000, 1, 10, 500, lpm_flags, busy_lpm, out);
+        assert(g.peak_until_ms[0] == 0ULL && g.peak_until_ms[1] == 0ULL);
+        assert(g.batt_small_unlocked == 0U);
+        assert(out[0] == lpm_d0 && out[1] == lpm_d1);
+
+        /* 6b. Prime saturated (>= 900) + DISP_ACTIVE -> unlocks Perf to 75% (not 100%), Prime still <= 65% */
+        uint16_t busy_sat[2] = {950, 920};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10020, 1, 10, 500, lpm_flags, busy_sat, out);
+        assert(g.batt_small_unlocked == 1U);
+        assert(out[0] == lpm_d0_sat && out[1] == lpm_d1);
+
+        /* 6c. Faster step-down (50 ms cadence, step=4 when busy < 350) */
+        g.cur_idx[0] = lpm_d0; g.cur_idx[1] = lpm_d1;
+        g.last_step_down_ms = 10020ULL;
+        g.batt_unlock_until_ms = 0ULL;
+        uint16_t busy_cool[2] = {100, 100};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10070, 1, 10, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_LOW_POWER, busy_cool, out);
+        assert(out[0] == (lpm_d0 > 4U ? lpm_d0 - 4U : 0U));
+        assert(out[1] == (lpm_d1 > 4U ? lpm_d1 - 4U : 0U));
+
+        /* 6d. Thermal Tier 2 (42% Prime) & Tier 3 (OPP0 on battery) strictly override LPM caps */
+        g.dom_temp_dc[0] = 1155; g.dom_temp_dc[1] = 1155;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10100, 1, 10, 1155, lpm_flags, busy_sat, out);
+        assert(g.therm_tier == 2U && out[1] <= (g.max_idx[1] * 42U) / 100U);
+        g.dom_temp_dc[0] = 1205; g.dom_temp_dc[1] = 1205;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10150, 1, 10, 1205, lpm_flags, busy_sat, out);
+        assert(g.therm_tier == 3U && out[0] == 0U && out[1] == 0U);
+    }
+
+    puts("PASS CPUFREQ Joint DVFS + R161 AC/Battery + R170 Low Power Mode (50%/65% caps, 75% sat-unlock, thermal wall)");
     return 0;
 }
 """

@@ -24,3 +24,4 @@
 0020-baldur-builtin-boot-args.patch
 0021-baldur-c4.patch
 0022-baldur-edge-default-prime.patch
+0023-baldur-demand-sleep-hook.patch

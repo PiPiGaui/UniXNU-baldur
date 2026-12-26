@@ -1086,13 +1086,13 @@ int baldur_hid_publish_buttons(uint32_t mask)
     rpt[0] = 2u;
     rpt[1] = (uint8_t)(mask & 0x0Fu);
     int rc = dispatchReport(gBtnDev, rpt, sizeof(rpt), 0ULL);
-    if (rc == 0 && mask != 0u) {
+    if (rc == 0 && (mask & ~BALDUR_BTN_POWER) != 0u) {
         baldur_hid_tickle_user_activity("baldur button");
     }
     return rc;
 }
 
-int baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage)
+int baldur_hid_publish_key_report_ex(uint8_t modifiers, uint8_t usage, bool tickle)
 {
     if (!gKbdDev || !gKbdLock) return -19;
     if (usage > 0x65u) return -22;
@@ -1103,10 +1103,15 @@ int baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage)
     IOLockLock(gKbdLock);
     int rc = dispatchReport(gKbdDev, rpt, sizeof(rpt), mach_absolute_time());
     IOLockUnlock(gKbdLock);
-    if (rc == 0 && (modifiers != 0u || usage != 0u)) {
+    if (tickle && rc == 0 && (modifiers != 0u || usage != 0u)) {
         baldur_hid_tickle_user_activity("baldur vkb");
     }
     return rc;
+}
+
+int baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage)
+{
+    return baldur_hid_publish_key_report_ex(modifiers, usage, true);
 }
 
 int baldur_hid_publish_media_report(uint16_t usage)

@@ -526,6 +526,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	const uint32_t mode = __atomic_load_n(&g->mode, __ATOMIC_ACQUIRE);
 	const bool adaptive = mode == 3U && !g->legacy_boost;
 	const bool on_battery = (thermal_flags & WUJI_THERM_ON_BATTERY) != 0U;
+	const bool low_power  = (thermal_flags & WUJI_THERM_LOW_POWER) != 0U;
 	const bool legacy_prof = (thermal_flags & WUJI_THERM_PROFILE_LEGACY) != 0U;
 	g->eff_power_mode = legacy_prof ? WUJI_SCHED_PROFILE_LEGACY
 	    : (on_battery ? WUJI_SCHED_PROFILE_BATTERY : WUJI_SCHED_PROFILE_AC);
@@ -676,6 +677,11 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (!on_battery || legacy_prof || screen_off || tier != 0U ||
 	    !measured || cpu_temp_dc >= tier1_clear_dc) {
 		g->batt_unlock_until_ms = 0ULL;
+	} else if (low_power) {
+		/* Low Power Mode: only raise small cluster cap (to 75%) when Prime is truly saturated. */
+		if (prime_busy_in >= 900U && (disp_active || touch_active)) {
+			g->batt_unlock_until_ms = now_ms + 150ULL;
+		}
 	} else if (gpu_heavy ||
 	           (prime_busy_in >= 650U && (disp_active || ext_active || touch_active || gpu_active)) ||
 	           prime_busy_in >= 850U) {
@@ -697,7 +703,8 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (batt_cap_pct < WUJI_BATT_SMALL_CAP_MIN_PCT) batt_cap_pct = WUJI_BATT_SMALL_CAP_MIN_PCT;
 	if (batt_cap_pct > WUJI_BATT_SMALL_CAP_MAX_PCT) batt_cap_pct = WUJI_BATT_SMALL_CAP_MAX_PCT;
 
-	const uint64_t step_down_ms = (adaptive && (touch_active || disp_active || ext_active)) ? 100ULL : 60ULL;
+	const uint64_t step_down_ms = (low_power && !legacy_prof) ? 50ULL
+	    : ((adaptive && (touch_active || disp_active || ext_active)) ? 100ULL : 60ULL);
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + step_down_ms);
 	bool any_step_down = false;
 
@@ -732,32 +739,38 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			 * - Battery (on_battery && !legacy): Prime stays frame-rate-first, Small capped
 			 *   (default 65%) with automatic 100% FPS-first unlock under Prime/frame pressure.
 			 * - Legacy (legacy_prof): exact R160 floors/thresholds for A/B rollback. */
-			const bool ac_aggr = !legacy_prof && !on_battery;
+			const bool lpm = low_power && !legacy_prof;
+			const bool ac_aggr = !legacy_prof && !on_battery && !lpm;
 			const bool batt_small = !legacy_prof && on_battery && d == 0U && !batt_small_unlocked;
 			const bool batt_prime = !legacy_prof && on_battery && d == 1U;
 			uint32_t inter_floor = 0U;
 			if (gpu_heavy) {
-				const uint32_t p = ac_aggr ? (d == 0U ? 85U : 90U)
-				    : (batt_small ? 70U : (batt_prime ? 88U : (d == 0U ? 80U : 85U)));
+				const uint32_t p = lpm ? (d == 0U ? 42U : 55U)
+				    : (ac_aggr ? (d == 0U ? 85U : 90U)
+				       : (batt_small ? 70U : (batt_prime ? 88U : (d == 0U ? 80U : 85U))));
 				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 75U) / 100U) : ((top * 80U) / 100U));
 			} else if (touch_active) {
-				const uint32_t p = ac_aggr ? (d == 0U ? 70U : 80U)
-				    : (batt_small ? 50U : (batt_prime ? 78U : (d == 0U ? 65U : 75U)));
+				const uint32_t p = lpm ? (d == 0U ? 38U : 50U)
+				    : (ac_aggr ? (d == 0U ? 70U : 80U)
+				       : (batt_small ? 50U : (batt_prime ? 78U : (d == 0U ? 65U : 75U))));
 				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 65U) / 100U));
 			} else if (gpu_active) {
-				const uint32_t p = ac_aggr ? (d == 0U ? 55U : 65U)
-				    : (batt_small ? 40U : (batt_prime ? 62U : (d == 0U ? 50U : 60U)));
+				const uint32_t p = lpm ? (d == 0U ? 30U : 40U)
+				    : (ac_aggr ? (d == 0U ? 55U : 65U)
+				       : (batt_small ? 40U : (batt_prime ? 62U : (d == 0U ? 50U : 60U))));
 				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 40U) / 100U) : ((top * 48U) / 100U));
 			}
 			if ((disp_active || ext_active) && dtier <= 1U &&
 			    (busy >= WUJI_CPUFREQ_BUSY_MIN_PM || touch_active)) {
-				const uint32_t ep = ac_aggr ? (d == 0U ? 75U : 78U)
-				    : (batt_small ? 58U : (batt_prime ? 75U : (d == 0U ? 72U : 70U)));
-				const uint32_t dp = ac_aggr ? (d == 0U ? 65U : 68U)
-				    : (batt_small ? 50U : (batt_prime ? 65U : (d == 0U ? 62U : 60U)));
+				const uint32_t ep = lpm ? (d == 0U ? 45U : 55U)
+				    : (ac_aggr ? (d == 0U ? 75U : 78U)
+				       : (batt_small ? 58U : (batt_prime ? 75U : (d == 0U ? 72U : 70U))));
+				const uint32_t dp = lpm ? (d == 0U ? 40U : 48U)
+				    : (ac_aggr ? (d == 0U ? 65U : 68U)
+				       : (batt_small ? 50U : (batt_prime ? 65U : (d == 0U ? 62U : 60U))));
 				const uint32_t disp_floor = ext_active
 				    ? (adaptive ? ((top * ep) / 100U)
 				                : ((d == 0U) ? ((top * 65U) / 100U) : ((top * 60U) / 100U)))
@@ -786,27 +799,35 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			}
 
 			if (adaptive) {
-				const uint64_t launch_ms = ac_aggr ? 160ULL : (batt_prime ? 140ULL : 120ULL);
-				const uint64_t bridge_ms = ac_aggr ? 80ULL : 64ULL;
-				if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
-					g->peak_until_ms[d] = now_ms + launch_ms;
-				} else if ((touch_active || gpu_heavy || disp_active || ext_active) &&
-				           busy >= 450U && g->peak_until_ms[d] < now_ms + bridge_ms) {
-					g->peak_until_ms[d] = now_ms + bridge_ms;
+				if (lpm) {
+					g->peak_until_ms[d] = 0ULL;
+				} else {
+					const uint64_t launch_ms = ac_aggr ? 160ULL : (batt_prime ? 140ULL : 120ULL);
+					const uint64_t bridge_ms = ac_aggr ? 80ULL : 64ULL;
+					if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
+						g->peak_until_ms[d] = now_ms + launch_ms;
+					} else if ((touch_active || gpu_heavy || disp_active || ext_active) &&
+					           busy >= 450U && g->peak_until_ms[d] < now_ms + bridge_ms) {
+						g->peak_until_ms[d] = now_ms + bridge_ms;
+					}
 				}
-				const uint32_t hi_busy = (dtier == 0U)
-				    ? (ac_aggr ? (d == 0U ? 550U : 500U)
-				       : (batt_small ? 700U : (batt_prime ? 550U : 600U)))
-				    : 700U;
+				const uint32_t hi_busy = lpm ? 850U
+				    : ((dtier == 0U)
+				        ? (ac_aggr ? (d == 0U ? 550U : 500U)
+				           : (batt_small ? 700U : (batt_prime ? 550U : 600U)))
+				        : 700U);
 				if (busy >= hi_busy || now_ms < g->peak_until_ms[d]) {
 					demand = top;
 				} else if (busy < 500U && inter_floor) {
 					/* Ramp the interactive floor between 15% and 50% busy. */
-					uint32_t low = top * (d == 0U ? (batt_small ? 32U : 45U) : (ac_aggr ? 45U : 38U)) / 100U;
+					uint32_t low = top * (lpm ? (d == 0U ? 20U : 28U)
+					    : (d == 0U ? (batt_small ? 32U : 45U) : (ac_aggr ? 45U : 38U))) / 100U;
 					if ((disp_active || ext_active) && dtier <= 1U && busy >= WUJI_CPUFREQ_BUSY_MIN_PM) {
 						low = ext_active
-						    ? (top * (d == 0U ? (batt_small ? 48U : 65U) : (ac_aggr ? 65U : 58U)) / 100U)
-						    : (top * (d == 0U ? (batt_small ? 40U : 58U) : (ac_aggr ? 58U : 52U)) / 100U);
+						    ? (top * (lpm ? (d == 0U ? 30U : 38U)
+						        : (d == 0U ? (batt_small ? 48U : 65U) : (ac_aggr ? 65U : 58U))) / 100U)
+						    : (top * (lpm ? (d == 0U ? 26U : 34U)
+						        : (d == 0U ? (batt_small ? 40U : 58U) : (ac_aggr ? 58U : 52U))) / 100U);
 					}
 					const uint32_t load = busy > WUJI_CPUFREQ_BUSY_MIN_PM ? busy - WUJI_CPUFREQ_BUSY_MIN_PM : 0U;
 					if (inter_floor > low)
@@ -836,7 +857,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				want = target_floor;
 			} else if (can_step_down) {
 				uint32_t step = (busy < 250U && !touch_active && !gpu_active) ? 3U : 2U;
-				if (adaptive && busy < WUJI_CPUFREQ_BUSY_MIN_PM) step = 4U;
+				if (adaptive && (busy < WUJI_CPUFREQ_BUSY_MIN_PM || (lpm && busy < 350U))) step = 4U;
 				want = (cur > target_floor + step) ? (cur - step) : target_floor;
 				any_step_down = true;
 			} else {
@@ -849,6 +870,13 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		if (mode >= 2U && d == 0U && on_battery && !legacy_prof && !batt_small_unlocked) {
 			uint32_t scap = (top * batt_cap_pct) / 100U;
 			if (want > scap) want = scap;
+		}
+
+		/* Low Power Mode hard caps: 50% Perf (75% if Prime saturated) / 65% Prime. */
+		if (mode >= 2U && !screen_off && low_power && !legacy_prof) {
+			const uint32_t lpm_pct = (d == 0U) ? (batt_small_unlocked ? 75U : 50U) : 65U;
+			uint32_t lpm_cap = (top * lpm_pct) / 100U;
+			if (want > lpm_cap) want = lpm_cap;
 		}
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
@@ -1021,6 +1049,17 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_edge_fixpri, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 enum { BALDUR_PM_AUTO = 0, BALDUR_PM_LOW = 1, BALDUR_PM_HIGH = 2 };
 static int g_baldur_power_mode = BALDUR_PM_AUTO;
 
+extern volatile uint32_t baldur_screen_state __attribute__((weak_import));
+extern void baldur_c4_auto_update(bool asleep, bool low_power) __attribute__((weak_import));
+extern void baldur_memlat_hint(int up) __attribute__((weak_import));
+extern void baldur_a840_display_power_notify(void) __attribute__((weak_import));
+
+int
+baldur_power_mode_get(void)
+{
+	return __atomic_load_n(&g_baldur_power_mode, __ATOMIC_ACQUIRE);
+}
+
 static int
 baldur_power_mode_ctrl SYSCTL_HANDLER_ARGS
 {
@@ -1030,8 +1069,14 @@ baldur_power_mode_ctrl SYSCTL_HANDLER_ARGS
 	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
 	if (err || !changed) return err;
 	if (v < BALDUR_PM_AUTO || v > BALDUR_PM_HIGH) return EINVAL;
-	if (__atomic_exchange_n(&g_baldur_power_mode, v, __ATOMIC_ACQ_REL) != v)
+	if (__atomic_exchange_n(&g_baldur_power_mode, v, __ATOMIC_ACQ_REL) != v) {
 		baldur_cpufreq_wake_now();
+		const bool asleep = (&baldur_screen_state != NULL) &&
+		    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+		if (baldur_c4_auto_update) baldur_c4_auto_update(asleep, v == BALDUR_PM_LOW);
+		if (v == BALDUR_PM_LOW && baldur_memlat_hint) baldur_memlat_hint(0);
+		if (baldur_a840_display_power_notify) baldur_a840_display_power_notify();
+	}
 	return 0;
 }
 

@@ -123,6 +123,7 @@ struct BaldurDpuState {
 	uint32_t  liveVtotal = BALDUR_PANEL_VTOTAL_120HZ;
 	uint32_t  baseHz = 120U;
 	uint32_t  liveHz = 120U;
+	uint32_t  preSleepHz = 0U;
 	/* R165: Read-only ABL timing snapshot + fixed-clock dfps_custom state */
 	IOLock   *dfpsLock = nullptr;
 	thread_call_t dfpsWatchCall = nullptr;
@@ -2063,6 +2064,9 @@ baldur_dpu_refresh_set_ex(uint32_t target_hz, bool notify_gop)
 
 	gDpu.liveVtotal = plan.vtotal;
 	__atomic_store_n(&gDpu.liveHz, target_hz, __ATOMIC_RELEASE);
+	if (notify_gop) {
+		__atomic_store_n(&gDpu.preSleepHz, 0U, __ATOMIC_RELEASE);
+	}
 	gDpu.dfpsTargetHz = target_hz;
 	gDpu.dfpsSwitches++;
 
@@ -3135,11 +3139,54 @@ extern "C" void baldur_dp_display_power(void) __attribute__((weak_import));
 extern "C" void baldur_pacing_wake_standby(void) __attribute__((weak_import));
 extern "C" void baldur_a840_display_power_notify(void) __attribute__((weak_import));
 extern "C" void wuji_bt_display_power_notify(bool off) __attribute__((weak_import));
+extern "C" void baldur_memlat_hint(int up) __attribute__((weak_import));
+
+static bool
+sleepDfpsEnabled(void)
+{
+	static int cached = -1;
+	if (cached < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("baldur-sleep-dfps", &v, sizeof(v));
+		cached = v != 0 ? 1 : 0;
+	}
+	return cached != 0;
+}
 
 extern "C" void
 sheng_display_standby_notify(bool off)
 {
 	const uint32_t slp = off ? 1U : 0U;
+	const bool wasAsleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+	bool blHandled = false;
+
+	/* Before entering sleep: blank backlight immediately, then drop DPU scanout
+	 * from 165/144/120/90 Hz down to 60 Hz while MDSS clocks are still awake.
+	 * Keep notify_gop=false so WindowServer's CoreGraphics mode stays untouched. */
+	if (off && !wasAsleep) {
+		(void)baldur_backlight_power(false);
+		blHandled = true;
+		if (sleepDfpsEnabled() && baldur_dpu_dfps_ready() && panelAwake() && mdssClocksAlive()) {
+			const uint32_t curHz = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+			if (curHz > 60U) {
+				if (baldur_dpu_refresh_set_ex(60U, false) == 0) {
+					__atomic_store_n(&gDpu.preSleepHz, curHz, __ATOMIC_RELEASE);
+					/* Cancel the 500 ms DFPS watchdog so it does not wake a core in sleep. */
+					if (gDpu.dfpsLock) {
+						IOLockLock(gDpu.dfpsLock);
+						gDpu.dfpsWatchActive = false;
+						if (gDpu.dfpsWatchCall) {
+							(void)thread_call_cancel(gDpu.dfpsWatchCall);
+						}
+						snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "sleep-60(from=%u)", curHz);
+						IOLockUnlock(gDpu.dfpsLock);
+						setDfpsWatchIrq(false);
+					}
+				}
+			}
+		}
+	}
+
 	uint32_t prior = slp;
 	IOLock *lock = gIrq.lock;
 	if (lock) {
@@ -3173,11 +3220,31 @@ sheng_display_standby_notify(bool off)
 		if (baldur_pacing_wake_standby) {
 			baldur_pacing_wake_standby();
 		}
+		if (baldur_memlat_hint) {
+			baldur_memlat_hint(0);
+		}
+		baldur_cpufreq_wake_now();
 	} else {
+		/* Restore pre-sleep scanout Hz before unblanking backlight so wake is glitch-free. */
+		if (prior != slp) {
+			const bool inLowPower = baldur_power_mode_get() == 1;
+			if (!inLowPower) {
+				const uint32_t restoreHz = __atomic_exchange_n(&gDpu.preSleepHz, 0U, __ATOMIC_ACQ_REL);
+				if (restoreHz > 60U && sleepDfpsEnabled() &&
+				    baldur_dpu_dfps_ready() && __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE) == 60U) {
+					(void)baldur_dpu_refresh_set_ex(restoreHz, false);
+				}
+			}
+			(void)baldur_backlight_power(true);
+			blHandled = true;
+		}
 		baldur_cpufreq_wake_now();
 	}
 	if (prior != slp) {
-		(void)baldur_backlight_power(!off);
+		if (!blHandled) {
+			(void)baldur_backlight_power(!off);
+		}
+		baldur_c4_auto_update(off, baldur_power_mode_get() == 1);
 		if (baldur_a840_display_power_notify) baldur_a840_display_power_notify();
 		// The connector owns a separate lock. Drop the IRQ lock before notifying it.
 		if (baldur_dp_display_power) baldur_dp_display_power();
@@ -3188,10 +3255,9 @@ sheng_display_standby_notify(bool off)
 extern "C" bool
 sheng_display_standby_wait_awake(void)
 {
-	if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) != 0U) {
-		sheng_display_standby_notify(false);
-	}
-	return true;
+	/* Never force-wake the panel from a stale swap while sleeping (Wave64 #58 P0).
+	 * Only explicit native_legacy_power_transition(true) wakes the panel. */
+	return __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) == 0U;
 }
 
 /* ---- Shared MDSS GIC SPI 83 demux for External DisplayPort 0 (INTF_0) ---- */

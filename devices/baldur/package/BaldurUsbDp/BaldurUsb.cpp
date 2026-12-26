@@ -229,7 +229,10 @@ class BaldurUsbNub : public IOService {
 		if (fast) {
 			const uint64_t last = __atomic_load_n(&n->lastActiveNs_, __ATOMIC_RELAXED);
 			const bool hot = pending || now <= last || (now - last) < 25000000ULL;
-			const uint32_t nextUs = (!running || !portConn) ? 100000U : (hot ? 500U : 1000U);
+			const bool asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+			const bool quietSleep = asleep && !pending && now > last && (now - last) >= 250000000ULL;
+			const uint32_t nextUs = (!running || !portConn) ? 100000U
+			    : (hot ? 500U : (quietSleep ? 25000U : 1000U));
 			n->rearmUs(nextUs, reinterpret_cast<uintptr_t>(stamp));
 		} else {
 			n->armPoll(n->computePollDelayMs(now));

@@ -114,6 +114,7 @@ int  baldur_hid_publish_touch_ex(const struct baldur_touch_frame *frame, uint64_
 int  baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs);
 int  baldur_hid_publish_buttons(uint32_t mask);
 int  baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage);
+int  baldur_hid_publish_key_report_ex(uint8_t modifiers, uint8_t usage, bool tickle);
 int  baldur_hid_publish_media_report(uint16_t usage);
 void baldur_hid_release_all_keys(void);
 void baldur_hid_get_last_tap(struct baldur_touch_tap *out);

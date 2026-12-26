@@ -164,14 +164,25 @@ void   baldur_cpufreq_wake_now(void);
 void   baldur_cpufreq_set_mode(uint32_t mode);
 size_t baldur_cpufreq_format_diag(char *buf, size_t cap);
 
-/* ---- SM8850P CPUCP SCMI MEMLAT & Opt-In Per-Core PSCI C4 Retention ---- */
+/* ---- SM8850P CPUCP SCMI MEMLAT, Opt-In Per-Core PSCI C4 Retention & Sleep/PowerOff ---- */
 void     baldur_memlat_schedule_start(void);
 void     baldur_c4_prepare(void);
 int      baldur_c4_get(void);
 int      baldur_c4_set(int mode);
+int      baldur_c4_auto_get(void);
+int      baldur_c4_auto_set(int mode);
+void     baldur_c4_auto_update(bool screen_off, bool low_power);
 uint32_t baldur_c4_mask_get(void);
 int      baldur_c4_mask_set(uint32_t mask);
 size_t   baldur_c4_stats(char *buf, size_t cap);
+bool     baldur_poweroff_ready(void);
+int      baldur_power_mode_get(void); /* 0=auto, 1=low power, 2=high power */
+
+/* R170: Unified Display-Sleep / Lock request channel (Apple Menu Sleep & Power Button tap). */
+#define BALDUR_SLEEP_REQ_LOCK  (1U << 0) /* Short power tap: lock screen + display sleep */
+#define BALDUR_SLEEP_REQ_MENU  (1U << 1) /* Apple Menu Sleep / pmset sleepnow: display sleep */
+void     baldur_request_display_sleep(bool lock_screen);
+void     baldur_on_demand_sleep_request(uint32_t reason);
 
 #ifdef __cplusplus
 }
