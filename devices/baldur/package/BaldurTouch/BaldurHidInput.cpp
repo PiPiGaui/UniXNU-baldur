@@ -116,6 +116,8 @@ uint32_t gHidInited;
 
 BaldurHidObj *gDirectDev;
 static baldur_touch_frame directPrevious;
+static uint64_t directLastSentUs;
+static uint64_t directDuplicateFrames;
 BaldurHidObj *gPenDev;
 BaldurHidObj *gBtnDev;
 volatile uint64_t gLastActivityMs;
@@ -255,6 +257,7 @@ bool hid_init(void *self, OSDictionary *dict)
         svc->setProperty("ProductID", 0x653AULL, 32);
         svc->setProperty("LocationID", 0x01A80005ULL, 32);
         svc->setProperty("ReportInterval", 4000ULL, 32);
+        svc->setProperty("BatchInterval", 0ULL, 32);
         svc->setProperty("MaxContactCount", (uint64_t)BALDUR_TOUCH_MAX_FINGERS, 32);
         svc->setProperty("BaldurDirectEnabled", kOSBooleanTrue);
     } else if (obj->role == kRolePen) {
@@ -706,33 +709,26 @@ void baldur_hid_tickle_user_activity(const char *reason)
 
 // The controller omits lifted fingers. Include their last coordinates once,
 // with Tip and InRange clear. A live contact and a lift never share an ID.
-static int directTouch(const baldur_touch_frame &frame, uint64_t ts)
+static int directTouch(const baldur_touch_frame &frame, uint64_t ts,
+                       bool dedupEnabled, bool *didSend, bool *changed)
 {
+    if (didSend) *didSend = false;
+    if (changed) *changed = false;
     baldur_touch_frame next = {};
-    unsigned live = 0;
-    for (unsigned i = 0; i < frame.count && i < BALDUR_TOUCH_MAX_FINGERS; ++i) {
-        auto c = frame.contacts[i];
-        if (!c.active || c.id >= BALDUR_TOUCH_MAX_FINGERS) continue;
-        ++c.id; // ID zero is reserved for padding.
-        if (live & (1u << c.id)) continue;
-        live |= 1u << c.id;
-        next.contacts[next.count++] = c;
-    }
-    baldur_touch_frame packet = next;
-    for (unsigned i = 0; i < directPrevious.count; ++i) {
-        auto c = directPrevious.contacts[i];
-        if (live & (1u << c.id)) continue;
-        c.active = 0;
-        packet.contacts[packet.count++] = c;
-    }
+    baldur_touch_frame packet = {};
+    const bool same = nvt_prepare_direct(&frame, &directPrevious, &next, &packet);
     if (!packet.count) return 0;
     if (!ts) ts = mach_absolute_time();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(ts, &ns);
+    const uint64_t nowUs = ns / 1000ULL;
+    if (dedupEnabled && same && directLastSentUs != 0ULL &&
+        nowUs >= directLastSentUs && (nowUs - directLastSentUs) < 32000ULL) {
+        ++directDuplicateFrames;
+        return 0;
+    }
     uint8_t report[BALDUR_HID_TOUCH_RPT_LEN];
     baldur_nvt_encode_touch_hid(&packet, (uint16_t)(ns / 100000ULL), report);
-    // A lift is still a valid, confident sample. Leave unused slots zero.
-    for (unsigned i = next.count; i < packet.count; ++i) report[1 + 6*i] = 0x04u;
     int rc = dispatchReport(gDirectDev, report, sizeof(report), ts);
     // The worker skips subsequent empty frames. Give a transiently rejected
     // final release a second chance with a fresh descriptor.
@@ -741,7 +737,10 @@ static int directTouch(const baldur_touch_frame &frame, uint64_t ts)
     if (rc) ++failures;
     else {
         directPrevious = next;
+        directLastSentUs = next.count ? nowUs : 0ULL;
         ++frames;
+        if (didSend) *didSend = true;
+        if (changed) *changed = !same;
     }
     if (rc ? (failures == 1 || failures % 240u == 0) :
              (frames == 1 || next.count > peak || frames % 240u == 0 || !next.count)) {
@@ -762,7 +761,7 @@ void baldur_hid_cancel_touch(void)
 {
     if (gDirectDev && directPrevious.count) {
         const baldur_touch_frame empty = {};
-        (void)directTouch(empty, mach_absolute_time());
+        (void)directTouch(empty, mach_absolute_time(), false, nullptr, nullptr);
     }
 }
 
@@ -774,27 +773,41 @@ void baldur_hid_cancel_pen(void)
     }
 }
 
-void baldur_hid_poll_display_pairing(void)
+void baldur_hid_poll_display_pairing_now(bool force)
 {
-    if (gDirectDev || gPenDev) {
-        static unsigned polls;
-        const unsigned stepMask = polls < 5000u ? 7u : 255u;
-        if ((polls++ & stepMask) == 0u) {
-            if (gDirectDev) {
-                IOService *svc = reinterpret_cast<IOService *>(gDirectDev);
-                if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, false, 1);
-            }
-            if (gPenDev) {
-                IOService *svc = reinterpret_cast<IOService *>(gPenDev);
-                if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, true, 1);
-            }
-        }
+    if (!gDirectDev && !gPenDev) return;
+    static uint64_t firstUs = 0ULL;
+    static uint64_t lastUs = 0ULL;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowUs = ns / 1000ULL;
+    if (firstUs == 0ULL) firstUs = nowUs;
+    const uint64_t intervalUs = (nowUs >= firstUs && (nowUs - firstUs) < 15000000ULL)
+                                ? 250000ULL : 2000000ULL;
+    if (!force && lastUs != 0ULL && nowUs >= lastUs && (nowUs - lastUs) < intervalUs) {
+        return;
+    }
+    lastUs = nowUs;
+    if (gDirectDev) {
+        IOService *svc = reinterpret_cast<IOService *>(gDirectDev);
+        if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, false, 1);
+    }
+    if (gPenDev) {
+        IOService *svc = reinterpret_cast<IOService *>(gPenDev);
+        if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, true, 1);
     }
 }
 
-int baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t scan_time, uint64_t ts_abs)
+void baldur_hid_poll_display_pairing(void)
 {
-    (void)scan_time;
+    baldur_hid_poll_display_pairing_now(false);
+}
+
+int baldur_hid_publish_touch_ex(const struct baldur_touch_frame *frame, uint64_t ts_abs,
+                                bool dedup_enabled, bool *did_send, bool *changed)
+{
+    if (did_send) *did_send = false;
+    if (changed) *changed = false;
     if (!gDirectDev || !frame) return -19;
     const uint32_t landscape = landscapeMode();
     struct baldur_touch_frame logical;
@@ -805,7 +818,13 @@ int baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t sc
         frame = &logical;
     }
     if (frame->count) baldur_hid_tickle_user_activity("baldur touch");
-    return directTouch(*frame, ts_abs);
+    return directTouch(*frame, ts_abs, dedup_enabled, did_send, changed);
+}
+
+int baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t scan_time, uint64_t ts_abs)
+{
+    (void)scan_time;
+    return baldur_hid_publish_touch_ex(frame, ts_abs, false, nullptr, nullptr);
 }
 
 int baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs)

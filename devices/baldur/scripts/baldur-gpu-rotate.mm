@@ -626,7 +626,7 @@ struct Rotator {
             !validPlane(s.address, s.bytes, s.stride, W, H) || !output ||
             (vectorPitch(kernel) && (s.stride & 15))) return nil;
         id<MTLBuffer> src = source(s);
-        if (trace && startup.enabled) trace->sourced = now();
+        if (trace) trace->sourced = now();
         if (!src) return nil;
         id<MTLCommandBuffer> command = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -1059,6 +1059,9 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     }
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
+    // BALDUR_ROTATE_TRACE=stages reuses the six-way breakdown without per-frame logging.
+    const bool stages = trace && !strcmp(trace, "stages");
+    StartupWindow stageWindow{};
     const char *card = getenv("BALDUR_ROTATE_CARD");
     const bool tracking = profile && !sample && card && !strcmp(card, "1") && !(mode.stride & 3);
     const bool summarize = profile || (trace && !strcmp(trace, "summary"));
@@ -1106,7 +1109,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         if (kr) return failed("wait", kr);
         if (size != expected) return failed("swap size", kIOReturnBadArgument);
         const uint64_t begin = now();
-        const bool timed = profile || gpu.startup.enabled;
+        const bool timed = profile || stages || gpu.startup.enabled;
         if (summarize && pthread_cpu_number_np(&timing.core)) timing.core = SIZE_MAX;
         bool ok = false;
         @try {
@@ -1171,6 +1174,14 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             fprintf(stderr, "rotate: DP submission failed, using ordinary swaps\n");
         }
         const uint64_t ns = returned - begin;
+        if (stages) {
+            stageWindow.add(timing, ok, gpu.imports, begin, notify, returned);
+            if (stageWindow.count == interval) {
+                stageWindow.report("drag");
+                stageWindow = {};
+                stageWindow.imports = gpu.imports;
+            }
+        }
         if (gpu.startup.enabled) {
             startup.add(timing, ok, gpu.imports, begin, notify, returned);
             if (startup.count == interval) {

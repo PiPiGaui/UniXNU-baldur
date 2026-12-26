@@ -1865,6 +1865,8 @@ baldur_tlmm_read_in(uint32_t pin)
 	return (int)v;
 }
 
+static uint8_t gSmmuCbOwner[128];
+
 extern "C" int
 baldur_apps_smmu_lock(void)
 {
@@ -1879,6 +1881,30 @@ baldur_apps_smmu_unlock(void)
 {
 	IOLock *l = __atomic_load_n(&gSmmuLock, __ATOMIC_ACQUIRE);
 	if (l) IOLockUnlock(l);
+}
+
+extern "C" void
+baldur_apps_smmu_reserve_cb(uint32_t bank, uint32_t owner)
+{
+	if (bank < 128U) {
+		__atomic_store_n(&gSmmuCbOwner[bank], static_cast<uint8_t>(owner), __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" void
+baldur_apps_smmu_release_cb(uint32_t bank, uint32_t owner)
+{
+	if (bank < 128U &&
+	    __atomic_load_n(&gSmmuCbOwner[bank], __ATOMIC_ACQUIRE) == static_cast<uint8_t>(owner)) {
+		__atomic_store_n(&gSmmuCbOwner[bank], static_cast<uint8_t>(BALDUR_SMMU_OWNER_FREE), __ATOMIC_RELEASE);
+	}
+}
+
+extern "C" uint32_t
+baldur_apps_smmu_cb_owner(uint32_t bank)
+{
+	return (bank < 128U) ? static_cast<uint32_t>(__atomic_load_n(&gSmmuCbOwner[bank], __ATOMIC_ACQUIRE))
+	                     : BALDUR_SMMU_OWNER_FREE;
 }
 
 /* ---- Polled GENI I2C Controller Hub (+ Open-Drain TLMM GPIO Fallback for DMA-Only QUP1 SE4/SE5) ---- */

@@ -13,8 +13,11 @@
 extern "C" {
 #endif
 
-/* Boot-time entry (inert unless boot-arg baldur-video=1|3 is set). */
+/* Boot-time entry (default baldur-video=1, vt-paravirt=1; rollback via =0). */
 void baldur_video_start(void);
+
+/* Pre-userspace boot completion barrier (waits up to timeout_ms for Iris READY + VT stage 2). */
+int baldur_video_wait_boot_completion(uint32_t timeout_ms);
 
 /* Runtime opt-in one-shot trigger (called via root-only sysctl hw.baldur_video_probe). */
 int baldur_video_trigger_probe(int mode);

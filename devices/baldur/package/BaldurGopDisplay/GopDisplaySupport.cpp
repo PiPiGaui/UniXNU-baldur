@@ -765,6 +765,7 @@ extern "C" void native_legacy_surface_rejected(uint64_t width, uint64_t height, 
 extern "C" bool baldur_dpu_pacing_vote(void (*cb)(void));
 extern "C" uint32_t baldur_dpu_live_hz(void) __attribute__((weak_import));
 extern "C" void baldur_a840_kick_display(void) __attribute__((weak_import));
+extern "C" int baldur_a840_drag_sample(uint64_t, uint64_t, uint32_t *, uint64_t *) __attribute__((weak_import));
 
 static uint32_t panelPeriodUs(void)
 {
@@ -857,6 +858,10 @@ struct GopTiming {
     GopDuration swap, wait, rotation;
     GopDuration queue, setup, scan, preOffer, client, gate, finish, dequeue, family, tail;
     GopDuration overlap, next;
+    struct Drag {
+        GopDuration client, pre, ahead, own, post;
+        unsigned slow, cold, lowBW, bw11, peak, unknown, coldSlow, lowSlow;
+    } drag[3];
     unsigned rejected, idle;
     void record(const BaldurPanelTimes &p, uint64_t end, uint64_t last) {
         if (!p.ordered(end)) { ++rejected; return; }
@@ -872,6 +877,25 @@ struct GopTiming {
         scan.add(p.prepared - p.prepare);
         preOffer.add(p.offer - p.prepared);
         client.add(p.callback - p.offer);
+        uint32_t vote = 0;
+        uint64_t parts[4] = {};
+        const int q = baldur_a840_drag_sample ?
+            baldur_a840_drag_sample(p.offer, p.callback, &vote, parts) : -1;
+        if (q >= 0 && q < 3) {
+            auto &d = drag[q];
+            d.client.add(p.callback - p.offer);
+            const bool slow = GopDuration::us(p.callback - p.offer) >= 2000;
+            const bool cold = vote && (vote >> 8) < 826u;
+            const bool low = vote && (vote & 255u) < 9u;
+            d.slow += slow; d.unknown += !vote;
+            d.peak += (vote >> 8) == 1200u; d.bw11 += (vote & 255u) == 11u;
+            d.cold += cold; d.coldSlow += (cold && slow);
+            d.lowBW += low; d.lowSlow += (low && slow);
+            if (parts[2]) {
+                d.pre.add(parts[0]); d.ahead.add(parts[1]);
+                d.own.add(parts[2]); d.post.add(parts[3]);
+            }
+        }
         gate.add(p.gated - p.callback);
         finish.add(p.retire - p.gated);
         dequeue.add(p.parent - p.retire);
@@ -2055,6 +2079,15 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
         printf("BALDUR GopDisplay: arrival count:avg/max_us overlap=%u:%llu/%llu next=%u:%llu/%llu idle=%u\n",
                t.overlap.count, t.overlap.avgUs(), t.overlap.maxUs(),
                t.next.count, t.next.avgUs(), t.next.maxUs(), t.idle);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &d = t.drag[i];
+            if (d.client.count)
+                printf("BALDUR drag class=%u n=%u ge2ms=%u lt826_n_slow=%u/%u ltBW9_n_slow=%u/%u bw11=%u peak1200=%u unknown=%u "
+                       "client_us=%llu split_n=%u pre/ahead/own/post_us=%llu/%llu/%llu/%llu\n",
+                       i, d.client.count, d.slow, d.cold, d.coldSlow, d.lowBW, d.lowSlow,
+                       d.bw11, d.peak, d.unknown, d.client.avgUs(),
+                       d.own.count, d.pre.avgUs(), d.ahead.avgUs(), d.own.avgUs(), d.post.avgUs());
+        }
     }
     printf("BALDUR GopDisplay: intf_steps_0_1_2_3plus left=%u/%u/%u/%u right=%u/%u/%u/%u "
            "submit_idle_gt100ms=%u unsampled=%u pair_retry=%u aligned=%u\n",

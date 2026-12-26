@@ -575,19 +575,20 @@ void pumpThread(void *, wait_result_t) {
 	for (;;) {
 		IOLock *l = baldur_iris_dev_lock();
 		if (!l || !baldur_iris_dev_ready()) {
-			IOSleep(20);
+			IOSleep(50);
 			continue;
 		}
 		IOLockLock(l);
+		while (gActiveCount == 0U && baldur_iris_dev_ready()) {
+			IOLockSleep(l, &gActiveCount, THREAD_UNINT);
+		}
 		const uint32_t active = gActiveCount;
-		if (active > 0U) {
+		if (active > 0U && baldur_iris_dev_ready()) {
 			baldur_iris_dev_drain_queues();
 		}
 		IOLockUnlock(l);
 		if (active > 0U) {
 			(void)baldur_iris_dev_wait_irq(4U);
-		} else {
-			IOSleep(10);
 		}
 	}
 }
@@ -625,14 +626,18 @@ void eventThread(void *, wait_result_t) {
 
 void ensureThreadsLocked() {
 	if (!gEvtThreadStarted) {
-		gEvtThreadStarted = true;
 		thread_t t = THREAD_NULL;
-		if (kernel_thread_start(eventThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+		if (kernel_thread_start(eventThread, nullptr, &t) == KERN_SUCCESS) {
+			gEvtThreadStarted = true;
+			thread_deallocate(t);
+		}
 	}
 	if (!gPumpThreadStarted) {
-		gPumpThreadStarted = true;
 		thread_t t = THREAD_NULL;
-		if (kernel_thread_start(pumpThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+		if (kernel_thread_start(pumpThread, nullptr, &t) == KERN_SUCCESS) {
+			gPumpThreadStarted = true;
+			thread_deallocate(t);
+		}
 	}
 }
 
@@ -1192,6 +1197,9 @@ int iris_media_open(unsigned device, uint32_t *session) {
 	if (!l) return Enodev;
 	IOLockLock(l);
 	if (!ensureTablesLocked(l)) { IOLockUnlock(l); return Enomem; }
+	/* Re-check readiness after ensureTablesLocked (which may drop/reacquire l) so a
+	 * warm mode=2 probe reservation under mediaLock can never race with session open. */
+	if (!baldur_iris_dev_ready()) { IOLockUnlock(l); return Ebusy; }
 	MediaSession *m = nullptr;
 	for (unsigned i = 0U; i < MaxSessions; ++i) {
 		if (!gTable[i].used) { m = &gTable[i]; break; }
@@ -1205,6 +1213,7 @@ int iris_media_open(unsigned device, uint32_t *session) {
 		gActiveCount++;
 		baldur_iris_dev_media_busy(1);
 		ensureThreadsLocked();
+		IOLockWakeup(l, &gActiveCount, false);
 		iris_media_stats[0] = iris_media_stats[0] + 1U;
 	}
 	IOLockUnlock(l);

@@ -2881,6 +2881,13 @@ static uint64_t gpu_wait_sleeps, gpu_wait_missed, gpu_wait_early, gpu_wait_pendi
 static uint64_t gpu_wait_signal, gpu_wait_signal_ns, gpu_wait_signal_slow;
 static uint64_t gpu_poll_waits, gpu_irq_waits, gpu_irq_probes;
 static uint64_t gpu_switches, gpu_switch_pending, gpu_switch_depth;
+/* tb-drag bit 0: observe rotation. Bit 1: short AC touch experiment. */
+static uint32_t gpu_drag_mode, gpu_drag_vote;
+static uint64_t gpu_drag_edge[GPU_HIST];
+static struct gpu_drag_job {
+	uint64_t at;
+	uint32_t seq, queue_class, vote;
+} gpu_drag_last; /* gpu_lock */
 #define IRQ_READ(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define IRQ_INC(x) ((void)__atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED))
 
@@ -2970,7 +2977,11 @@ gpu_irq_line(void *context)
 		__atomic_store_n(&gpu_irq_at, at, __ATOMIC_RELEASE);
 		IRQ_INC(gpu_irq_fences);
 		__atomic_store_n(&gpu_irq_quiet, 0, __ATOMIC_RELAXED);
-		gpu_status_page_publish(issued, gpu_retired());
+		const uint32_t done = gpu_retired();
+		if (__atomic_load_n(&gpu_drag_mode, __ATOMIC_RELAXED) & 1u)
+			__atomic_store_n(&gpu_drag_edge[done % GPU_HIST],
+			    ((uint64_t)done << 32) | (uint32_t)at, __ATOMIC_RELEASE);
+		gpu_status_page_publish(issued, done);
 		empty = 0;
 		repeats = last == issued ? repeats + 1 : 0;
 		last = issued;
@@ -3904,6 +3915,50 @@ gpu_interactive_control SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_interactive, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpu_interactive_control, "I", "This boot only: interactive GPU DCVS + UI DDR BW11 boost (0/1)");
 
+static int
+gpu_drag_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int v = (int)__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err || !changed) return err;
+	if ((unsigned)v > 3u) return EINVAL;
+	__atomic_store_n(&gpu_drag_mode, (uint32_t)v, __ATOMIC_RELEASE);
+	gpu_dcvs_wake(GPU_KICK_POWER);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_drag, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_drag_control, "I", "Bit 0: rotation timing, bit 1: AC high-Hz touch peak");
+
+/* Host IRQ estimates only. Ignore missing, coalesced or out-of-order samples.
+ * Return the pre-submit queue class even if the edge split is unavailable. */
+int baldur_a840_drag_sample(uint64_t, uint64_t, uint32_t *, uint64_t *);
+int
+baldur_a840_drag_sample(uint64_t from, uint64_t to, uint32_t *vote, uint64_t *part)
+{
+	if (!(__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE) & 1u) ||
+	    !lck_mtx_try_lock(&gpu_lock)) return -1;
+	const struct gpu_drag_job j = gpu_drag_last;
+	lck_mtx_unlock(&gpu_lock);
+	if (!j.at || j.at < from || j.at > to || to - j.at >= UINT32_MAX) return -1;
+	*vote = j.vote;
+	const int q = (int)j.queue_class;
+	uint32_t dt[2] = {0};
+	for (int i = q ? 0 : 1; i < 2; ++i) {
+		const uint32_t seq = j.seq - 1u + (uint32_t)i;
+		const uint64_t tag = __atomic_load_n(&gpu_drag_edge[seq % GPU_HIST], __ATOMIC_ACQUIRE);
+		dt[i] = (uint32_t)tag - (uint32_t)j.at;
+		if (!tag || (uint32_t)(tag >> 32) != seq || dt[i] > to - j.at) return q;
+	}
+	if (dt[1] <= dt[0]) return q;
+	part[0] = j.at - from;
+	part[1] = dt[0];
+	part[2] = dt[1] - dt[0];
+	part[3] = to - j.at - dt[1];
+	return q;
+}
+
 #define GPU_BW_POLICY_TUNED        (1u << 0)
 #define GPU_BW_POLICY_DDR_DECOUPLE (1u << 1)
 #define GPU_BW_POLICY_EXT_DP_FLOOR (1u << 2)
@@ -4407,6 +4462,16 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		const int writers = gpu_writer_mode();
 		const bool observe = writers == 1;
 		const uint64_t posted = mach_absolute_time();
+		if ((__atomic_load_n(&gpu_drag_mode, __ATOMIC_RELAXED) & 1u) &&
+		    !strcmp(gpu_clients[client].name, "baldur-rotate")) {
+			const uint32_t seq = (uint32_t)*fence, ahead = seq - 1u - before;
+			const struct gpu_hist *head = &gpu_hist[(before + 1u) % GPU_HIST];
+			const bool ws = ahead && ahead <= GPU_HIST && head->seq == before + 1u &&
+			    (unsigned)head->client < gpu_client_limit && gpu_clients[head->client].used &&
+			    !strcmp(gpu_clients[head->client].name, "WindowServer");
+			gpu_drag_last = (struct gpu_drag_job){ posted, seq, ws ? 2u : (ahead ? 1u : 0u),
+			    __atomic_load_n(&gpu_drag_vote, __ATOMIC_ACQUIRE) };
+		}
 		if (writers) {
 			/* IB lookup by IOVA after a stale handle cannot certify its manifest. */
 			gpu_note_writes(client, (uint32_t)*fence, accesses, count, complete && !fallback, observe);
@@ -5048,6 +5113,7 @@ gpu_watch_thread(void *arg, wait_result_t result)
 uint32_t baldur_a840_thermal_top;
 uint32_t baldur_a840_body_top;
 extern int baldur_power_source_state(void) __attribute__((weak_import));
+extern uint32_t baldur_dpu_live_hz(void) __attribute__((weak_import));
 extern uint32_t baldur_thermal_settings(void) __attribute__((weak_import));
 extern int32_t baldur_cpu_temp_dc(void) __attribute__((weak_import));
 extern uint32_t baldur_cpu_thermal_tier(void) __attribute__((weak_import));
@@ -5787,6 +5853,9 @@ extern size_t baldur_dpu_format_timing(char *buf, size_t cap) __attribute__((wea
 extern size_t baldur_dpu_format_dfps_status(char *buf, size_t cap) __attribute__((weak_import));
 extern uint32_t baldur_dpu_refresh_get(void) __attribute__((weak_import));
 extern int baldur_dpu_refresh_set(uint32_t target_hz) __attribute__((weak_import));
+extern size_t baldur_touch_format_status(char *buf, size_t cap) __attribute__((weak_import));
+extern int baldur_touch_get_sense_mode(void) __attribute__((weak_import));
+extern int baldur_touch_set_sense_mode(int mode) __attribute__((weak_import));
 
 static int
 dpu_timing_read SYSCTL_HANDLER_ARGS
@@ -5829,6 +5898,33 @@ dpu_refresh_hz_ctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_refresh_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, dpu_refresh_hz_ctl, "I", "Runtime DPU13+DSI dfps_custom panel refresh rate (30/60/90/120/144/165 Hz)");
+
+static int
+touch_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[1024];
+	size_t n = baldur_touch_format_status
+	    ? baldur_touch_format_status(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "mode=unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_touch_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, touch_status_read, "A", "Baldur NT36536 GPIO158 latch, SPI19, and HID cadence telemetry");
+
+static int
+touch_sense_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = baldur_touch_get_sense_mode ? baldur_touch_get_sense_mode() : -1;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (!baldur_touch_set_sense_mode) return ENOTSUP;
+	return baldur_touch_set_sense_mode(val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_touch_sense, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, touch_sense_ctl, "I", "Runtime NT36536 capture mode (0=R165, 1=shadow, 2=RAW latch, 3=2ms poll+dedup)");
 
 extern size_t baldur_cam_run_phase0_census(char *dst, size_t cap) __attribute__((weak_import));
 extern size_t baldur_cam_format_status(char *dst, size_t cap) __attribute__((weak_import));
@@ -5919,7 +6015,7 @@ video_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_video_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_video_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, video_probe_ctl, "I", "One-shot opt-in Iris VPU 4.0 Phase-0 probe trigger (1=boot, 3=boot+cycle)");
+    NULL, 0, video_probe_ctl, "I", "Iris VPU 4.0 probe trigger (1=boot, 2=H.264 decode self-test, 3=boot+cycle)");
 
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
@@ -5927,6 +6023,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	(void)arg;
 	(void)result;
 	uint32_t top = NGPU - 1, cur = 1;
+	uint32_t drag_boot = 0;
+	uint64_t drag_until = 0;
+	if (PE_parse_boot_argn("tb-drag", &drag_boot, sizeof(drag_boot)) && drag_boot <= 3u)
+		__atomic_store_n(&gpu_drag_mode, drag_boot, __ATOMIC_RELEASE);
 	uint32_t performance = 1u; /* R160: default interactive DCVS + UI DDR BW11; rollback: tb-perf=0 */
 	(void)PE_parse_boot_argn("tb-perf", &performance, sizeof(performance));
 	__atomic_store_n(&gpu_interactive_enabled, performance ? 1u : 0u, __ATOMIC_RELEASE);
@@ -5969,6 +6069,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		stats.vote = cur;
 		stats.bw = cur_bw;
 	} else stats.failures++;
+	__atomic_store_n(&gpu_drag_vote, (baldur_vote_mhz(stats.vote) << 8) | stats.bw, __ATOMIC_RELEASE);
 	bool interactive = __atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE) != 0u;
 	uint32_t tick_ms = interactive ? DCVS_ACTIVE_MS : DCVS_TICK_MS;
 	const bool observe = gpu_writer_mode() == 1;
@@ -6206,6 +6307,15 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			gpu_thermal_sample(&thermal, top, panel_asleep && active);
 		prev_cpu_tier = live_cpu;
 		const uint32_t cap = gpu_thermal_limit(&thermal);
+		const bool drag = (__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE) & 2u) &&
+		    interactive && !panel_asleep && !dp_active && baldur_power_source_state &&
+		    baldur_power_source_state() == 1 && baldur_dpu_live_hz && baldur_dpu_live_hz() >= 144u &&
+		    baldur_cpu_thermal_tier && !live_cpu && !thermal.tier && thermal.source == 1u &&
+		    thermal.gpuss.valid == GPUSS_ALL && thermal.ddr_valid && !thermal.ddr_hot && thermal.ddr_dc < 920;
+		if (!drag) drag_until = 0;
+		else if (kicks & GPU_KICK_TOUCH) drag_until = since + 24ull * NSEC_PER_MSEC;
+		if (since < drag_until && since < ui.ui_until && (active || submitted))
+			floor = MAX(floor, cap);
 		/* Clamshell mode (panel asleep with active external DP) keeps normal policy. */
 		const bool screen_off = screenoff_clamp && panel_asleep && !dp_active;
 		uint32_t eff_cap = cap;
@@ -6265,6 +6375,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				vote_backoff_until = 0;
 				stats.vote = want;
 				stats.bw = bw;
+				__atomic_store_n(&gpu_drag_vote, (baldur_vote_mhz(want) << 8) | bw, __ATOMIC_RELEASE);
 				cur_bw = bw;
 				if (freq_change) {
 					hold = want > cur ? 1 : 0;

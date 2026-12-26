@@ -439,13 +439,23 @@ int baldur_nvt_host_download(struct baldur_nvt_dev *dev, const uint8_t *fw, size
         /* Wait for RESET_STATE_INIT (0xA0), then MANDATORY TB323FU patch 0027
          * wait for RESET_STATE_REK (0xA1..0xAF) so the IC leaves silent state! */
         rc = nvt_check_fw_reset_state(dev, BALDUR_NVT_RESET_STATE_INIT);
-        if (rc == 0) {
-            (void)nvt_check_fw_reset_state(dev, BALDUR_NVT_RESET_STATE_REK);
-            g_nvt_pen_2x = 0u;
-            (void)baldur_nvt_get_fw_info(dev);
-            (void)baldur_nvt_set_page(dev, BALDUR_NVT_EVENT_BUF_ADDR);
-            return 0;
+        if (rc != 0) {
+            continue;
         }
+        rc = nvt_check_fw_reset_state(dev, BALDUR_NVT_RESET_STATE_REK);
+        if (rc != 0) {
+            continue;
+        }
+        rc = baldur_nvt_get_fw_info(dev);
+        if (rc != 0) {
+            continue;
+        }
+        rc = baldur_nvt_set_page(dev, BALDUR_NVT_EVENT_BUF_ADDR);
+        if (rc != 0) {
+            continue;
+        }
+        g_nvt_pen_2x = 0u;
+        return 0;
     }
     return rc ? rc : -5;
 }
@@ -564,8 +574,8 @@ void baldur_nvt_encode_touch_hid(const struct baldur_touch_frame *frame,
     for (uint8_t i = 0; i < n; i++) {
         const struct baldur_touch_contact *c = &frame->contacts[i];
         uint8_t *slot = out + 1u + (size_t)i * 6u;
-        /* bit0=TipSwitch, bit1=InRange, bit2=Confidence */
-        slot[0] = c->active ? 0x07u : 0x00u;
+        /* bit0=TipSwitch, bit1=InRange, bit2=Confidence (explicit release keeps Confidence=1) */
+        slot[0] = c->active ? 0x07u : 0x04u;
         slot[1] = c->id;
         slot[2] = (uint8_t)(c->x & 0xFFu);
         slot[3] = (uint8_t)((c->x >> 8) & 0xFFu);
@@ -598,4 +608,166 @@ void baldur_nvt_encode_pen_hid(const struct baldur_pen_state *pen,
     out[9]  = (uint8_t)pen->tilt_y;
     out[10] = (uint8_t)(pen->distance & 0xFFu);
     out[11] = (uint8_t)((pen->distance >> 8) & 0xFFu);
+}
+
+uint32_t nvt_latch_cfg(uint32_t old_cfg)
+{
+    /* SM8850P (Kaanapali) GPIO_INTR_CFG low 5 bits:
+     *   bit4 RAW_STATUS_EN = 1 (0x10)
+     *   bits3:2 DETECTION  = 01 rising edge (0x04)
+     *   bit1 POLARITY      = 1 high (0x02)
+     *   bit0 INTR_ENABLE   = 0 (NEVER forward to TLMM summary GIC INTID 240)
+     * Preserves bits [31:5] including WAKEUP_ENABLE(7) and TARGET_PROC(10:8). */
+    return (old_cfg & ~0x1Fu) | 0x16u;
+}
+
+int nvt_due(uint32_t sts, uint64_t now_us, uint64_t confirm_us, uint64_t fallback_us)
+{
+    if (sts == UINT32_MAX) {
+        return NVT_BAD;
+    }
+    if ((sts & 1u) != 0u) {
+        return NVT_EDGE;
+    }
+    if (confirm_us != 0u && now_us >= confirm_us) {
+        return NVT_CONFIRM;
+    }
+    return (now_us >= fallback_us) ? NVT_FALLBACK : NVT_WAIT;
+}
+
+int nvt_read_due(struct baldur_nvt_dev *dev, struct baldur_touch_frame *out,
+                 int why, void (*ack)(void *, uint32_t))
+{
+    if (!dev || !out) {
+        return -22;
+    }
+    if (why == NVT_EDGE) {
+        if (!ack) {
+            return -22;
+        }
+        /* ACK TLMM latch BEFORE SPI read so edges arriving mid-SPI are preserved. */
+        ack(dev->ops.ctx, 0u);
+    } else if (why != NVT_CONFIRM && why != NVT_FALLBACK) {
+        return -22;
+    }
+    return baldur_nvt_read_frame(dev, out);
+}
+
+bool nvt_defer_lift(bool was_live, unsigned count, uint64_t now_us, uint64_t *due_us)
+{
+    if (!due_us) {
+        return false;
+    }
+    if (was_live && count == 0u) {
+        if (*due_us == 0u) {
+            *due_us = now_us + 2000u;
+        }
+        if (now_us < *due_us) {
+            return true;
+        }
+    }
+    *due_us = 0u;
+    return false;
+}
+
+bool nvt_prepare_direct(const struct baldur_touch_frame *in,
+                        const struct baldur_touch_frame *prev,
+                        struct baldur_touch_frame *next,
+                        struct baldur_touch_frame *packet)
+{
+    if (!in || !prev || !next || !packet) {
+        return false;
+    }
+    unsigned live = 0u;
+    memset(next, 0, sizeof(*next));
+
+    for (unsigned i = 0u; i < in->count && i < BALDUR_TOUCH_MAX_FINGERS; ++i) {
+        struct baldur_touch_contact c = in->contacts[i];
+        if (!c.active || c.id >= BALDUR_TOUCH_MAX_FINGERS) {
+            continue;
+        }
+        ++c.id; /* HID contact ID 1..10; 0 is reserved for unused padding. */
+        if ((live & (1u << c.id)) != 0u) {
+            continue;
+        }
+        live |= (1u << c.id);
+        next->contacts[next->count++] = c;
+    }
+
+    *packet = *next;
+    bool same = (next->count != 0u && next->count == prev->count);
+
+    for (unsigned i = 0u; i < prev->count && i < BALDUR_TOUCH_MAX_FINGERS; ++i) {
+        struct baldur_touch_contact c = prev->contacts[i];
+        if (c.id == 0u || c.id > BALDUR_TOUCH_MAX_FINGERS) {
+            continue;
+        }
+        if ((live & (1u << c.id)) == 0u) {
+            if (packet->count < BALDUR_TOUCH_MAX_FINGERS) {
+                c.active = 0u;
+                packet->contacts[packet->count++] = c;
+            }
+            same = false;
+        } else {
+            for (unsigned j = 0u; j < next->count; ++j) {
+                const struct baldur_touch_contact *d = &next->contacts[j];
+                if (d->id == c.id && (d->x != c.x || d->y != c.y)) {
+                    same = false;
+                }
+            }
+        }
+    }
+    return same;
+}
+
+void nvt_rate_push(struct nvt_rate *r, uint64_t us)
+{
+    if (!r) {
+        return;
+    }
+    if (r->n != 0u && us <= r->t[(r->head + 63u) & 63u]) {
+        r->n = 0u;
+    }
+    r->t[r->head] = us;
+    r->head = (r->head + 1u) & 63u;
+    if (r->n < 64u) {
+        ++r->n;
+    }
+}
+
+uint32_t nvt_rate_get(const struct nvt_rate *r, uint64_t now_us,
+                      uint64_t *avg_us, uint64_t *maxdt_us)
+{
+    uint64_t local_max = 0u;
+    if (avg_us) {
+        *avg_us = 0u;
+    }
+    if (maxdt_us) {
+        *maxdt_us = 0u;
+    }
+    if (!r || r->n < 2u) {
+        return 0u;
+    }
+
+    unsigned a = (r->head + 64u - r->n) & 63u;
+    unsigned k = r->n - 1u;
+    uint64_t last = r->t[(a + k) & 63u];
+    uint64_t elapsed = last - r->t[a];
+    if (elapsed == 0u || now_us < last || (now_us - last) >= 100000u) {
+        return 0u;
+    }
+
+    for (unsigned i = 1u; i <= k; ++i) {
+        uint64_t dt = r->t[(a + i) & 63u] - r->t[(a + i - 1u) & 63u];
+        if (dt > local_max) {
+            local_max = dt;
+        }
+    }
+    if (avg_us) {
+        *avg_us = (elapsed + k / 2u) / k;
+    }
+    if (maxdt_us) {
+        *maxdt_us = local_max;
+    }
+    return (uint32_t)((1000000ULL * k + elapsed / 2u) / elapsed);
 }

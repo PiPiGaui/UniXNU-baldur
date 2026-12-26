@@ -19,10 +19,14 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <kern/sched.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -34,6 +38,8 @@
 
 extern "C" {
 #include "GeniSpi.h"
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+                                           integer_t priority, thread_t *new_thread);
 int  baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint32_t *out_size) __attribute__((weak_import));
 void baldur_backlight_power(bool on) __attribute__((weak_import));
 void baldur_cpufreq_kick_touch(void) __attribute__((weak_import));
@@ -64,9 +70,65 @@ constexpr uint64_t kQup4WrapSize       = 0x00004000ULL;
 constexpr uint32_t kQup4SmmuSid        = 0x00000523u;
 constexpr size_t   kGeniDmaBufSize     = 16384u; /* > BALDUR_NVT_XFER_CHUNK + 16 */
 
+/* SM8850P (Kaanapali) TLMM GPIO 158 (NT36536 INT, rising-edge RAW latch; NEVER enable INTID 240). */
+constexpr uint32_t kTouchPinOff        = BALDUR_TOUCH_GPIO_INT * (uint32_t)BALDUR_TLMM_PIN_STRIDE;
+constexpr uint32_t kTouchCfg           = kTouchPinOff + 0x00u;
+constexpr uint32_t kTouchIO            = kTouchPinOff + 0x04u;
+constexpr uint32_t kTouchIntrCfg       = kTouchPinOff + 0x08u;
+constexpr uint32_t kTouchIntrSts       = kTouchPinOff + 0x0Cu;
+
+constexpr uint32_t kTouchActiveUs      = 250u;
+constexpr uint32_t kTouchIdleUs        = 1000u;
+constexpr uint32_t kTouchTailUs        = 50000u;
+constexpr uint32_t kTouchFallbackUs    = 4000u;
+constexpr uint32_t kTouchIdleReadUs    = 8000u;
+constexpr uint32_t kTouchRetryUs       = 2000u;
+
+static_assert(BALDUR_TLMM_PA == 0x0F100000ULL, "SM8850P TLMM base");
+static_assert(kTouchPinOff == 0x9E000u, "GPIO 158 offset");
+static_assert(kTouchIntrSts + 4u <= BALDUR_TLMM_SIZE, "GPIO 158 bounds");
+
 struct RegWin {
     IOMemoryMap *map;
     volatile uint8_t *va;
+};
+
+struct TouchStatusSnap {
+    uint32_t mode;
+    uint32_t bus; /* 0=gpio, 1=fifo, 2=dma */
+    uint32_t seHz;
+    uint32_t reqHz;
+    int32_t  clockRc;
+    uint32_t intCfg;
+    uint32_t origCfg;
+    uint32_t intSts;
+    uint32_t contacts;
+    uint32_t pen;
+    uint32_t liveHz;
+    uint32_t edgeHz;
+    uint32_t moveHz;
+    uint32_t latchFallbacks;
+    uint64_t avgDtUs;
+    uint64_t maxDtUs;
+    uint64_t irqCount;
+    uint64_t edgeCount;
+    uint64_t edgeWhileLow;
+    uint64_t fallbackCount;
+    uint64_t readCount;
+    uint64_t validFrames;
+    uint64_t hidFrames;
+    uint64_t uniqueFrames;
+    uint64_t dupFrames;
+    uint64_t spiUs;
+    uint64_t spiMaxUs;
+    uint64_t readUs;
+    uint64_t hidUs;
+    uint64_t hidMaxUs;
+    uint64_t wakeLateUs;
+    uint64_t wakeLateMaxUs;
+    uint64_t readErrors;
+    uint64_t hidErrors;
+    uint64_t wdtCount;
 };
 
 struct BaldurTouchState {
@@ -85,6 +147,7 @@ struct BaldurTouchState {
     int16_t smmuSlot;
     int16_t smmuBank;
     bool useGpioSpi;
+    bool dmaReady;
     bool panelEnabled;
     struct baldur_nvt_dev nvt;
     uint8_t *txScratch;
@@ -95,6 +158,56 @@ struct BaldurTouchState {
     volatile uint32_t penFrames;
     volatile uint32_t btnEvents;
     bool fwLoaded;
+
+    /* R166 high-rate latch, scheduling & telemetry state (worker-owned unless atomic/locked). */
+    IOLock *snapLock;
+    volatile uint32_t pollWake;
+    volatile uint32_t senseReq;
+    volatile uint32_t senseLive;
+    bool rawPollForced;
+    uint32_t senseMode;
+    uint32_t savedIntrCfg;
+    uint32_t intCfg;
+    uint32_t intSts;
+    uint32_t contacts;
+    uint32_t penPresent;
+    uint32_t seHz;
+    uint32_t reqHz;
+    int32_t  clockRc;
+    uint32_t latchFallbacks;
+    bool latchOwned;
+    bool releasePending;
+
+    uint64_t lastReadUs;
+    uint64_t liftDueUs;
+    uint64_t fastUntilUs;
+    uint64_t lastHidUs;
+    uint64_t retryDueUs;
+
+    uint64_t irqCount;
+    uint64_t edgeCount;
+    uint64_t edgeWhileLow;
+    uint64_t fallbackCount;
+    uint64_t readCount;
+    uint64_t validFrames;
+    uint64_t hidFrames;
+    uint64_t uniqueFrames;
+    uint64_t dupFrames;
+    uint64_t readErrors;
+    uint64_t hidErrors;
+    uint64_t wdtCount;
+    uint64_t spiUs;
+    uint64_t spiMaxUs;
+    uint64_t readUs;
+    uint64_t hidUs;
+    uint64_t hidMaxUs;
+    uint64_t wakeLateUs;
+    uint64_t wakeLateMaxUs;
+
+    struct nvt_rate hidRate;
+    struct nvt_rate edgeRate;
+    struct nvt_rate moveRate;
+    TouchStatusSnap snap;
 };
 
 static BaldurTouchState *gTs = nullptr;
@@ -111,6 +224,130 @@ inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t val)
     __asm__ volatile("dsb st" ::: "memory");
     *reinterpret_cast<volatile uint32_t *>(b + off) = val;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+inline uint64_t touchNowUs(uint64_t *absOut = nullptr)
+{
+    const uint64_t abs = mach_absolute_time();
+    if (absOut) *absOut = abs;
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000ULL;
+}
+
+bool touchLatchArm(BaldurTouchState *st)
+{
+    if (!st || !st->tlmm.va) return false;
+    if (st->latchOwned) return true;
+    volatile uint8_t *b = st->tlmm.va;
+    const uint32_t pin = rd32(b, kTouchCfg);
+    const uint32_t old = rd32(b, kTouchIntrCfg);
+    const uint32_t sts = rd32(b, kTouchIntrSts);
+    if (pin == UINT32_MAX || old == UINT32_MAX || sts == UINT32_MAX) return false;
+    /* Must be GPIO function (func==0) and input (OE==0). */
+    if ((pin & ((15u << 2) | (1u << 9))) != 0u) return false;
+    /* Refuse if summary IRQ forwarding (bit 0) or PDC wakeup routing (bit 7) is already active. */
+    if ((old & 0x81u) != 0u) return false;
+
+    st->savedIntrCfg = old;
+    const uint32_t wanted = nvt_latch_cfg(old);
+    wr32(b, kTouchIntrCfg, wanted);
+    const uint32_t rb = rd32(b, kTouchIntrCfg);
+    if ((rb & 0x1Fu) != 0x16u || ((rb ^ old) & ~0x1Fu) != 0u) {
+        wr32(b, kTouchIntrCfg, old);
+        return false;
+    }
+    /* Clear any stale pending edge from host-download or configuration change. */
+    wr32(b, kTouchIntrSts, 0u);
+    st->intCfg = rb;
+    st->intSts = sts;
+    st->latchOwned = true;
+    return true;
+}
+
+void touchLatchRestore(BaldurTouchState *st)
+{
+    if (!st || !st->latchOwned || !st->tlmm.va) return;
+    wr32(st->tlmm.va, kTouchIntrCfg, st->savedIntrCfg);
+    wr32(st->tlmm.va, kTouchIntrSts, 0u);
+    st->intCfg = rd32(st->tlmm.va, kTouchIntrCfg);
+    st->latchOwned = false;
+}
+
+void touchLatchAck(void *ctx, uint32_t val)
+{
+    BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
+    if (st && st->tlmm.va) {
+        wr32(st->tlmm.va, kTouchIntrSts, val);
+    }
+}
+
+void touchWaitUs(BaldurTouchState *st, uint32_t waitUs, bool active)
+{
+    if (waitUs == 0u) return;
+    uint64_t dlAbs = 0ULL;
+    clock_interval_to_deadline(waitUs, 1000ULL, &dlAbs);
+    const uint64_t expectUs = touchNowUs() + waitUs;
+    if (assert_wait_deadline_with_leeway(
+            reinterpret_cast<event_t>(const_cast<uint32_t *>(&st->pollWake)),
+            THREAD_UNINT,
+            active ? TIMEOUT_URGENCY_SYS_CRITICAL : TIMEOUT_URGENCY_SYS_NORMAL,
+            dlAbs,
+            TIMEOUT_NO_LEEWAY) == THREAD_WAITING) {
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    const uint64_t wokeUs = touchNowUs();
+    if (wokeUs > expectUs) {
+        const uint64_t late = wokeUs - expectUs;
+        st->wakeLateUs = late;
+        if (late > st->wakeLateMaxUs) st->wakeLateMaxUs = late;
+    } else {
+        st->wakeLateUs = 0ULL;
+    }
+}
+
+void touchPublishSnapshot(BaldurTouchState *st, uint64_t nowUs)
+{
+    if (!st || !st->snapLock) return;
+    TouchStatusSnap s = {};
+    s.mode           = st->senseMode;
+    s.bus            = st->useGpioSpi ? 0u : (st->dmaReady ? 2u : 1u);
+    s.seHz           = st->seHz;
+    s.reqHz          = st->reqHz;
+    s.clockRc        = st->clockRc;
+    s.intCfg         = st->intCfg;
+    s.origCfg        = st->savedIntrCfg;
+    s.intSts         = st->intSts;
+    s.contacts       = st->contacts;
+    s.pen            = st->penPresent;
+    s.latchFallbacks = st->latchFallbacks;
+    s.irqCount       = st->irqCount;
+    s.edgeCount      = st->edgeCount;
+    s.edgeWhileLow   = st->edgeWhileLow;
+    s.fallbackCount  = st->fallbackCount;
+    s.readCount      = st->readCount;
+    s.validFrames    = st->validFrames;
+    s.hidFrames      = st->hidFrames;
+    s.uniqueFrames   = st->uniqueFrames;
+    s.dupFrames      = st->dupFrames;
+    s.spiUs          = st->spiUs;
+    s.spiMaxUs       = st->spiMaxUs;
+    s.readUs         = st->readUs;
+    s.hidUs          = st->hidUs;
+    s.hidMaxUs       = st->hidMaxUs;
+    s.wakeLateUs     = st->wakeLateUs;
+    s.wakeLateMaxUs  = st->wakeLateMaxUs;
+    s.readErrors     = st->readErrors;
+    s.hidErrors      = st->hidErrors;
+    s.wdtCount       = st->wdtCount;
+    s.liveHz         = nvt_rate_get(&st->hidRate, nowUs, &s.avgDtUs, &s.maxDtUs);
+    uint64_t dummyA = 0ULL, dummyM = 0ULL;
+    s.edgeHz         = nvt_rate_get(&st->edgeRate, nowUs, &dummyA, &dummyM);
+    s.moveHz         = nvt_rate_get(&st->moveRate, nowUs, &dummyA, &dummyM);
+
+    IOLockLock(st->snapLock);
+    st->snap = s;
+    IOLockUnlock(st->snapLock);
 }
 
 bool mapWin(RegWin &w, uint64_t phys, uint64_t size)
@@ -345,21 +582,26 @@ int geniSpiTransfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
     if (!st || len == 0 || len > 0xFFFFu) {
         return -22;
     }
+    const uint64_t t0 = touchNowUs();
+    int rc = 0;
     if (st->useGpioSpi) {
-        return gpioSpiTransfer(st, tx, rx, len);
-    }
-    if (!st->se19.va || !st->tlmm.va) {
+        rc = gpioSpiTransfer(st, tx, rx, len);
+    } else if (!st->se19.va || !st->tlmm.va) {
         return -22;
+    } else {
+        volatile uint32_t *csReg = reinterpret_cast<volatile uint32_t *>(
+            st->tlmm.va + BALDUR_SPI19_GPIO_CS * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u);
+        *csReg = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        IODelay(1);
+        rc = geni_spi_transfer(&st->spi, tx, rx, len, 0);
+        IODelay(1);
+        *csReg = 2u;
+        __asm__ volatile("dsb sy" ::: "memory");
     }
-    volatile uint32_t *csReg = reinterpret_cast<volatile uint32_t *>(
-        st->tlmm.va + BALDUR_SPI19_GPIO_CS * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u);
-    *csReg = 0u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    IODelay(1);
-    int rc = geni_spi_transfer(&st->spi, tx, rx, len, 0);
-    IODelay(1);
-    *csReg = 2u;
-    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t dt = touchNowUs() - t0;
+    st->spiUs = dt;
+    if (dt > st->spiMaxUs) st->spiMaxUs = dt;
     return rc;
 }
 
@@ -499,9 +741,16 @@ bool initSpi19Hardware(BaldurTouchState *st)
                 }
             }
         }
-        (void)geni_spi_set_clock(&st->spi, reqHz, seHz, selIdx);
+        st->seHz = seHz;
+        st->reqHz = reqHz;
+        st->clockRc = geni_spi_set_clock(&st->spi, reqHz, seHz, selIdx);
+        st->dmaReady = dmaReady;
         st->useGpioSpi = false;
     } else {
+        st->seHz = seHz;
+        st->reqHz = reqHz;
+        st->clockRc = irc;
+        st->dmaReady = false;
         initGpioSpiPins();
         st->useGpioSpi = true;
     }
@@ -586,100 +835,150 @@ void touchWorker(void *, wait_result_t)
     }
 
     struct baldur_touch_frame frame;
-    bool prevHadTouch = false;
+    bool sensorActive = false;
+    bool hidActive = false;
     bool prevHadPen = false;
     bool loggedContact = false;
-    uint16_t scanTime = 0;
+    bool wasAsleep = false;
 
     unsigned rawPollArg = 0u;
     (void)PE_parse_boot_argn("touch-raw-poll", &rawPollArg, sizeof(rawPollArg));
     const bool rawPoll = (rawPollArg != 0u);
+    st->rawPollForced = rawPoll;
 
-    unsigned badFrames = 0;
-    uint32_t idlePolls = 0;
-    uint32_t liftConfirm = 0;
-    for (;;) {
-        if (__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u ||
-            __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u ||
-            (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
-            if (prevHadTouch) baldur_hid_cancel_touch();
-            if (prevHadPen) baldur_hid_cancel_pen();
-            prevHadTouch = false;
-            prevHadPen = false;
-            idlePolls = 0u;
-            liftConfirm = 0u;
-            IOSleep(25);
-            continue;
-        }
-        baldur_hid_poll_display_pairing();
+    unsigned initMode = 2u;
+    (void)PE_parse_boot_argn("touch-sense", &initMode, sizeof(initMode));
+    if (initMode > 3u) initMode = 0u;
+    if (rawPoll) initMode = 0u;
 
-        /* GPIO 158 INT is active-high per baldur-touch.dtsi; do not hammer NT36536 SRAM at
-         * 500 Hz while INT == 0 during drags (24 ms = 12 x 2 ms active fallback, 32 ms idle). */
-        uint32_t intLvl = rd32(st->tlmm.va, BALDUR_TOUCH_GPIO_INT * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u;
-        if (!rawPoll && intLvl == 0u) {
-            if (prevHadTouch || prevHadPen) {
-                if (++idlePolls < 12u) {
-                    IOSleep(2);
-                    continue;
-                }
-            } else if (++idlePolls < 8u) {
-                IOSleep(4);
-                continue;
+    auto applySenseMode = [&](uint32_t req) {
+        if (rawPoll) req = 0u;
+        if (req > 3u) req = 0u;
+        if (req == 1u || req == 2u) {
+            if (!touchLatchArm(st)) {
+                st->latchFallbacks++;
+                req = (req == 1u) ? 0u : 3u;
             }
+        } else {
+            touchLatchRestore(st);
+            st->intCfg = rd32(st->tlmm.va, kTouchIntrCfg);
         }
+        st->senseMode = req;
+        __atomic_store_n(&st->senseLive, req, __ATOMIC_RELEASE);
+        st->hidRate = {};
+        st->edgeRate = {};
+        st->moveRate = {};
+        st->lastReadUs = 0ULL;
+        st->liftDueUs = 0ULL;
+        st->retryDueUs = 0ULL;
+        st->fastUntilUs = 0ULL;
+    };
+
+    __atomic_store_n(&st->senseReq, initMode, __ATOMIC_RELEASE);
+    applySenseMode(initMode);
+    printf("BALDUR Touch: sense=%u raw=%u int_cfg=0x%08x orig_cfg=0x%08x bus=%s clk=%u->%uHz(rc=%d)\n",
+           st->senseMode, rawPoll ? 1u : 0u, st->intCfg, st->savedIntrCfg,
+           st->useGpioSpi ? "gpio" : (st->dmaReady ? "dma" : "fifo"),
+           st->seHz, st->reqHz, st->clockRc);
+
+    unsigned badFrames = 0u;
+    uint32_t idlePolls = 0u;
+    uint32_t liftConfirm = 0u;
+    unsigned consecStuckEdges = 0u;
+    uint64_t lastSnapUs = 0ULL;
+
+    auto resetActiveState = [&](bool cancelHid) {
+        if (cancelHid) {
+            if (hidActive || st->releasePending) baldur_hid_cancel_touch();
+            if (prevHadPen) baldur_hid_cancel_pen();
+        }
+        sensorActive = false;
+        hidActive = false;
+        prevHadPen = false;
+        st->releasePending = false;
+        st->contacts = 0u;
+        st->penPresent = 0u;
+        st->liftDueUs = 0ULL;
+        st->retryDueUs = 0ULL;
+        st->fastUntilUs = 0ULL;
         idlePolls = 0u;
+        liftConfirm = 0u;
+        consecStuckEdges = 0u;
+        st->hidRate = {};
+        st->edgeRate = {};
+        st->moveRate = {};
+    };
 
-        int frc = baldur_nvt_read_frame(&st->nvt, &frame);
-        if (frc == 1) {
-            if (prevHadTouch) baldur_hid_cancel_touch();
-            if (prevHadPen) baldur_hid_cancel_pen();
-            prevHadTouch = false;
-            prevHadPen = false;
-            liftConfirm = 0u;
-            /* WDT recovery requested by NT36536. */
-            if (fwData && fwSize >= 4096u) {
-                baldur_nvt_sw_reset_idle(&st->nvt);
-                (void)baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize);
-            }
-            IOSleep(10);
-            continue;
-        }
-        if (frc != 0) {
-            if ((prevHadTouch || prevHadPen) && ++badFrames >= 25) {
-                if (prevHadTouch) baldur_hid_cancel_touch();
-                if (prevHadPen) baldur_hid_cancel_pen();
-                prevHadTouch = false;
-                prevHadPen = false;
-                liftConfirm = 0u;
-            }
-            IOSleep(4);
-            continue;
+    auto publishFrame = [&](uint64_t nowAbs, uint64_t nowUs, bool dedupEnabled, bool useTimedLift) {
+        st->validFrames++;
+        st->contacts = frame.count;
+        st->penPresent = (frame.pen_valid && frame.pen.present) ? 1u : 0u;
+
+        bool deferLift = false;
+        if (useTimedLift) {
+            deferLift = nvt_defer_lift(sensorActive || hidActive, frame.count, nowUs, &st->liftDueUs);
+        } else {
+            if (frame.count > 0u) liftConfirm = 0u;
+            deferLift = (!rawPoll && (sensorActive || hidActive) && frame.count == 0u && ++liftConfirm < 2u);
+            if (deferLift) idlePolls = 11u;
+            else if (frame.count > 0u || sensorActive || hidActive) liftConfirm = 0u;
         }
 
-        badFrames = 0;
-        uint64_t nowAbs = mach_absolute_time();
-        scanTime = (uint16_t)(scanTime + 40u);
-
-        if (frame.count > 0u) {
-            liftConfirm = 0u;
-        }
-        const bool deferLift = (!rawPoll && prevHadTouch && frame.count == 0u && ++liftConfirm < 2u);
         if (deferLift) {
-            idlePolls = 11u; /* Re-read in 2 ms to confirm genuine lift vs torn SRAM frame */
-        } else if (frame.count > 0u || prevHadTouch) {
-            liftConfirm = 0u;
+            sensorActive = true;
+        } else if (frame.count > 0u || hidActive || st->releasePending) {
             if (frame.count > 0u && baldur_cpufreq_kick_touch) {
                 baldur_cpufreq_kick_touch();
             }
-            int hidRc = baldur_hid_publish_touch(&frame, scanTime, nowAbs);
+            const uint64_t h0 = touchNowUs();
+            bool didSend = false, changed = false;
+            const int hidRc = baldur_hid_publish_touch_ex(&frame, nowAbs, dedupEnabled, &didSend, &changed);
+            const uint64_t hdt = touchNowUs() - h0;
+            st->hidUs = hdt;
+            if (hdt > st->hidMaxUs) st->hidMaxUs = hdt;
             if (!loggedContact && frame.count > 0u) {
-                printf("BALDUR Touch: first contact count=%u HID rc=%d\n", (unsigned)frame.count, hidRc);
+                printf("BALDUR Touch: first contact count=%u HID rc=%d mode=%u\n",
+                       (unsigned)frame.count, hidRc, st->senseMode);
                 loggedContact = true;
             }
             if (hidRc == 0) {
-                __atomic_fetch_add(&st->touchFrames, 1u, __ATOMIC_RELAXED);
+                st->retryDueUs = 0ULL;
+                if (didSend) {
+                    __atomic_fetch_add(&st->touchFrames, 1u, __ATOMIC_RELAXED);
+                    st->hidFrames++;
+                    st->lastHidUs = nowUs;
+                    if (frame.count > 0u) {
+                        nvt_rate_push(&st->hidRate, nowUs);
+                    } else {
+                        st->hidRate = {};
+                        st->moveRate = {};
+                        st->edgeRate = {};
+                    }
+                    if (changed) {
+                        st->uniqueFrames++;
+                        if (frame.count > 0u) {
+                            nvt_rate_push(&st->moveRate, nowUs);
+                            st->fastUntilUs = nowUs + kTouchTailUs;
+                        }
+                    }
+                } else if (frame.count > 0u) {
+                    st->dupFrames++;
+                }
+                hidActive = (frame.count > 0u);
+                st->releasePending = false;
+                if (frame.count > 0u) {
+                    st->fastUntilUs = nowUs + kTouchTailUs;
+                }
+            } else {
+                st->hidErrors++;
+                if (frame.count == 0u && hidActive) {
+                    st->releasePending = true;
+                    st->retryDueUs = nowUs + kTouchRetryUs;
+                }
             }
-            prevHadTouch = (frame.count > 0u);
+            sensorActive = (frame.count > 0u);
+        } else {
+            sensorActive = false;
         }
 
         if (frame.pen_valid && (frame.pen.present || prevHadPen)) {
@@ -690,9 +989,251 @@ void touchWorker(void *, wait_result_t)
                 __atomic_fetch_add(&st->penFrames, 1u, __ATOMIC_RELAXED);
             }
             prevHadPen = (frame.pen.present != 0u);
+            if (prevHadPen) st->fastUntilUs = nowUs + kTouchTailUs;
+        }
+    };
+
+    for (;;) {
+        if (__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u ||
+            (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
+            if (!wasAsleep) {
+                resetActiveState(true);
+                touchLatchRestore(st);
+                touchPublishSnapshot(st, touchNowUs());
+                wasAsleep = true;
+            }
+            IOSleep(25);
+            continue;
+        }
+        if (wasAsleep) {
+            wasAsleep = false;
+            const uint32_t req = __atomic_load_n(&st->senseReq, __ATOMIC_ACQUIRE);
+            applySenseMode(req);
+            baldur_hid_poll_display_pairing_now(true);
+        } else {
+            const uint32_t req = __atomic_load_n(&st->senseReq, __ATOMIC_ACQUIRE);
+            if (req != st->senseMode && !rawPoll) {
+                resetActiveState(true);
+                applySenseMode(req);
+            }
+            baldur_hid_poll_display_pairing();
         }
 
-        IOSleep((prevHadTouch || prevHadPen) ? 2u : 4u);
+        const uint32_t mode = st->senseMode;
+        if (mode == 2u) {
+            /* R166 default: SM8850P GPIO 158 rising-edge RAW latch (INTR_ENABLE=0, ACK-before-SPI). */
+            bool drainedAny = false;
+            for (unsigned burst = 0u; burst < 4u; ++burst) {
+                uint64_t nowAbs = 0ULL;
+                const uint64_t nowUs = touchNowUs(&nowAbs);
+                const bool active = sensorActive || hidActive || prevHadPen ||
+                                    st->releasePending || (nowUs < st->fastUntilUs);
+                uint64_t fallbackDue = st->lastReadUs
+                    ? (st->lastReadUs + (active ? kTouchFallbackUs : kTouchIdleReadUs))
+                    : 0ULL;
+                if (st->retryDueUs != 0ULL && (fallbackDue == 0ULL || st->retryDueUs < fallbackDue)) {
+                    fallbackDue = st->retryDueUs;
+                }
+                const uint32_t sts = rd32(st->tlmm.va, kTouchIntrSts);
+                const uint32_t intLvl = rd32(st->tlmm.va, kTouchIO) & 1u;
+                const int why = nvt_due(sts, nowUs, st->liftDueUs, fallbackDue);
+                if (why == NVT_BAD) {
+                    st->latchFallbacks++;
+                    touchLatchRestore(st);
+                    st->senseMode = 3u;
+                    __atomic_store_n(&st->senseLive, 3u, __ATOMIC_RELEASE);
+                    break;
+                }
+                if (why == NVT_WAIT) {
+                    break;
+                }
+                drainedAny = true;
+                if (why == NVT_EDGE) {
+                    st->intSts = sts;
+                    st->edgeCount++;
+                    if (intLvl == 0u) st->edgeWhileLow++;
+                    nvt_rate_push(&st->edgeRate, nowUs);
+                } else if (why == NVT_FALLBACK) {
+                    st->fallbackCount++;
+                }
+
+                st->readCount++;
+                const uint64_t r0 = touchNowUs();
+                const int frc = nvt_read_due(&st->nvt, &frame, why, touchLatchAck);
+                st->readUs = touchNowUs() - r0;
+                st->lastReadUs = touchNowUs(&nowAbs);
+
+                if (why == NVT_EDGE) {
+                    const uint32_t postSts = rd32(st->tlmm.va, kTouchIntrSts);
+                    if ((postSts & 1u) != 0u && frame.count == 0u && !frame.pen.present) {
+                        if (++consecStuckEdges >= 64u) {
+                            st->latchFallbacks++;
+                            touchLatchRestore(st);
+                            st->senseMode = 3u;
+                            __atomic_store_n(&st->senseLive, 3u, __ATOMIC_RELEASE);
+                            break;
+                        }
+                    } else {
+                        consecStuckEdges = 0u;
+                    }
+                }
+
+                if (frc == 1) {
+                    st->wdtCount++;
+                    resetActiveState(true);
+                    if (fwData && fwSize >= 4096u) {
+                        baldur_nvt_sw_reset_idle(&st->nvt);
+                        const int dlRc = baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize);
+                        if (dlRc != 0) st->readErrors++;
+                        if (st->latchOwned) wr32(st->tlmm.va, kTouchIntrSts, 0u);
+                    }
+                    touchPublishSnapshot(st, touchNowUs());
+                    IOSleep(10);
+                    break;
+                }
+                if (frc != 0) {
+                    st->readErrors++;
+                    if ((sensorActive || hidActive || prevHadPen) && ++badFrames >= 25u) {
+                        resetActiveState(true);
+                    }
+                    touchPublishSnapshot(st, touchNowUs());
+                    touchWaitUs(st, 2000u, false);
+                    break;
+                }
+                badFrames = 0u;
+                publishFrame(nowAbs, st->lastReadUs, true, true);
+            }
+
+            const uint64_t nowUs = touchNowUs();
+            if (drainedAny || (nowUs >= lastSnapUs + 20000ULL)) {
+                touchPublishSnapshot(st, nowUs);
+                lastSnapUs = nowUs;
+            }
+            if (st->senseMode == 2u) {
+                const bool active = sensorActive || hidActive || prevHadPen ||
+                                    st->releasePending || (nowUs < st->fastUntilUs);
+                uint32_t waitUs = active ? kTouchActiveUs : kTouchIdleUs;
+                if (st->liftDueUs > nowUs && (st->liftDueUs - nowUs) < waitUs) {
+                    waitUs = (uint32_t)(st->liftDueUs - nowUs);
+                }
+                if (st->retryDueUs > nowUs && (st->retryDueUs - nowUs) < waitUs) {
+                    waitUs = (uint32_t)(st->retryDueUs - nowUs);
+                }
+                if ((rd32(st->tlmm.va, kTouchIntrSts) & 1u) == 0u) {
+                    touchWaitUs(st, waitUs, active);
+                }
+            }
+            continue;
+        }
+
+        if (mode == 3u) {
+            /* Timed 2 ms active / 8 ms idle SPI poll without interrupt registers + exact dedup. */
+            uint64_t nowAbs = 0ULL;
+            st->readCount++;
+            const uint64_t r0 = touchNowUs();
+            const int frc = baldur_nvt_read_frame(&st->nvt, &frame);
+            st->readUs = touchNowUs() - r0;
+            const uint64_t nowUs = touchNowUs(&nowAbs);
+            st->lastReadUs = nowUs;
+            if (frc == 1) {
+                st->wdtCount++;
+                resetActiveState(true);
+                if (fwData && fwSize >= 4096u) {
+                    baldur_nvt_sw_reset_idle(&st->nvt);
+                    if (baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize) != 0) st->readErrors++;
+                }
+                touchPublishSnapshot(st, touchNowUs());
+                IOSleep(10);
+                continue;
+            }
+            if (frc != 0) {
+                st->readErrors++;
+                if ((sensorActive || hidActive || prevHadPen) && ++badFrames >= 25u) {
+                    resetActiveState(true);
+                }
+                touchPublishSnapshot(st, nowUs);
+                touchWaitUs(st, 4000u, false);
+                continue;
+            }
+            badFrames = 0u;
+            publishFrame(nowAbs, nowUs, true, true);
+            touchPublishSnapshot(st, nowUs);
+            const bool active = sensorActive || hidActive || prevHadPen ||
+                                st->releasePending || (nowUs < st->fastUntilUs);
+            touchWaitUs(st, active ? 2000u : 8000u, active);
+            continue;
+        }
+
+        /* Mode 0 (R165 baseline) and Mode 1 (Shadow: observes RAW latch edges while keeping R165 gating). */
+        const uint32_t intLvl = rd32(st->tlmm.va, kTouchIO) & 1u;
+        if (mode == 1u && st->latchOwned) {
+            const uint32_t sts = rd32(st->tlmm.va, kTouchIntrSts);
+            if (sts != UINT32_MAX && (sts & 1u) != 0u) {
+                st->intSts = sts;
+                st->edgeCount++;
+                if (intLvl == 0u) st->edgeWhileLow++;
+                nvt_rate_push(&st->edgeRate, touchNowUs());
+                wr32(st->tlmm.va, kTouchIntrSts, 0u);
+            }
+        }
+        if (!rawPoll && intLvl == 0u) {
+            if (sensorActive || hidActive || prevHadPen) {
+                if (++idlePolls < 12u) {
+                    const uint64_t tNow = touchNowUs();
+                    if (tNow >= lastSnapUs + 20000ULL) {
+                        touchPublishSnapshot(st, tNow);
+                        lastSnapUs = tNow;
+                    }
+                    IOSleep(2);
+                    continue;
+                }
+            } else if (++idlePolls < 8u) {
+                const uint64_t tNow = touchNowUs();
+                if (tNow >= lastSnapUs + 20000ULL) {
+                    touchPublishSnapshot(st, tNow);
+                    lastSnapUs = tNow;
+                }
+                IOSleep(4);
+                continue;
+            }
+            st->fallbackCount++;
+        }
+        idlePolls = 0u;
+
+        st->readCount++;
+        const uint64_t r0 = touchNowUs();
+        const int frc = baldur_nvt_read_frame(&st->nvt, &frame);
+        st->readUs = touchNowUs() - r0;
+        if (frc == 1) {
+            st->wdtCount++;
+            resetActiveState(true);
+            if (fwData && fwSize >= 4096u) {
+                baldur_nvt_sw_reset_idle(&st->nvt);
+                if (baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize) != 0) st->readErrors++;
+            }
+            touchPublishSnapshot(st, touchNowUs());
+            IOSleep(10);
+            continue;
+        }
+        if (frc != 0) {
+            st->readErrors++;
+            if ((sensorActive || hidActive || prevHadPen) && ++badFrames >= 25u) {
+                resetActiveState(true);
+            }
+            touchPublishSnapshot(st, touchNowUs());
+            IOSleep(4);
+            continue;
+        }
+
+        badFrames = 0u;
+        uint64_t nowAbs = 0ULL;
+        const uint64_t nowUs = touchNowUs(&nowAbs);
+        st->lastReadUs = nowUs;
+        publishFrame(nowAbs, nowUs, false, false);
+        touchPublishSnapshot(st, nowUs);
+        lastSnapUs = nowUs;
+        IOSleep((sensorActive || hidActive || prevHadPen) ? 2u : 4u);
     }
 }
 
@@ -814,6 +1355,7 @@ void baldur_touch_start(void)
     if (!gTs) {
         gTs = static_cast<BaldurTouchState *>(IOMallocZeroData(sizeof(BaldurTouchState)));
         if (!gTs) return;
+        gTs->snapLock = IOLockAlloc();
         gTs->panelAwake = 1u;
     }
     if (__atomic_exchange_n(&gTs->started, 1u, __ATOMIC_ACQ_REL)) {
@@ -834,7 +1376,9 @@ void baldur_touch_start(void)
         gTs->rxScratch = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_NVT_XFER_CHUNK + 16u));
         gTs->panelEnabled = gTs->txScratch && gTs->rxScratch;
         thread_t t1 = nullptr;
-        if (gTs->panelEnabled && kernel_thread_start(touchWorker, nullptr, &t1) == KERN_SUCCESS) {
+        if (gTs->panelEnabled &&
+            (kernel_thread_start_priority(touchWorker, nullptr, BASEPRI_KERNEL + 2, &t1) == KERN_SUCCESS ||
+             kernel_thread_start(touchWorker, nullptr, &t1) == KERN_SUCCESS)) {
             thread_deallocate(t1);
         } else {
             gTs->panelEnabled = false;
@@ -863,6 +1407,71 @@ void baldur_touch_get_stats(uint32_t *touch_frames, uint32_t *pen_frames,
     if (pen_frames)   *pen_frames   = gTs ? __atomic_load_n(&gTs->penFrames, __ATOMIC_RELAXED) : 0u;
     if (btn_events)   *btn_events   = gTs ? __atomic_load_n(&gTs->btnEvents, __ATOMIC_RELAXED) : 0u;
     if (lid_closed)   *lid_closed   = __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE);
+}
+
+int baldur_touch_get_sense_mode(void)
+{
+    return gTs ? (int)__atomic_load_n(&gTs->senseLive, __ATOMIC_ACQUIRE) : -1;
+}
+
+int baldur_touch_set_sense_mode(int mode)
+{
+    if (!gTs || !gTs->panelEnabled) return ENODEV;
+    if (gTs->rawPollForced) return EBUSY;
+    if (mode < 0 || mode > 3) return EINVAL;
+    __atomic_store_n(&gTs->senseReq, (uint32_t)mode, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTs->pollWake)));
+    return 0;
+}
+
+size_t baldur_touch_format_status(char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return 0u;
+    if (!gTs || !gTs->snapLock) {
+        int n = snprintf(buf, cap, "mode=unavailable");
+        return (n > 0 && (size_t)n < cap) ? (size_t)n : (n > 0 ? cap - 1u : 0u);
+    }
+    TouchStatusSnap s = {};
+    IOLockLock(gTs->snapLock);
+    s = gTs->snap;
+    IOLockUnlock(gTs->snapLock);
+    const char *busName = (s.bus == 2u) ? "dma" : (s.bus == 1u ? "fifo" : "gpio");
+    int n = snprintf(
+        buf, cap,
+        "mode=%u bus=%s clk=%u->%uHz(rc=%d) irq=%llu edge_cnt=%llu edge_low=%llu fallback_cnt=%llu "
+        "reads=%llu frames=%llu hid=%llu unique=%llu dup=%llu "
+        "live_hz=%u edge_hz=%u move_hz=%u avg_dt_us=%llu max_dt_us=%llu "
+        "spi_us=%llu spi_max_us=%llu read_us=%llu hid_us=%llu hid_max_us=%llu "
+        "wake_late_us=%llu wake_late_max_us=%llu "
+        "int_cfg=0x%08x orig_cfg=0x%08x int_sts=0x%x contacts=%u pen=%u "
+        "spi_err=%llu hid_err=%llu wdt=%llu latch_fb=%u",
+        s.mode, busName, s.seHz, s.reqHz, s.clockRc,
+        (unsigned long long)s.irqCount,
+        (unsigned long long)s.edgeCount,
+        (unsigned long long)s.edgeWhileLow,
+        (unsigned long long)s.fallbackCount,
+        (unsigned long long)s.readCount,
+        (unsigned long long)s.validFrames,
+        (unsigned long long)s.hidFrames,
+        (unsigned long long)s.uniqueFrames,
+        (unsigned long long)s.dupFrames,
+        s.liveHz, s.edgeHz, s.moveHz,
+        (unsigned long long)s.avgDtUs,
+        (unsigned long long)s.maxDtUs,
+        (unsigned long long)s.spiUs,
+        (unsigned long long)s.spiMaxUs,
+        (unsigned long long)s.readUs,
+        (unsigned long long)s.hidUs,
+        (unsigned long long)s.hidMaxUs,
+        (unsigned long long)s.wakeLateUs,
+        (unsigned long long)s.wakeLateMaxUs,
+        s.intCfg, s.origCfg, s.intSts, s.contacts, s.pen,
+        (unsigned long long)s.readErrors,
+        (unsigned long long)s.hidErrors,
+        (unsigned long long)s.wdtCount,
+        s.latchFallbacks);
+    if (n < 0) return 0u;
+    return ((size_t)n < cap) ? (size_t)n : (cap - 1u);
 }
 
 } /* extern "C" */

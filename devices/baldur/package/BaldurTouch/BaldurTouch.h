@@ -5,6 +5,7 @@
 #define BALDUR_TOUCH_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -78,15 +79,21 @@ extern volatile uint32_t native_keyboard_lid_closed;
 /* Start NT36536 touch/pen + buttons + magnetic folio Hall lid subsystem. */
 void baldur_touch_start(void);
 void baldur_touch_set_panel_awake(bool awake);
-void baldur_touch_get_stats(uint32_t *touch_frames, uint32_t *pen_frames,
-                            uint32_t *btn_events, uint32_t *lid_closed);
+void   baldur_touch_get_stats(uint32_t *touch_frames, uint32_t *pen_frames,
+                              uint32_t *btn_events, uint32_t *lid_closed);
+size_t baldur_touch_format_status(char *buf, size_t cap);
+int    baldur_touch_get_sense_mode(void);
+int    baldur_touch_set_sense_mode(int mode);
 
 /* Internal HID publisher interface (BaldurHidInput.cpp). */
 int  baldur_hid_init(bool panelEnabled);
 void baldur_hid_cancel_touch(void);
 void baldur_hid_cancel_pen(void);
 void baldur_hid_poll_display_pairing(void);
+void baldur_hid_poll_display_pairing_now(bool force);
 int  baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t scan_time, uint64_t ts_abs);
+int  baldur_hid_publish_touch_ex(const struct baldur_touch_frame *frame, uint64_t ts_abs,
+                                 bool dedup_enabled, bool *did_send, bool *changed);
 int  baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs);
 int  baldur_hid_publish_buttons(uint32_t mask);
 void baldur_hid_notify_lid(bool closed);

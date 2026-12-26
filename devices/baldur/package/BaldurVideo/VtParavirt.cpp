@@ -82,6 +82,7 @@ volatile uint32_t vt_paravirt_closes;
 struct vt_paravirt_record vt_paravirt_log[LogEntries];
 volatile uint64_t vt_paravirt_capture_pa;
 int vt_paravirt_attach(void);
+int vt_paravirt_publish(void);
 }
 
 // The first message of each type and direction, whole, into the capture region.
@@ -316,61 +317,87 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
 VT_LATE_INIT(VtParavirt)
 #endif
 
-// Publishes the service on IOResources, once.
+// Publishes the service on IOResources, once. Caller holds publishLock.
 static int publish(void) {
     if (vt_paravirt_stage != 1) return vt_paravirt_stage == 2 ? 0 : -1;
     if (!vt_host_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
-    capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
-                                                               IOOptionBits(kIOMemoryPhysicallyContiguous),
-                                                               CaptureEntries * CaptureBytes, 0x0000fffffffff000ULL);
-    captureLock = IOLockAlloc();
-    if (capture) {
-        bzero(capture->getBytesNoCopy(), CaptureEntries * CaptureBytes);
-        vt_paravirt_capture_pa = capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    IOBufferMemoryDescriptor *cap = capture;
+    IOLock *capLock = captureLock;
+    bool newCap = false, newCapLock = false;
+    if (!cap) {
+        cap = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
+                                                             IOOptionBits(kIOMemoryPhysicallyContiguous),
+                                                             CaptureEntries * CaptureBytes, 0x0000fffffffff000ULL);
+        newCap = (cap != nullptr);
+    }
+    if (!capLock) {
+        capLock = IOLockAlloc();
+        newCapLock = (capLock != nullptr);
     }
     IOService *resources = IOService::getResourceService();
     AppleVideoToolboxParavirtualizationDriver *driver = OSTypeAlloc(AppleVideoToolboxParavirtualizationDriver);
     if (!driver || !resources || !driver->init() || !driver->attach(resources)) {
         OSSafeReleaseNULL(driver);
+        if (newCap && cap) cap->release();
+        if (newCapLock && capLock) IOLockFree(capLock);
         return -1;
     }
+    if (newCap && cap) {
+        bzero(cap->getBytesNoCopy(), CaptureEntries * CaptureBytes);
+        capture = cap;
+        vt_paravirt_capture_pa = cap->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    }
+    if (newCapLock && capLock) captureLock = capLock;
     if (!driver->start(resources)) {
         driver->detach(resources);
         driver->release();
         return -1;
     }
     driver->release();
-    vt_paravirt_stage = 2;
+    __atomic_store_n(&vt_paravirt_stage, 2U, __ATOMIC_RELEASE);
     return 0;
 }
 
 static IOLock *publishLock;
 
+int vt_paravirt_publish(void) {
+    if (!publishLock) return ENXIO;
+    IOLockLock(publishLock);
+    int rc = 0;
+    const uint32_t st = __atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE);
+    if (st == 2U) {
+        rc = 0;
+    } else if (st != 1U) {
+        rc = ENXIO;
+    } else {
+        rc = publish() == 0 ? 0 : EIO;
+    }
+    IOLockUnlock(publishLock);
+    return rc;
+}
+
 static int vt_paravirt_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
-    int value = int(vt_paravirt_stage);
+    int value = int(__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE));
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value != 1) return EINVAL;
-    IOLockLock(publishLock);
-    const int published = publish();
-    IOLockUnlock(publishLock);
-    return published ? EIO : 0;
+    return vt_paravirt_publish();
 }
 
 static struct sysctl_oid vt_paravirt_oid;
 
-// Registers the classes in their own OSMetaClass module load (the static initializer staged for this call, as the other board
-// classes are) and the sysctl, and with vt-paravirt=1 publishes the service.
+// Registers the classes in their own OSMetaClass module load and the sysctl.
+// Service publication is deferred to vt_paravirt_publish() once Iris VPU 4.0 reaches READY.
 int vt_paravirt_attach(void) {
-    if (vt_paravirt_stage) return -1;
+    if (__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE)) return -1;
 #if !VT_NATIVE_KEXT
     void *module = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!module) return -1;
     vt_late_init_VtParavirt();
     if (OSMetaClass::postModLoad(module)) return -1;
 #endif   // a native kext's classes are registered as it loads
-    vt_paravirt_stage = 1;
     if (!(publishLock = IOLockAlloc())) return -1;
+    __atomic_store_n(&vt_paravirt_stage, 1U, __ATOMIC_RELEASE);
     vt_paravirt_oid.oid_parent = &sysctl__kern_children;
     vt_paravirt_oid.oid_number = OID_AUTO;
     // CTLFLAG_OID2: the structure carries oid_descr and oid_version (SYSCTL_OID sets it; arm64 panics without it).
@@ -381,11 +408,5 @@ int vt_paravirt_attach(void) {
     vt_paravirt_oid.oid_descr = "VideoToolbox paravirtualization stage";
     vt_paravirt_oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&vt_paravirt_oid);
-    uint32_t enabled = 0;   // Baldur R164: opt-in by default; enable via vt-paravirt=1 or sysctl kern.vt_paravirt=1
-    PE_parse_boot_argn("vt-paravirt", &enabled, sizeof enabled);
-    if (enabled != 1) return 0;
-    IOLockLock(publishLock);
-    const int rc = publish();
-    IOLockUnlock(publishLock);
-    return rc;
+    return 0;
 }
