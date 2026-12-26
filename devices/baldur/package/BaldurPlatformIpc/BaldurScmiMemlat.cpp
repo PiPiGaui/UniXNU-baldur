@@ -30,10 +30,35 @@ static Window tx, ram;
 static Ml state;
 static IOLock *lockML;
 static thread_call_t taskML;
+static thread_call_t voteML;
+static int autoML, prevGoalML;
+static uint64_t untilML, retryML;
 
 /* 0 pending, 1 disabled, 2 running, 3 failed */
 static int phase;
 static int initRC, lastRC;
+
+static void runML(thread_call_param_t, thread_call_param_t)
+{
+	IOLockLock(lockML);
+	if (__atomic_load_n(&autoML, __ATOMIC_ACQUIRE)) {
+		const uint64_t now = mach_absolute_time();
+		const uint64_t end = __atomic_load_n(&untilML, __ATOMIC_ACQUIRE);
+		const int goal = end > now ? 1 : 0;
+		if (now >= retryML || goal != prevGoalML) {
+			prevGoalML = goal;
+			retryML = 0;
+			if (lastRC || state.mode != goal) lastRC = ml_floor(&state, goal);
+			if (lastRC) clock_interval_to_deadline(1000, NSEC_PER_MSEC, &retryML);
+		}
+		uint64_t wake = goal ? end : 0;
+		if (retryML && (!wake || retryML < wake)) wake = retryML;
+		if (wake) thread_call_enter_delayed(voteML, wake);
+		const uint64_t fresh = __atomic_load_n(&untilML, __ATOMIC_ACQUIRE);
+		if (goal != (fresh > mach_absolute_time() ? 1 : 0)) thread_call_enter(voteML);
+	}
+	IOLockUnlock(lockML);
+}
 
 static bool mapML(Window &w, uint64_t pa,
                   uint32_t len)
@@ -165,12 +190,31 @@ static void initML(thread_call_param_t,
 		initRC, state.param, state.status, state.serial
 	);
 
+	uint32_t en = 1;
+	(void)PE_parse_boot_argn("baldur-memlat-auto", &en, sizeof(en));
+	if (!initRC) {
+		voteML = thread_call_allocate_with_options(
+			runML, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	}
+	__atomic_store_n(&autoML, (voteML && en == 1) ? 1 : 0, __ATOMIC_RELEASE);
+
 	__atomic_store_n(
 		&phase, initRC ? 3 : 2, __ATOMIC_RELEASE
 	);
+	if (voteML && en == 1) thread_call_enter(voteML);
 }
 
 } /* namespace */
+
+extern "C" void baldur_memlat_hint(int up)
+{
+	if (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) != 2 || !voteML) return;
+	uint64_t end = 0;
+	if (up) clock_interval_to_deadline(1500, NSEC_PER_MSEC, &end);
+	const uint64_t prev = __atomic_exchange_n(&untilML, end, __ATOMIC_ACQ_REL);
+	if ((up ? prev <= mach_absolute_time() : prev != 0) &&
+	    __atomic_load_n(&autoML, __ATOMIC_ACQUIRE)) thread_call_enter(voteML);
+}
 
 extern "C" void baldur_memlat_schedule_start(void)
 {
@@ -233,16 +277,19 @@ static int memlat_read SYSCTL_HANDLER_ARGS
 		IOLockLock(lockML);
 
 		int rc = ml_read(&state, &v);
+		const int qos = v.max[2] ? 1 : ((v.valid & 0x780U) == 0x780U ? 0 : -1);
 
 		snprintf(
 			b, sizeof(b),
 			"phase=2 floor=%d floor_rc=%d "
 			"rollback=%d get_rc=%d st=%d "
 			"valid=0x%x bad=0x%x "
-			"ddr_khz=%u llcc_khz=%u qos=%u seq=%u",
+			"ddr_khz=%u llcc_khz=%u qos=%d seq=%u "
+			"qos_raw=%u,%u,%u,%u",
 			state.mode, lastRC, state.rollback,
 			rc, state.status, v.valid, v.bad,
-			v.max[0], v.max[1], v.max[2], state.serial
+			v.max[0], v.max[1], qos, state.serial,
+			v.qos_raw[0], v.qos_raw[1], v.qos_raw[2], v.qos_raw[3]
 		);
 
 		IOLockUnlock(lockML);
@@ -261,7 +308,7 @@ static int memlat_ctl SYSCTL_HANDLER_ARGS
 		return ENXIO;
 
 	IOLockLock(lockML);
-	int mode = state.mode;
+	int mode = arg2 ? __atomic_load_n(&autoML, __ATOMIC_ACQUIRE) : state.mode;
 	IOLockUnlock(lockML);
 
 	if (req->newptr &&
@@ -274,10 +321,19 @@ static int memlat_ctl SYSCTL_HANDLER_ARGS
 	if ((unsigned)mode > 1) return EINVAL;
 
 	IOLockLock(lockML);
-
-	lastRC = ml_floor(&state, mode);
-	e = lastRC ? EIO : 0;
-
+	if (arg2 && mode) {
+		if (!voteML) {
+			e = ENOMEM;
+		} else {
+			__atomic_store_n(&autoML, 1, __ATOMIC_RELEASE);
+			thread_call_enter(voteML);
+		}
+	} else {
+		__atomic_store_n(&autoML, 0, __ATOMIC_RELEASE);
+		retryML = 0;
+		lastRC = ml_floor(&state, mode);
+		e = lastRC ? EIO : 0;
+	}
 	IOLockUnlock(lockML);
 
 	return e;
@@ -288,6 +344,13 @@ SYSCTL_PROC(
 	CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 	NULL, 0, memlat_read, "A",
 	"On-demand CPUCP memory votes"
+);
+
+SYSCTL_PROC(
+	_hw, OID_AUTO, baldur_memlat_auto,
+	CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+	NULL, 1, memlat_ctl, "I",
+	"1 automatic DDR/LLCC boost, 0 manual adaptive"
 );
 
 SYSCTL_PROC(

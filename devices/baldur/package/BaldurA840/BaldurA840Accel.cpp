@@ -99,6 +99,15 @@ bool AGXAccelerator::start(IOService *provider)
     const char *plugin = useNative != 0 ? "BaldurNativeMetal" : "NativeAdrenoMetal";
     setProperty("MetalPluginName", plugin);
     setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    uint32_t enableGl = 1;
+    PE_parse_boot_argn("baldur-a840-gl", &enableGl, sizeof(enableGl));
+    if (enableGl != 0) {
+        setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+        setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+    }
+    setProperty("model", "Qualcomm Adreno 840");
+    setProperty("gpu-core-count", 12ULL, 32);
+    setProperty("CommandSubmissionEnabled", kOSBooleanTrue);
     setProperty("NativeAdrenoCoherentImports", 0ULL, 32);
     setProperty("NativeAdrenoImportClean", 1ULL, 32);
     setProperty("NativeSandboxGrantProcess",

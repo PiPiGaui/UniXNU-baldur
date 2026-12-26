@@ -25,6 +25,15 @@
 *.age
 *.key
 age.key
+/agent.md
+*.efi
+*.dbr
+*.macho
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.zip
 
 # Compiled / temporary files
 __pycache__/

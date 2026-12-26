@@ -2004,6 +2004,9 @@ void btWorkerThread(void *arg, wait_result_t) {
 	}
 
 	wuji_bt_tx_filter_init(&st->txFilter);
+	uint32_t btMaskPol = 2U;
+	(void)PE_parse_boot_argn("tb-bt-mask", &btMaskPol, sizeof(btMaskPol));
+	st->txFilter.mask_policy = (btMaskPol <= 2U) ? (uint8_t)btMaskPol : 2U;
 	struct qbt_transport_ops tops = { st, wakeWorker, transportPowerCb };
 	if (qbt_transport_init(&tops) == 0) {
 		st->transportInited = true;

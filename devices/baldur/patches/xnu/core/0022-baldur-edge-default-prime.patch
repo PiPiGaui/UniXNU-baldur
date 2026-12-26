@@ -1,0 +1,115 @@
+﻿Subject: [PATCH] baldur: promote active DEFAULT QoS user threads onto Prime cores on AC/interactive
+
+Apply after 0018-baldur-edge.patch. Driven by BaldurScmiCpufreq's expiring
+baldur_edge_df_until timestamp (low 2 bits = effective mode, 96 ms TTL).
+Boot-arg baldur-edge-df=0 restores R161 placement; 1=AC only, 2=battery only,
+3=both (default). Preserves SYSTEM/BACKGROUND/VM/IO_STORAGE/EFFICIENT isolation
+and full 8-core spill when Prime capacity is saturated.
+
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1385,6 +1385,16 @@
+ /* R161 power-aware Edge mode: 1=AC/bypass (2P+6E aggressive, UI on Prime),
+  * 2=Battery (UI anchored on Prime, BG/UT isolated on E), 3=legacy R160 spread. */
+ uint32_t baldur_edge_active_mode = 1;
++/* R169: expiring absolute deadline (low 2 bits = mode) authorizing DEFAULT QoS
++ * user threads to prefer the 2 Prime cores (4.608 GHz). */
++uint64_t baldur_edge_df_until;
++static inline bool
++baldur_edge_df_live(uint32_t mode)
++{
++	uint64_t w = os_atomic_load(&baldur_edge_df_until, acquire);
++	return (mode == 1U || mode == 2U) && (w & 3ULL) == mode &&
++	    (w & ~3ULL) > mach_absolute_time();
++}
+ static uint32_t baldur_edge_pending; /* 0 owned (init first), 1..3 queued, UINT32_MAX idle */
+ static void baldur_edge_drain(void);
+ static pset_id_t
+@@ -1569,10 +1579,24 @@
+  */
+ 
+ static pset_id_t
+-sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
++baldur_group_pref(sched_clutch_bucket_group_t clutch_bucket_group, __unused bool extra)
+ {
+ 	pset_id_t id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
+ #if defined(BCM2837) && !SCHED_TEST_HARNESS
++	if (extra && id == sched_boot_pset->pset_id &&
++	    clutch_bucket_group == &clutch_bucket_group->scbg_clutch->sc_clutch_groups[TH_BUCKET_SHARE_DF] &&
++	    baldur_edge_df_live(os_atomic_load(&baldur_edge_active_mode, acquire))) {
++		struct thread_group *tg = clutch_bucket_group->scbg_clutch->sc_tg;
++		if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_EFFICIENT) == 0) {
++			pset_id_t p = baldur_edge_prime_pset_id();
++			processor_set_t ps = p < sched_num_psets ?
++			    os_atomic_load(&pset_array[p], acquire) : PROCESSOR_SET_NULL;
++			if (ps != PROCESSOR_SET_NULL && ps->pset_type == PSET_AMP_P &&
++			    pset_is_recommended(ps) && pset_available_cpu_count(ps) > 0) {
++				id = p;
++			}
++		}
++	}
+ 	/* tg_id is assigned *after* sched_clutch_init_with_thread_group.
+ 	 * Testing it in the initializer would classify every group as SYSTEM. */
+ 	if (id != sched_boot_pset->pset_id) {
+@@ -1593,6 +1617,12 @@
+ 	}
+ #endif
+ 	return id;
++}
++
++static pset_id_t
++sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
++{
++	return baldur_group_pref(clutch_bucket_group, true);
+ }
+ 
+ static pset_id_t
+@@ -1601,8 +1631,8 @@
+ 	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket->scb_group);
+ }
+ 
+-pset_id_t
+-sched_edge_thread_preferred_pset(thread_t thread)
++static pset_id_t
++baldur_thread_pref(thread_t thread, __unused bool extra)
+ {
+ 	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread)) {
+ 		/* For threads bound to a specific pset, return the bound pset id */
+@@ -1638,7 +1668,20 @@
+ 	}
+ #endif
+ 	sched_clutch_bucket_group_t clutch_bucket_group = &clutch->sc_clutch_groups[sched_bucket];
++#if defined(BCM2837) && !SCHED_TEST_HARNESS
++	if (!extra || get_threadtask(thread) == kernel_task ||
++	    (thread->sched_flags & TH_SFLAG_DEPRESSED_MASK) != 0 ||
++	    sched_bucket != TH_BUCKET_SHARE_DF) {
++		return baldur_group_pref(clutch_bucket_group, false);
++	}
++#endif
+ 	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket_group);
++}
++
++pset_id_t
++sched_edge_thread_preferred_pset(thread_t thread)
++{
++	return baldur_thread_pref(thread, true);
+ }
+ 
+ /*
+@@ -6089,8 +6132,13 @@
+ 			const uint32_t p_cap = (uint32_t)MAX(pset_available_cpu_count(preferred_pset), 0);
+ 			const uint32_t p_depth = os_atomic_load(&preferred_pset->pset_runnable_depth[thread->th_sched_bucket], relaxed);
+ 			const uint32_t thresh = (bmode == 2U) ? (p_cap + 1U) : p_cap;
+-			if ((thread->th_sched_bucket == TH_BUCKET_SHARE_IN && !shared_rsrc_thread)
+-			    ? (p_depth < p_cap) : (p_depth <= thresh)) {
++			const bool extra_full = thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++			    !shared_rsrc_thread && p_depth >= p_cap && p_depth <= thresh &&
++			    baldur_edge_df_live(bmode) &&
++			    baldur_thread_pref(thread, false) != preferred_pset->pset_id;
++			if (!extra_full &&
++			    ((thread->th_sched_bucket == TH_BUCKET_SHARE_IN && !shared_rsrc_thread)
++			    ? (p_depth < p_cap) : (p_depth <= thresh))) {
+ 				return false;
+ 			}
+ 		}

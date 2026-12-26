@@ -233,6 +233,10 @@ int      gRxLastError = 0;
 uint32_t gRxNoBuffer = 0U;
 uint32_t gTxFrames = 0U;
 uint32_t gTxRefused = 0U;
+uint32_t gTxOwned = 0U;
+uint32_t gTxBadLen = 0U;
+uint32_t gRxTapMode = 0U;
+uint32_t gRxBatch = 64U;
 uint32_t gScanReqs = 0U;
 uint32_t gScanDones = 0U;
 uint32_t gScanCached = 0U;
@@ -782,16 +786,23 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 		return;
 	}
 
+	ifnet_t const ifp = gIf;
+	void *const eh = mbuf_data(m);
 	mbuf_pkthdr_setlen(m, length);
-	mbuf_pkthdr_setrcvif(m, gIf);
-	noteMbuf(m, length, false);
-	/* Tap BPF with full Ethernet header intact (configd DHCP client + ARP monitor read /dev/bpf0). */
-	bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0U);
-	__atomic_fetch_add(&gBpfInTaps, 1U, __ATOMIC_RELAXED);
-	/* XNU dlil_input / ether_demux expect pkt_hdr -> 14-byte Ethernet header and m_data -> payload. */
-	mbuf_pkthdr_setheader(m, mbuf_data(m));
-	mbuf_adj(m, 14);
+	mbuf_pkthdr_setrcvif(m, ifp);
 	mbuf_setnextpkt(m, nullptr);
+	noteMbuf(m, length, false);
+	/* Tap BPF with full Ethernet header intact (wifi-rxtap=0 baseline, 1=stripped+hdr, 2=default DLT). */
+	if (gRxTapMode != 1U) {
+		bpf_tap_in(ifp, gRxTapMode == 2U ? 0U : DLT_EN10MB, m, nullptr, 0U);
+	}
+	/* XNU dlil_input / ether_demux expect pkt_hdr -> 14-byte Ethernet header and m_data -> payload. */
+	mbuf_pkthdr_setheader(m, eh);
+	mbuf_adj(m, 14);
+	if (gRxTapMode == 1U) {
+		bpf_tap_in(ifp, DLT_EN10MB, m, eh, 14U);
+	}
+	__atomic_fetch_add(&gBpfInTaps, 1U, __ATOMIC_RELAXED);
 
 	if (gRxTail) {
 		mbuf_setnextpkt(gRxTail, m);
@@ -801,7 +812,7 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 	}
 	gRxPendingPkts++;
 	gRxPendingBytes += static_cast<uint32_t>(length - 14U);
-	if (gRxPendingPkts >= 64U) {
+	if (gRxPendingPkts >= gRxBatch) {
 		flushRx();
 	}
 }
@@ -820,6 +831,7 @@ int mbufReadCb(void *ctx, size_t offset, void *dst, size_t len) {
 }
 
 void mbufReleaseCb(void *ctx) {
+	__atomic_fetch_sub(&gTxOwned, 1U, __ATOMIC_RELAXED);
 	mbuf_freem(static_cast<mbuf_t>(ctx));
 }
 
@@ -831,6 +843,7 @@ errno_t ifOutput(ifnet_t, mbuf_t m) {
 		/* IONetworkInterface already taps outbound BPF on macOS. */
 		if (gIf) bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0U);
 #endif
+		__atomic_fetch_add(&gTxOwned, 1U, __ATOMIC_RELAXED);
 		int txRc = nw_wifi_tx_packet(m, len, mbufReadCb, mbufReleaseCb);
 		if (txRc == 0) {
 			__atomic_fetch_add(&gTxFrames, 1U, __ATOMIC_RELAXED);
@@ -838,11 +851,15 @@ errno_t ifOutput(ifnet_t, mbuf_t m) {
 			wuji_wifi_stage2_wake();
 			return 0;
 		}
+		__atomic_fetch_sub(&gTxOwned, 1U, __ATOMIC_RELAXED);
 		uint32_t refused = __atomic_fetch_add(&gTxRefused, 1U, __ATOMIC_RELAXED);
 		if (refused < 8U) {
 			netLog(6, "tx refused (%d) len=%zu", txRc, len);
 		}
+	} else {
+		__atomic_fetch_add(&gTxBadLen, 1U, __ATOMIC_RELAXED);
 	}
+	if (gIf) (void)ifnet_stat_increment_out(gIf, 0U, 0U, 1U);
 	mbuf_freem(m);
 	return 0;
 }
@@ -1939,6 +1956,11 @@ bool wuji_wifi_net_start(const uint8_t mac[6]) {
 	if (!gLockGrp) gLockGrp = lck_grp_alloc_init("wuji-wifi-net", LCK_GRP_ATTR_NULL);
 	if (!gNetLock && gLockGrp) gNetLock = lck_mtx_alloc_init(gLockGrp, LCK_ATTR_NULL);
 	if (!gCachedScanCall) gCachedScanCall = thread_call_allocate(cachedScanDoneCb, nullptr);
+	uint32_t rxTap = 0U, rxBatch = 64U;
+	(void)PE_parse_boot_argn("wifi-rxtap", &rxTap, sizeof(rxTap));
+	(void)PE_parse_boot_argn("wifi-rxbatch", &rxBatch, sizeof(rxBatch));
+	gRxTapMode = (rxTap <= 2U) ? rxTap : 0U;
+	gRxBatch   = (rxBatch >= 1U && rxBatch <= 64U) ? rxBatch : 64U;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	static auto macOutput = +[](mbuf_t m) -> int {
 		ifnet_t ifp = baldur_ethernet_ifnet();
@@ -2177,7 +2199,7 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 		}
 	}
 	int r = snprintf(buf, len,
-	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u phy=%u bw=%u mcs=%u nss=%u rate=%u.%u rx=%u(e=%u/%d,nb=%u) tx=%u(d=%u) sr=%u/%u(c=%u,m=%u,wd=%u) rb=%u st=%u bpf=%u\r\n"
+	    "\r\n[wuji-wifi-net] up=%d st=%u ip=%s rssi=%d f=%u phy=%u bw=%u mcs=%u nss=%u rate=%u.%u rx=%u(e=%u/%d,nb=%u,tap=%u,b=%u) tx=%u(d=%u,own=%u,bad=%u) sr=%u/%u(c=%u,m=%u,wd=%u) rb=%u st=%u bpf=%u\r\n"
 	    "  rx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u] tx[arp=%u dhcp=%u eapol=%u ip4=%u ip6=%u]\r\n",
 	    gStarted ? 1 : 0, st.state, ipStr, st.signal_dbm, st.freq_mhz,
 	    st.phy_mode, st.bw_code, st.mcs, st.nss,
@@ -2185,8 +2207,11 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED), __atomic_load_n(&gRxLastError, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED),
+	    gRxTapMode, gRxBatch,
 	    __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gTxRefused, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gTxOwned, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gTxBadLen, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanReqs, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanDones, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gScanCached, __ATOMIC_RELAXED),

@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 #include "BaldurIrisBufVpu4x.h"
 #include "BaldurIrisDevice.h"
@@ -24,6 +25,16 @@
 
 extern "C" {
 volatile uint32_t iris_media_stats[14];
+}
+
+static int gAv1Quirks = 0;
+SYSCTL_INT(_hw, OID_AUTO, baldur_iris_av1_quirks, CTLFLAG_RW | CTLFLAG_LOCKED,
+           &gAv1Quirks, 0, "Iris AV1 quirks: b0=no_tier b1=fw_dbg b2=no_drap b3=no_dec_order");
+
+static void onAv1DbgMsg(void *, uint32_t level, const char *msg) {
+	if (msg && msg[0]) {
+		IOLog("baldur-iris-av1-dbg[0x%x]: %s\n", level, msg);
+	}
 }
 
 namespace {
@@ -711,6 +722,9 @@ void closeHfiSessionLocked(IOLock *l, MediaSession *m) {
 		freeKernelBufsLocked(m);
 		m->opened = false;
 	}
+	if (m->codec == BALDUR_IRIS_CODEC_AV1 && hfi && ((gAv1Quirks & 2) != 0)) {
+		baldur_iris_hfi_set_dbg_cb(hfi, nullptr, nullptr);
+	}
 	m->hfiSid = 0U;
 }
 
@@ -741,7 +755,8 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 	const uint32_t codecAlign = (m->codec == BALDUR_IRIS_CODEC_H264) ? 16U : 32U;
 	const uint32_t codedW     = alignUp(f->width, codecAlign);
 	const uint32_t codedH     = alignUp(f->height, codecAlign);
-	if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, codedW, codedH, 4U, hintDepth == 10U, &m->plan)) return Einval;
+	const uint32_t initialMinOut = (m->codec == BALDUR_IRIS_CODEC_AV1) ? 11U : 4U;
+	if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, codedW, codedH, initialMinOut, hintDepth == 10U, &m->plan)) return Einval;
 	m->codecSet = true;
 	m->width    = codedW;
 	m->height   = codedH;
@@ -756,7 +771,7 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 	m->subCrop[1]     = ((codedW - f->width) << 16) | ((codedH - f->height) & 0xFFFFU);
 	m->subBitDepth    = (hintDepth == 10U) ? 0x000A000AU : 0x00080008U;
 	m->subCodedFrames = 1U;
-	m->subMinOut      = 4U;
+	m->subMinOut      = m->plan.min_output_count;
 	m->subPoc         = 0U;
 	m->subFilmGrain   = 0U;
 	m->subSuperBlock  = 0U;
@@ -779,6 +794,10 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 	}
 	m->subColorInfo   = (5U << 26);
 
+	const int av1Quirks = (m->codec == BALDUR_IRIS_CODEC_AV1) ? gAv1Quirks : 0;
+	if (av1Quirks & 2) {
+		baldur_iris_hfi_set_dbg_cb(hfi, onAv1DbgMsg, nullptr);
+	}
 	m->hfiSid = baldur_iris_dev_next_session_id();
 	if (!baldur_iris_hfi_enqueue_session_open(hfi, m->hfiSid, static_cast<uint32_t>(m->codec)) ||
 	    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
@@ -809,7 +828,8 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		            BALDUR_HFI_PROP_PIC_ORDER_CNT, BALDUR_HFI_PAYLOAD_U32, m->subPoc);
 	}
-	if (cfgOk && (m->codec == BALDUR_IRIS_CODEC_HEVC || m->codec == BALDUR_IRIS_CODEC_AV1)) {
+	if (cfgOk && (m->codec == BALDUR_IRIS_CODEC_HEVC ||
+	              (m->codec == BALDUR_IRIS_CODEC_AV1 && !(av1Quirks & 1)))) {
 		cfgOk = baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		            BALDUR_HFI_PROP_TIER, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subTier);
 	}
@@ -818,8 +838,8 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 		            BALDUR_HFI_PROP_AV1_FILM_GRAIN, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subFilmGrain) &&
 		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		            BALDUR_HFI_PROP_AV1_SUPER_BLOCK, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subSuperBlock) &&
-		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
-		            BALDUR_HFI_PROP_AV1_DRAP_CONFIG, BALDUR_HFI_PAYLOAD_U32, 0U);
+		        ((av1Quirks & 4) || baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
+		            BALDUR_HFI_PROP_AV1_DRAP_CONFIG, BALDUR_HFI_PAYLOAD_U32, 0U));
 	}
 	if (cfgOk && m->codec != BALDUR_IRIS_CODEC_VP9) {
 		cfgOk = baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
@@ -942,6 +962,13 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 		BALDUR_HFI_PROP_TIER, BALDUR_HFI_PROP_AV1_FILM_GRAIN, BALDUR_HFI_PROP_AV1_SUPER_BLOCK,
 		BALDUR_HFI_PROP_SIGNAL_COLOR,
 	};
+	static const uint32_t kPscAv1NoTier[] = {
+		BALDUR_HFI_PROP_BITSTREAM_RES, BALDUR_HFI_PROP_CROP_OFFSETS, BALDUR_HFI_PROP_BIT_DEPTH,
+		BALDUR_HFI_PROP_BUF_FW_MIN_OUT, BALDUR_HFI_PROP_PROFILE, BALDUR_HFI_PROP_LEVEL,
+		BALDUR_HFI_PROP_AV1_FILM_GRAIN, BALDUR_HFI_PROP_AV1_SUPER_BLOCK,
+		BALDUR_HFI_PROP_SIGNAL_COLOR,
+	};
+	const int av1Quirks = (m->codec == BALDUR_IRIS_CODEC_AV1) ? gAv1Quirks : 0;
 	const uint32_t *pscList = kPscH264;
 	uint32_t pscCnt = static_cast<uint32_t>(sizeof(kPscH264) / sizeof(kPscH264[0]));
 	if (m->codec == BALDUR_IRIS_CODEC_HEVC) {
@@ -951,8 +978,13 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 		pscList = kPscVp9;
 		pscCnt = static_cast<uint32_t>(sizeof(kPscVp9) / sizeof(kPscVp9[0]));
 	} else if (m->codec == BALDUR_IRIS_CODEC_AV1) {
-		pscList = kPscAv1;
-		pscCnt = static_cast<uint32_t>(sizeof(kPscAv1) / sizeof(kPscAv1[0]));
+		if (av1Quirks & 1) {
+			pscList = kPscAv1NoTier;
+			pscCnt = static_cast<uint32_t>(sizeof(kPscAv1NoTier) / sizeof(kPscAv1NoTier[0]));
+		} else {
+			pscList = kPscAv1;
+			pscCnt = static_cast<uint32_t>(sizeof(kPscAv1) / sizeof(kPscAv1[0]));
+		}
 	}
 	static const uint32_t kInSubProps[]  = { BALDUR_HFI_PROP_NO_OUTPUT };
 	static const uint32_t kOutSubProps[] = { BALDUR_HFI_PROP_PICTURE_TYPE, BALDUR_HFI_PROP_CABAC_SESSION };
@@ -969,7 +1001,7 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 				baldur_iris_dev_sync_kva(m->intBufs[i].va, m->intBufs[i].size, false);
 			}
 		}
-		if (m->delayEnabled && m->delay == 0U) {
+		if (m->delayEnabled && m->delay == 0U && !(av1Quirks & 8)) {
 			if (!baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 			        BALDUR_HFI_PROP_DECODE_ORDER_OUT, BALDUR_HFI_PAYLOAD_U32, 1U)) {
 				return Eio;
@@ -1106,7 +1138,8 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_RAW,
 		            BALDUR_HFI_PROP_PIC_ORDER_CNT, BALDUR_HFI_PAYLOAD_U32, m->subPoc);
 	}
-	if (rawOk && (m->codec == BALDUR_IRIS_CODEC_HEVC || m->codec == BALDUR_IRIS_CODEC_AV1)) {
+	if (rawOk && (m->codec == BALDUR_IRIS_CODEC_HEVC ||
+	              (m->codec == BALDUR_IRIS_CODEC_AV1 && !(av1Quirks & 1)))) {
 		rawOk = baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_RAW,
 		            BALDUR_HFI_PROP_TIER, BALDUR_HFI_PAYLOAD_U32, m->subTier);
 	}

@@ -54,11 +54,11 @@ FORBIDDEN_EXTS = {
 }
 
 SECRET_PATTERNS = [
-    re.compile(r"AGE-SECRET-KEY-1[0-9A-Z]+"),
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"gho_[A-Za-z0-9]{20,}"),
-    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"AGE-SECRET-KEY-" r"1[0-9A-Z]+"),
+    re.compile(r"ghp_" r"[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_" r"[A-Za-z0-9_]{20,}"),
+    re.compile(r"gh[ousr]_" r"[A-Za-z0-9]{20,}"),
+    re.compile(r"-----BEGIN " r"(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
 ]
 
 # Legacy y700g5 hardware identifiers that must not leak into this board.
@@ -66,9 +66,10 @@ LEGACY_TOKENS = ("tb" "322fc", "sm" "8750", "0x" "16000000", "0x" "16080000")
 LEGACY_RE = re.compile("|".join(re.escape(t) for t in LEGACY_TOKENS), re.IGNORECASE)
 
 GITIGNORE_REQUIRED = [
-    "local.toml", "*.age", "*.key", "*.img", "*.mbn", "*.fw", "*.bin",
+    "local.toml", "unixnu.local.toml", "agent.md",
+    "*.age", "*.key", "*.img", "*.mbn", "*.fw", "*.bin",
     ".cache", "out", "build", "upstream", "dumps",
-]
+] + ["*" + x for x in sorted(FORBIDDEN_EXTS)]
 
 PROPRIETARY_REQUIRED = (
     "gen80200_gmu.bin", "gen80200_sqe.fw", "gen80200_aqe.fw", "gen80200_zap.mbn",
@@ -432,16 +433,52 @@ def check_repo_meta(root: Path, errors: list[str]) -> None:
     for name in ("baldur_ipados27_defconfig", "ipados-27.0.1-24A446", "macos-27.3-26C5035r"):
         if name not in readme:
             errors.append(f"README.md: does not mention {name}")
+    iceland_url = "https://github.com/zhangxucheng018/UniXNU-iceland"
+    iceland_links = re.findall(r"(?i)https?://[^\s)>]*unixnu-iceland[^\s)>]*", readme)
+    if iceland_links != [iceland_url] or f"[Iceland]({iceland_url})" not in readme:
+        errors.append("README.md: restore canonical Iceland attribution link")
+
+
+def release_files(root: Path, errors: list[str]):
+    rows = subprocess.check_output(
+        ["git", "-C", str(root), "ls-files", "--cached", "--eol", "-z"]
+    )
+    names: set[str] = set()
+    for row in rows.split(b"\0")[:-1]:
+        meta, raw = row.split(b"\t", 1)
+        name = raw.decode("utf-8")
+        rel = Path(name)
+        names.add(name)
+        i_eol, w_eol = meta.split()[:2]
+        if i_eol not in (b"i/lf", b"i/none") or w_eol not in (b"w/lf", b"w/none"):
+            errors.append(f"non-LF or non-text: {name}")
+        if (rel.parts[0] in SKIP_TOP or SKIP_PARTS.intersection(rel.parts)
+                or name in {"agent.md", "local.toml", "unixnu.local.toml"}
+                or name.startswith(("firmware/vendor/", "tools/bin/"))):
+            errors.append(f"local path tracked: {name}")
+        yield root / rel, rel
+    required = {
+        "TODO.md",
+        "patches/native-metal/baldur-a840-weather-route.patch",
+        "patches/native-metal/baldur-r169-gl-a840.patch",
+        "scripts/BaldurTouchKeyboard-Info.plist",
+        "scripts/BaldurTouchKeyboard.mm",
+        "scripts/build-baldur-touch-keyboard.sh",
+        "scripts/org.unixnu.baldur-touch-keyboard.plist",
+    }
+    for name in sorted(required - names):
+        errors.append(f"release input untracked: {name}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="device repository root")
+    parser.add_argument("--release", action="store_true", help="audit git-tracked release inputs & LF line endings")
     args = parser.parse_args()
     root = args.root.resolve()
     errors: list[str] = []
     notices: list[str] = []
-    files = list(walk(root))
+    files = list(release_files(root, errors) if args.release else walk(root))
     check_blobs(files, errors)
     check_toml(files, errors)
     check_yaml(root, errors, notices)

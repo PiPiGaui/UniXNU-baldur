@@ -1026,12 +1026,24 @@ dropLayersLocked(void)
 	}
 	const uintptr_t b = gDpu.mdss.va;
 	const uint32_t prevIds = gLayers.activeIdMask;
-	if (!mdssClocksAlive() || __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) {
+	const uint32_t epoch = baldur_dpu_panel_epoch();
+	if (!epoch || gDpu.live || !mdssClocksAlive() || __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) {
 		return false;
 	}
-	if (gLayers.savedValid) {
+	for (unsigned n = 0U; ; ++n) {
+		if (epoch != baldur_dpu_panel_epoch() || !mdssClocksAlive()) return false;
+		if ((rd(b, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH) & ~BALDUR_DPU_FLUSH_INTF_SUMMARY) == 0U) break;
+		if (n == 12U) {
+			gLayers.status = "drop-busy";
+			return false;
+		}
+		IOSleep(1);
+	}
+	const unsigned firstStage = gLayers.shifted ? gLayers.baseStage : gLayers.extraStage0;
+	const unsigned endStage = gLayers.extraStage0 + BALDUR_DPU_MAX_EXTRA_LAYERS;
+	if (gLayers.savedValid && endStage <= BALDUR_DPU_LM_STAGES) {
 		for (unsigned i = 0; i < 2; ++i) {
-			for (unsigned j = gLayers.baseStage; j < BALDUR_DPU_LM_STAGES; ++j) {
+			for (unsigned j = firstStage; j < endStage; ++j) {
 				const uint32_t off = lmStageAddr(i, j);
 				for (unsigned k = 0; k < 3; ++k) {
 					wr(b, off + 4U * k, gLayers.savedBlend[i][j][k]);
@@ -1137,10 +1149,16 @@ presentLayersLocked(const struct baldur_dpu_layer_req *layers, unsigned count,
 			                      (op.lm_side[p] == np.lm_side[p]) &&
 			                      (op.opaque_rgb == np.opaque_rgb) &&
 			                      (op.stride == np.stride) &&
-			                      !memcmp(&op.rect[p], &np.rect[p], sizeof(np.rect[p]));
+			                      op.rect[p].size == np.rect[p].size &&
+			                      op.rect[p].src == np.rect[p].src &&
+			                      (e == 0U || op.rect[p].dst == np.rect[p].dst);
 			if (samePipe) {
+				const uint32_t pbase = baldur_dpu_sspp_mdss_base(pid);
+				if (op.rect[p].dst != np.rect[p].dst) {
+					wr(b, pbase + BALDUR_DPU_SSPP_REC0 + BALDUR_DPU_REC_OUT_XY, np.rect[p].dst);
+					flushBits |= baldur_dpu_sspp_flush_bit(pid);
+				}
 				if (op.iova != np.iova) {
-					const uint32_t pbase = baldur_dpu_sspp_mdss_base(pid);
 					wr(b, pbase + BALDUR_DPU_SSPP_REC0 + BALDUR_DPU_REC_ADDR, np.iova);
 					flushBits |= baldur_dpu_sspp_flush_bit(pid);
 				}
@@ -3513,17 +3531,21 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 	return ok;
 }
 
-extern "C" bool
-baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned count)
+extern "C" int
+baldur_dpu_layers_try_present(const struct baldur_dpu_layer_req *layers, unsigned count)
 {
-	if (!gLayers.ready || !gLayers.dma01Ready || gLayers.failed || !gLayers.lock) {
-		return false;
+	if (!gLayers.ready || !gLayers.dma01Ready || !gLayers.lock) {
+		return -1;
 	}
 	IOLockLock(gLayers.lock);
+	if (gLayers.failed) {
+		IOLockUnlock(gLayers.lock);
+		return -1;
+	}
 	if (!__atomic_load_n(&gLayers.enabled, __ATOMIC_ACQUIRE)) {
 		const bool ok = dropLayersLocked();
 		IOLockUnlock(gLayers.lock);
-		return ok;
+		return ok ? 0 : -1;
 	}
 	bool liveInt2 = gLayers.int2Ready;
 	if (liveInt2 && gDpu.dispCc.va && mdssClocksAlive()) {
@@ -3535,7 +3557,13 @@ baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned co
 	}
 	const char *why = presentLayersLocked(layers, count, gLayers.dma4Ready, liveInt2);
 	IOLockUnlock(gLayers.lock);
-	return !why;
+	return why ? -1 : 1;
+}
+
+extern "C" bool
+baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned count)
+{
+	return baldur_dpu_layers_try_present(layers, count) == 1;
 }
 
 extern "C" bool

@@ -1,0 +1,115 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -9,6 +9,7 @@
+ #include <atomic>
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
++#include <stdlib.h>
+ #endif
+ #include <bit>
+ #include <cstdio>
+@@ -6448,7 +6449,85 @@
+                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
+                         // intra-pass syncs. Cleanly fall back to Sysmem (or fail honestly if Sysmem
+                         // cannot execute e.g. MSAA clear).
+-                        if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
++                        bool wsDirect = false;
++#if defined(__APPLE__)
++                        static const bool isWsProc = []() {
++                            const char *p = ::getprogname();
++                            return p && std::strcmp(p, "WindowServer") == 0;
++                        }();
++                        static std::atomic<uint32_t> sWsPollTick{0u};
++                        static std::atomic<int> sWsMaskCached{-1};
++                        int wsMask = 0;
++                        if (isWsProc) {
++                            const uint32_t tick = sWsPollTick.fetch_add(1u, std::memory_order_relaxed);
++                            int cached = sWsMaskCached.load(std::memory_order_relaxed);
++                            if (cached < 0 || (tick & 127u) == 0u) {
++                                int m = 0;
++                                int fd = ::open("/tmp/baldur_ws_route", O_RDONLY);
++                                if (fd >= 0) {
++                                    char buf[16];
++                                    ssize_t nr = ::read(fd, buf, sizeof(buf) - 1u);
++                                    ::close(fd);
++                                    if (nr > 0) {
++                                        buf[nr] = '\0';
++                                        m = static_cast<int>(std::strtol(buf, nullptr, 0)) & 0x1f;
++                                    }
++                                } else if (const char *v = std::getenv("BALDUR_WS_ROUTE")) {
++                                    m = static_cast<int>(std::strtol(v, nullptr, 0)) & 0x1f;
++                                }
++                                sWsMaskCached.store(m, std::memory_order_relaxed);
++                                cached = m;
++                            }
++                            wsMask = cached;
++                        }
++                        if (wsMask && limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                            !preferGmem1x && !raster_order_feedback && !pass_has_uav_writes &&
++                            !fb_fetch_pre_vsc_demote && !high_tile_pre_vsc_demote &&
++                            !rp.has_depth_stencil && rp.reserved <= 1u && rp.color_count == 1u &&
++                            rp.sample_count <= 1u && !resolve_mask && !oq_vis_va &&
++                            cur_pass_oq.slots.empty() && fused_spans.size() == 1u &&
++                            !facts.indirect && !facts.general_barrier && !facts.fb_barriers &&
++                            !pass_body_has_sync_or_uav_write(ci, cur_end_ci) &&
++                            !pass_body_uses_multi_viewport(ci, cur_end_ci) &&
++                            can_fallback_to_sysmem(rp)) {
++                            const auto &c = rp.colors[0];
++                            const auto &r = scissor_clip.rect;
++                            const uint64_t px = scissor_clip.active
++                                ? uint64_t(r.x1 - r.x0) * (r.y1 - r.y0)
++                                : uint64_t(rp.render_width) * rp.render_height;
++                            const bool ls =
++                                (c.pixel_format == NM_FMT_BGRA8_UNORM ||
++                                 c.pixel_format == NM_FMT_RGBA8_UNORM) &&
++                                c.store_action == NM_STORE_ACTION_STORE &&
++                                c.load_action == NM_LOAD_ACTION_LOAD;
++                            const bool lin = c.layout == NM_LAYOUT_LINEAR;
++                            const bool tiny = px && px <= 262144u && gmem_active_tiles == 1u;
++                            const bool med = px > 262144u && px < 2000000u;
++                            const bool large = px >= 2000000u && gmem_active_tiles >= 2u;
++                            wsDirect = ((wsMask & 4) != 0) && ls && lin && tiny &&
++                                !is_fb_fetch_pass && facts.draws >= 2u && facts.draws <= 8u;
++                            const bool ub = c.layout == NM_LAYOUT_UBWC_4 &&
++                                !(c.flags & (NM_ATT_FLAG_HAS_UBWC_SLICE |
++                                             NM_ATT_FLAG_HAS_EXPLICIT_UBWC));
++                            if (ls && facts.fb_mask == 1u && facts.fb_before_barrier &&
++                                facts.draws == 1u && !fb_fetch_gmem_unsupported &&
++                                (((wsMask & 1) && lin && tiny) ||
++                                 ((wsMask & 2) && lin && large) ||
++                                 ((wsMask & 8) && ub && tiny) ||
++                                 ((wsMask & 16) && lin && med))) {
++                                std::vector<uint32_t> check;
++                                uint32_t n = 0;
++                                const char *saved = g_pm4_last_tag;
++                                if (pack_fb_fetch_descriptors(limits.chip_id, rp, nullptr,
++                                                              1u, check, n) && n == 1u)
++                                    fb_fetch_pre_vsc_demote = true;
++                                g_pm4_last_tag = saved;
++                            }
++                        }
++#endif
++                        if (wsDirect) {
++                            fallback_sysmem = true;
++                        } else if (fb_fetch_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
+                             fallback_sysmem = true;
+                             g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
+                         } else if (high_tile_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1569,7 +1569,15 @@
+     // present a Ring 1 client drawable before its Ring 1 render commands retire.
+     if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
+         return NO;
++    }
++#if defined(__APPLE__) && !defined(NM_V2_HOST_TEST)
++    if (dev && chipId == NM_ADRENO840_CHIP_ID) {
++        const char *p = getprogname();
++        if (p && strcmp(p, "WindowServer") != 0 && access("/tmp/baldur_sched_present", F_OK) == 0) return YES;
++        const char *v = getenv("BALDUR_WEATHER_SCHED");
++        if (v && !strcmp(v, "1") && p && !strcmp(p, "Weather")) return YES;
+     }
++#endif
+     return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+ }
+ 

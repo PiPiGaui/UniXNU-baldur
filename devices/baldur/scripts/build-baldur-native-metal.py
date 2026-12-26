@@ -233,6 +233,10 @@ def main():
                         help="enable Adreno 840 Private 1x 2D render-target UBWC 6 compression (256..4096 RGBA16F/BGRA8/RGBA8)")
     parser.add_argument("--a840-gmem-18mib", action="store_true",
                         help="enable Adreno 840 18 MiB on-chip GMEM binning/tiling (usable 0xFCC000; kill-switch NATIVE_METAL_DISABLE_GMEM / BALDUR_A840_DISABLE_GMEM / /tmp/nm_disable_gmem)")
+    parser.add_argument("--a840-weather-route", action="store_true",
+                        help="enable runtime selective WindowServer FB-fetch SYSMEM routing (/tmp/baldur_ws_route / BALDUR_WS_ROUTE) and A840 scheduled-present A/B (/tmp/baldur_sched_present / BALDUR_WEATHER_SCHED=1)")
+    parser.add_argument("--r169-gl-a840", action="store_true",
+                        help="R169: A840 GMEM entry WFI + SYSMEM CCU clean-before-invalidate + 165Hz CA pacing + GL depth=2 pacing + GL shared-event GPU fence sync")
     args = parser.parse_args()
     if args.buffer_shape and args.descriptor_snapshot:
         parser.error("--buffer-shape and --descriptor-snapshot select different descriptor caches")
@@ -302,6 +306,10 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-private-ubwc6.patch", cwd=src)
     if args.a840_gmem_18mib:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-gmem-18mib.patch", cwd=src)
+    if args.a840_weather_route:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-weather-route.patch", cwd=src)
+    if args.r169_gl_a840:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-r169-gl-a840.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
     run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "

@@ -596,6 +596,8 @@ baldur_dpu_panel_flip_init(struct baldur_dpu_panel_flip *f,
 		for (unsigned j = 0; j < i; ++j) {
 			if (iovas[i] == iovas[j]) return false;
 		}
+	}
+	for (unsigned i = 0; i < BALDUR_DPU_PANEL_FLIP_SLOTS; ++i) {
 		f->iova[i] = iovas[i];
 	}
 	f->stride  = stride;

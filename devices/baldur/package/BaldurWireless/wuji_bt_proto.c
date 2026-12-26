@@ -925,7 +925,16 @@ tx_filter_finish_cmd(struct wuji_bt_tx_filter *f,
 	if (f->cmd_len >= 4U && f->cmd[0] == 1U) {
 		op = rd_le16(f->cmd + 1U);
 		f->cmds_seen++;
-		widened = wuji_bt_hci_widen_le_event_mask(f->cmd + 1U, f->cmd_len - 1U, &orig_mask, &new_mask);
+		if (f->mask_policy == 0U) {
+			widened = wuji_bt_hci_widen_le_event_mask(f->cmd + 1U, f->cmd_len - 1U, &orig_mask, &new_mask);
+		} else if (f->mask_policy == 2U && op == 0x2001U && f->cmd_len == 12U && f->cmd[3] == 8U) {
+			for (unsigned j = 0U; j < 8U; ++j) {
+				orig_mask |= (uint64_t)f->cmd[4U + j] << (8U * j);
+			}
+			new_mask = orig_mask | (1ULL << 12);
+			widened = (new_mask != orig_mask);
+			f->cmd[5] |= 0x10U;
+		}
 		if (widened) f->le_mask_widens++;
 		clamped = wuji_bt_hci_coex_clamp_le_scan(f->cmd + 1U, f->cmd_len - 1U, coex_active);
 		if (clamped) f->coex_clamps++;

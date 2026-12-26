@@ -27,6 +27,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -46,6 +47,63 @@ void baldur_cpufreq_kick_touch(void) __attribute__((weak_import));
 extern volatile uint32_t baldur_screen_state;
 
 volatile uint32_t native_keyboard_lid_closed = 0;
+}
+
+alignas(8) static uint64_t sLastFingerMs = 0;
+
+static int readLastFingerMs SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    const uint64_t ms = __atomic_load_n(&sLastFingerMs, __ATOMIC_ACQUIRE);
+    return SYSCTL_OUT(req, &ms, sizeof(ms));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_touch_last_ms,
+            CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, readLastFingerMs, "Q",
+            "Last active NT36536 finger sample in Mach uptime milliseconds");
+
+static int readLastTouchTap SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    struct baldur_touch_tap tap = {};
+    baldur_hid_get_last_tap(&tap);
+    return SYSCTL_OUT(req, &tap, sizeof(tap));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_touch_tap,
+            CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, readLastTouchTap, "S,baldur_touch_tap",
+            "Latest completed physical NT36536 single-finger tap record");
+
+static int readLastTouchTapStr SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    struct baldur_touch_tap tap = {};
+    baldur_hid_get_last_tap(&tap);
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "seq=%llu gen=%llu down_ms=%llu up_ms=%llu x_q32=0x%08x y_q32=0x%08x cid=%u flags=0x%x",
+             (unsigned long long)tap.seq, (unsigned long long)tap.gen,
+             (unsigned long long)tap.down_ms, (unsigned long long)tap.up_ms,
+             tap.x_q32, tap.y_q32, (unsigned)tap.contact_id, (unsigned)tap.flags);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_touch_tap_str,
+            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, readLastTouchTapStr, "A",
+            "Latest completed physical NT36536 single-finger tap summary");
+
+extern "C" uint64_t baldur_touch_get_last_finger_ms(void)
+{
+    return __atomic_load_n(&sLastFingerMs, __ATOMIC_ACQUIRE);
 }
 
 namespace {
@@ -919,6 +977,9 @@ void touchWorker(void *, wait_result_t)
 
     auto publishFrame = [&](uint64_t nowAbs, uint64_t nowUs, bool dedupEnabled, bool useTimedLift) {
         st->validFrames++;
+        if (frame.count != 0u) {
+            __atomic_store_n(&sLastFingerMs, nowUs / 1000ULL, __ATOMIC_RELEASE);
+        }
         st->contacts = frame.count;
         st->penPresent = (frame.pen_valid && frame.pen.present) ? 1u : 0u;
 
@@ -1067,6 +1128,8 @@ void touchWorker(void *, wait_result_t)
                 if (why == NVT_BAD) {
                     st->latchFallbacks++;
                     touchLatchRestore(st);
+                    uint32_t exp = 2u;
+                    (void)__atomic_compare_exchange_n(&st->senseReq, &exp, 3u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                     st->senseMode = 3u;
                     __atomic_store_n(&st->senseLive, 3u, __ATOMIC_RELEASE);
                     break;
@@ -1096,6 +1159,8 @@ void touchWorker(void *, wait_result_t)
                         if (++consecStuckEdges >= 64u) {
                             st->latchFallbacks++;
                             touchLatchRestore(st);
+                            uint32_t exp = 2u;
+                            (void)__atomic_compare_exchange_n(&st->senseReq, &exp, 3u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                             st->senseMode = 3u;
                             __atomic_store_n(&st->senseLive, 3u, __ATOMIC_RELEASE);
                             break;
@@ -1424,6 +1489,10 @@ void baldur_touch_set_panel_awake(bool awake)
     if (gTs) {
         __atomic_store_n(&gTs->panelAwake, awake ? 1u : 0u, __ATOMIC_RELEASE);
     }
+    if (!awake) {
+        baldur_hid_release_all_keys();
+    }
+    baldur_hid_bump_tap_gen();
 }
 
 void baldur_touch_get_stats(uint32_t *touch_frames, uint32_t *pen_frames,

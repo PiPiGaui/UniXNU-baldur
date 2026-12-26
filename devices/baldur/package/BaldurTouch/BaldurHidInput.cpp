@@ -11,8 +11,10 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
@@ -37,6 +39,7 @@
 #include "BaldurTouch.h"
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void proc_selfname(char *, int);
 
 namespace {
 
@@ -61,9 +64,58 @@ constexpr unsigned kSlotNewLocationID    = 296; /* 0x54cf */
 constexpr unsigned kSlotHandleReportTime = 301; /* 0xfc7f */
 
 enum HidRole : uint8_t {
-    kRolePen     = 1,
-    kRoleButtons = 2,
-    kRoleDirect  = 5,
+    kRolePen      = 1,
+    kRoleButtons  = 2,
+    kRoleDirect   = 5,
+    kRoleKeyboard = 6,
+    kRoleMedia    = 7,
+};
+
+static size_t inputReportSize(HidRole role)
+{
+    switch (role) {
+    case kRoleDirect:   return BALDUR_HID_TOUCH_RPT_LEN;
+    case kRolePen:      return BALDUR_HID_PEN_RPT_LEN;
+    case kRoleButtons:  return BALDUR_HID_BTN_RPT_LEN;
+    case kRoleKeyboard: return BALDUR_HID_KBD_RPT_LEN;
+    case kRoleMedia:    return BALDUR_HID_MEDIA_RPT_LEN;
+    }
+    return 0;
+}
+
+/* Standard USB HID Boot-format 8-byte Keyboard (no Report ID: mod, rsv, 6 keys, Page 0x07). */
+static const uint8_t kKeyboardReportDesc[] = {
+    0x05, 0x01,                   /* Usage Page (Generic Desktop) */
+    0x09, 0x06,                   /* Usage (Keyboard) */
+    0xA1, 0x01,                   /* Collection (Application) */
+      0x05, 0x07,                 /*   Usage Page (Keyboard/Keypad) */
+      0x19, 0xE0,                 /*   Usage Minimum (Left Control) */
+      0x29, 0xE7,                 /*   Usage Maximum (Right GUI) */
+      0x15, 0x00, 0x25, 0x01,     /*   Logical Min 0, Max 1 */
+      0x75, 0x01, 0x95, 0x08,     /*   8 x 1-bit modifiers */
+      0x81, 0x02,                 /*   Input (Data, Var, Abs) */
+      0x75, 0x08, 0x95, 0x01,     /*   1 x 8-bit reserved */
+      0x81, 0x03,                 /*   Input (Const) */
+      0x19, 0x00,                 /*   Usage Minimum (0) */
+      0x29, 0x65,                 /*   Usage Maximum (Application / 0x65) */
+      0x15, 0x00, 0x25, 0x65,     /*   Logical Min 0, Max 0x65 */
+      0x75, 0x08, 0x95, 0x06,     /*   6 x 8-bit key usages */
+      0x81, 0x00,                 /*   Input (Data, Array) */
+    0xC0
+};
+
+/* Consumer Control Media Keys (no Report ID, 16-bit LE Page 0x0C usage 0..0xEA). */
+static const uint8_t kMediaReportDesc[] = {
+    0x05, 0x0C,                   /* Usage Page (Consumer) */
+    0x09, 0x01,                   /* Usage (Consumer Control) */
+    0xA1, 0x01,                   /* Collection (Application) */
+      0x15, 0x00,                 /*   Logical Min (0) */
+      0x26, 0xEA, 0x00,           /*   Logical Max (0x00EA) */
+      0x19, 0x00,                 /*   Usage Min (0) */
+      0x2A, 0xEA, 0x00,           /*   Usage Max (0x00EA) */
+      0x75, 0x10, 0x95, 0x01,     /*   1 x 16-bit usage selector */
+      0x81, 0x00,                 /*   Input (Data, Array) */
+    0xC0
 };
 
 /* --- Compact USB HID Report Descriptors --- */
@@ -120,7 +172,100 @@ static uint64_t directLastSentUs;
 static uint64_t directDuplicateFrames;
 BaldurHidObj *gPenDev;
 BaldurHidObj *gBtnDev;
+BaldurHidObj *gKbdDev;
+BaldurHidObj *gMediaDev;
+IOLock *gKbdLock;
+IOLock *gTapLock;
+volatile uint64_t gVkbKeysSent;
 volatile uint64_t gLastActivityMs;
+
+struct TapTrackState {
+    bool tracking;
+    bool cancelled;
+    uint16_t contactId;
+    uint16_t startX;
+    uint16_t startY;
+    uint16_t lastX;
+    uint16_t lastY;
+    uint64_t downMs;
+    uint64_t seq;
+    uint64_t gen;
+    struct baldur_touch_tap lastTap;
+};
+static TapTrackState gTapState = {};
+
+static uint32_t normalizeQ32(uint32_t p, uint32_t extent)
+{
+    if (!extent) return 0u;
+    if (p >= extent) p = extent - 1u;
+    return (uint32_t)(((uint64_t)p << 32) / extent);
+}
+
+static void recordTouchTapLocked(const baldur_touch_frame &prev,
+                                 const baldur_touch_frame &next,
+                                 uint64_t nowMs, bool isCancel, uint32_t landMode)
+{
+    if (!gTapLock) return;
+    IOLockLock(gTapLock);
+    if (isCancel) {
+        gTapState.tracking = false;
+        gTapState.cancelled = true;
+        gTapState.gen++;
+        IOLockUnlock(gTapLock);
+        return;
+    }
+    if (next.count == 1u) {
+        const auto &c = next.contacts[0];
+        if (prev.count == 0u) {
+            gTapState.tracking = true;
+            gTapState.cancelled = false;
+            gTapState.contactId = c.id;
+            gTapState.startX = c.x;
+            gTapState.startY = c.y;
+            gTapState.lastX = c.x;
+            gTapState.lastY = c.y;
+            gTapState.downMs = nowMs;
+        } else if (gTapState.tracking && !gTapState.cancelled) {
+            if (c.id != gTapState.contactId) {
+                gTapState.cancelled = true;
+            } else {
+                const int dx = (int)c.x - (int)gTapState.startX;
+                const int dy = (int)c.y - (int)gTapState.startY;
+                /* 380 tenths-of-px (~2.4 mm) tolerates natural fingertip roll while rejecting scrolls/drags. */
+                if ((int64_t)dx * dx + (int64_t)dy * dy > 380LL * 380LL ||
+                    (nowMs >= gTapState.downMs && (nowMs - gTapState.downMs) > 400ULL)) {
+                    gTapState.cancelled = true;
+                } else {
+                    gTapState.lastX = c.x;
+                    gTapState.lastY = c.y;
+                }
+            }
+        }
+    } else if (next.count > 1u) {
+        gTapState.tracking = false;
+        gTapState.cancelled = true;
+    } else {
+        /* next.count == 0: finger lifted */
+        if (gTapState.tracking && !gTapState.cancelled &&
+            nowMs >= gTapState.downMs && (nowMs - gTapState.downMs) <= 400ULL) {
+            const uint32_t extX = landMode ? BALDUR_TOUCH_DEFAULT_Y_MAX : BALDUR_TOUCH_DEFAULT_X_MAX;
+            const uint32_t extY = landMode ? BALDUR_TOUCH_DEFAULT_X_MAX : BALDUR_TOUCH_DEFAULT_Y_MAX;
+            gTapState.seq++;
+            gTapState.lastTap.seq        = gTapState.seq;
+            gTapState.lastTap.gen        = gTapState.gen;
+            gTapState.lastTap.down_ms    = gTapState.downMs;
+            gTapState.lastTap.up_ms      = nowMs;
+            gTapState.lastTap.x_q32      = normalizeQ32(gTapState.lastX, extX);
+            gTapState.lastTap.y_q32      = normalizeQ32(gTapState.lastY, extY);
+            gTapState.lastTap.contact_id = gTapState.contactId;
+            gTapState.lastTap.flags      = 1u; /* single-finger confirmed tap */
+            gTapState.lastTap.reserved   = 0u;
+        }
+        gTapState.tracking = false;
+        gTapState.cancelled = false;
+    }
+    IOLockUnlock(gTapLock);
+}
 
 uint32_t landscapeMode()
 {
@@ -269,6 +414,20 @@ bool hid_init(void *self, OSDictionary *dict)
         svc->setProperty("VendorID", 0x0603ULL, 32);
         svc->setProperty("ProductID", 0x6537ULL, 32);  /* NT36536 Pen */
         svc->setProperty("LocationID", 0x01A80001ULL, 32);
+    } else if (obj->role == kRoleKeyboard) {
+        svc->setProperty("PrimaryUsagePage", 0x01ULL, 32);
+        svc->setProperty("PrimaryUsage", 0x06ULL, 32);
+        svc->setProperty("VendorID", 0x17EFULL, 32);
+        svc->setProperty("ProductID", 0x3240ULL, 32);
+        svc->setProperty("LocationID", 0x01A80006ULL, 32);
+        svc->setProperty("CountryCode", 0ULL, 32);
+        svc->setProperty("KeyboardLanguage", "ANSI");
+    } else if (obj->role == kRoleMedia) {
+        svc->setProperty("PrimaryUsagePage", 0x0CULL, 32);
+        svc->setProperty("PrimaryUsage", 0x01ULL, 32);
+        svc->setProperty("VendorID", 0x17EFULL, 32);
+        svc->setProperty("ProductID", 0x3241ULL, 32);
+        svc->setProperty("LocationID", 0x01A80007ULL, 32);
     } else {
         svc->setProperty("PrimaryUsagePage", 0x0CULL, 32);
         svc->setProperty("PrimaryUsage", 0x01ULL, 32);
@@ -282,9 +441,8 @@ bool hid_init(void *self, OSDictionary *dict)
 bool hid_start(void *self, IOService *provider)
 {
     BaldurHidObj *obj = reinterpret_cast<BaldurHidObj *>(self);
-    size_t cap = (obj->role == kRoleDirect) ? BALDUR_HID_TOUCH_RPT_LEN
-               : (obj->role == kRolePen)    ? BALDUR_HID_PEN_RPT_LEN
-               : BALDUR_HID_BTN_RPT_LEN;
+    const size_t cap = inputReportSize(obj->role);
+    if (!cap) return false;
     for (unsigned i = 0; i < kBufRingSize; i++) {
         obj->bufs[i] = IOBufferMemoryDescriptor::withCapacity(cap, kIODirectionOutIn, false);
         if (!obj->bufs[i]) {
@@ -325,9 +483,11 @@ bool hid_handleOpen(void *self, IOService *client, IOOptionBits options, void *a
                 client->setProperty("displayUUID", uuid);
             }
         }
-        const char *rname = (obj->role == kRoleDirect) ? "direct"
-                          : (obj->role == kRolePen)    ? "pen"
-                                                       : "buttons";
+        const char *rname = (obj->role == kRoleDirect)   ? "direct"
+                          : (obj->role == kRolePen)      ? "pen"
+                          : (obj->role == kRoleKeyboard) ? "keyboard"
+                          : (obj->role == kRoleMedia)    ? "media"
+                                                         : "buttons";
         const char *cname = (client && client->getMetaClass())
                           ? client->getMetaClass()->getClassName() : "?";
         printf("BALDUR HID: %s opened by %s\n", rname, cname);
@@ -338,45 +498,54 @@ bool hid_handleOpen(void *self, IOService *client, IOOptionBits options, void *a
 OSString *hid_newTransportString(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    return OSString::withCString(obj->role == kRoleButtons ? "Virtual" : "FIFO");
+    const bool virt = (obj->role == kRoleButtons || obj->role == kRoleKeyboard || obj->role == kRoleMedia);
+    return OSString::withCString(virt ? "Virtual" : "FIFO");
 }
 
 OSString *hid_newProductString(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    if (obj->role == kRoleDirect) return OSString::withCString("Lenovo Y700 NT36536 Touch Screen");
-    if (obj->role == kRolePen)    return OSString::withCString("Lenovo Tab Pen Plus (NT36536)");
+    if (obj->role == kRoleDirect)   return OSString::withCString("Lenovo Y700 NT36536 Touch Screen");
+    if (obj->role == kRolePen)      return OSString::withCString("Lenovo Tab Pen Plus (NT36536)");
+    if (obj->role == kRoleKeyboard) return OSString::withCString("Baldur Virtual Mac Keyboard");
+    if (obj->role == kRoleMedia)    return OSString::withCString("Baldur Virtual Media Keys");
     return OSString::withCString("Lenovo Legion Y700 Hardware Buttons");
 }
 
 OSNumber *hid_newVendorID(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    return OSNumber::withNumber(obj->role == kRoleButtons ? 0x17EFULL : 0x0603ULL, 32);
+    const bool lenovo = (obj->role == kRoleButtons || obj->role == kRoleKeyboard || obj->role == kRoleMedia);
+    return OSNumber::withNumber(lenovo ? 0x17EFULL : 0x0603ULL, 32);
 }
 
 OSNumber *hid_newProductID(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    uint32_t pid = (obj->role == kRoleDirect) ? 0x653au
-                 : (obj->role == kRolePen)    ? 0x6537u
-                                              : 0x323Fu;
+    uint32_t pid = (obj->role == kRoleDirect)   ? 0x653Au
+                 : (obj->role == kRolePen)      ? 0x6537u
+                 : (obj->role == kRoleKeyboard) ? 0x3240u
+                 : (obj->role == kRoleMedia)    ? 0x3241u
+                                                : 0x323Fu;
     return OSNumber::withNumber((uint64_t)pid, 32);
 }
 
 OSNumber *hid_newPrimaryUsagePage(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    uint64_t pg = (obj->role == kRoleButtons) ? 0x0CULL
-                                              : 0x0DULL;
+    uint64_t pg = (obj->role == kRoleKeyboard) ? 0x01ULL
+                : (obj->role == kRoleButtons || obj->role == kRoleMedia) ? 0x0CULL
+                : 0x0DULL;
     return OSNumber::withNumber(pg, 32);
 }
 
 OSNumber *hid_newPrimaryUsage(const void *self)
 {
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
-    uint32_t u = (obj->role == kRoleDirect) ? 0x04u :
-                 (obj->role == kRoleButtons) ? 0x01u : 0x02u;
+    uint32_t u = (obj->role == kRoleDirect)   ? 0x04u
+               : (obj->role == kRoleKeyboard) ? 0x06u
+               : (obj->role == kRoleButtons || obj->role == kRoleMedia) ? 0x01u
+               : 0x02u;
     return OSNumber::withNumber((uint64_t)u, 32);
 }
 
@@ -484,8 +653,16 @@ IOReturn hid_newReportDescriptor(const void *self, IOMemoryDescriptor **outDesc)
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
     if (obj->role == kRoleDirect) return directDescriptor(outDesc);
     if (obj->role == kRolePen) return penDescriptor(outDesc);
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(
-        kButtonsReportDesc, sizeof(kButtonsReportDesc), kIODirectionOutIn);
+    const uint8_t *bytes = kButtonsReportDesc;
+    size_t len = sizeof(kButtonsReportDesc);
+    if (obj->role == kRoleKeyboard) {
+        bytes = kKeyboardReportDesc;
+        len = sizeof(kKeyboardReportDesc);
+    } else if (obj->role == kRoleMedia) {
+        bytes = kMediaReportDesc;
+        len = sizeof(kMediaReportDesc);
+    }
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionOutIn);
     if (!md) return kIOReturnNoMemory;
     *outDesc = md;
     return kIOReturnSuccess;
@@ -531,9 +708,11 @@ BaldurHidObj *spawnHidDevice(HidRole role, const char *name, IOService *provider
 int dispatchReport(BaldurHidObj *dev, const uint8_t *report, size_t len, uint64_t tsAbs)
 {
     if (!dev || !gLiveHidVtable) return -19;
+    const size_t expected = inputReportSize(dev->role);
+    if (!report || !expected || len != expected) return -22;
     uint32_t idx = __atomic_fetch_add(&dev->ringIdx, 1u, __ATOMIC_RELAXED) % kBufRingSize;
     IOBufferMemoryDescriptor *md = dev->bufs[idx];
-    if (!md || !md->getBytesNoCopy()) return -12;
+    if (!md || !md->getBytesNoCopy() || md->getCapacity() < len) return -12;
     memcpy(md->getBytesNoCopy(), report, len);
     md->setLength(len);
     if (tsAbs != 0ULL) {
@@ -545,6 +724,8 @@ int dispatchReport(BaldurHidObj *dev, const uint8_t *report, size_t len, uint64_
     IOReturn rc = hidSlot<RptFn>(kSlotHandleReport)(dev, md, 0u, 0u);
     return (rc == kIOReturnSuccess) ? 0 : (int)rc;
 }
+
+static void publishVirtualKeyboardService(void);
 
 const OSMetaClass *findMetaClass(const char *name)
 {
@@ -565,6 +746,8 @@ uint32_t baldur_touch_keyboard_overlay(volatile void *, uint32_t) { return 0; }
 
 static int registerInputDevices(bool panelEnabled)
 {
+    if (!gKbdLock) gKbdLock = IOLockAlloc();
+    if (!gTapLock) gTapLock = IOLockAlloc();
 
     const OSMetaClass *ioHidMeta = findMetaClass("IOHIDDevice");
     if (!ioHidMeta) {
@@ -661,9 +844,17 @@ static int registerInputDevices(bool panelEnabled)
         gPenDev = spawnHidDevice(kRolePen, "BaldurPenHid", provider);
     }
     gBtnDev = spawnHidDevice(kRoleButtons, "BaldurButtonsHid", provider);
+    /* Optional virtual HID keyboard + media keys for LockScreen & Desktop Touch Keyboard.
+     * Failure here never prevents touch or hardware buttons from starting. */
+    gKbdDev = spawnHidDevice(kRoleKeyboard, "BaldurKeyboardHid", provider);
+    gMediaDev = spawnHidDevice(kRoleMedia, "BaldurMediaHid", provider);
     provider->release();
-    printf("BALDUR HID: registered direct=%p pen=%p buttons=%p\n",
-           (void *)gDirectDev, (void *)gPenDev, (void *)gBtnDev);
+    if (gKbdDev) {
+        publishVirtualKeyboardService();
+    }
+    printf("BALDUR HID: registered direct=%p pen=%p buttons=%p kbd=%p media=%p\n",
+           (void *)gDirectDev, (void *)gPenDev, (void *)gBtnDev,
+           (void *)gKbdDev, (void *)gMediaDev);
     return (gBtnDev && (!panelEnabled || gDirectDev)) ? 0 : -12;
 }
 
@@ -710,14 +901,17 @@ void baldur_hid_tickle_user_activity(const char *reason)
 // The controller omits lifted fingers. Include their last coordinates once,
 // with Tip and InRange clear. A live contact and a lift never share an ID.
 static int directTouch(const baldur_touch_frame &frame, uint64_t ts,
-                       bool dedupEnabled, bool *didSend, bool *changed)
+                       bool dedupEnabled, bool isCancel, bool *didSend, bool *changed)
 {
     if (didSend) *didSend = false;
     if (changed) *changed = false;
     baldur_touch_frame next = {};
     baldur_touch_frame packet = {};
     const bool same = nvt_prepare_direct(&frame, &directPrevious, &next, &packet);
-    if (!packet.count) return 0;
+    if (!packet.count) {
+        if (isCancel) recordTouchTapLocked(directPrevious, next, 0ULL, true, landscapeMode());
+        return 0;
+    }
     if (!ts) ts = mach_absolute_time();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(ts, &ns);
@@ -736,6 +930,7 @@ static int directTouch(const baldur_touch_frame &frame, uint64_t ts,
     static uint32_t frames, peak, failures;
     if (rc) ++failures;
     else {
+        recordTouchTapLocked(directPrevious, next, nowUs / 1000ULL, isCancel, landscapeMode());
         directPrevious = next;
         directLastSentUs = next.count ? nowUs : 0ULL;
         ++frames;
@@ -761,7 +956,10 @@ void baldur_hid_cancel_touch(void)
 {
     if (gDirectDev && directPrevious.count) {
         const baldur_touch_frame empty = {};
-        (void)directTouch(empty, mach_absolute_time(), false, nullptr, nullptr);
+        (void)directTouch(empty, mach_absolute_time(), false, true, nullptr, nullptr);
+    } else {
+        const baldur_touch_frame empty = {};
+        recordTouchTapLocked(empty, empty, 0ULL, true, landscapeMode());
     }
 }
 
@@ -818,7 +1016,7 @@ int baldur_hid_publish_touch_ex(const struct baldur_touch_frame *frame, uint64_t
         frame = &logical;
     }
     if (frame->count) baldur_hid_tickle_user_activity("baldur touch");
-    return directTouch(*frame, ts_abs, dedup_enabled, did_send, changed);
+    return directTouch(*frame, ts_abs, dedup_enabled, false, did_send, changed);
 }
 
 int baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t scan_time, uint64_t ts_abs)
@@ -846,6 +1044,11 @@ int baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs)
         logical.tilt_x = (int8_t)tx;
         logical.tilt_y = (int8_t)ty;
     }
+    if (!logical.present && sPrevPenPresent) {
+        logical = {};
+        logical.x = sPrevPenX;
+        logical.y = sPrevPenY;
+    }
     pen = &logical;
 
     if (!pen->present && sPrevPenTip) {
@@ -860,18 +1063,18 @@ int baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs)
         baldur_nvt_encode_pen_hid(&rel, rr);
         (void)dispatchReport(gPenDev, rr, sizeof(rr), ts_abs);
     }
-    if (pen->present) {
-        sPrevPenX = pen->x;
-        sPrevPenY = pen->y;
-    }
-    sPrevPenTip = (pen->tip != 0u);
-    sPrevPenPresent = (pen->present != 0u);
 
     uint8_t rpt[BALDUR_HID_PEN_RPT_LEN];
     baldur_nvt_encode_pen_hid(pen, rpt);
     int rc = dispatchReport(gPenDev, rpt, sizeof(rpt), ts_abs ? (ts_abs + 1ULL) : 0ULL);
-    if (rc == 0 && pen->present) {
-        baldur_hid_tickle_user_activity("baldur pen");
+    if (rc == 0) {
+        if (pen->present) {
+            sPrevPenX = pen->x;
+            sPrevPenY = pen->y;
+            baldur_hid_tickle_user_activity("baldur pen");
+        }
+        sPrevPenTip = (pen->tip != 0u);
+        sPrevPenPresent = (pen->present != 0u);
     }
     return rc;
 }
@@ -889,8 +1092,80 @@ int baldur_hid_publish_buttons(uint32_t mask)
     return rc;
 }
 
+int baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage)
+{
+    if (!gKbdDev || !gKbdLock) return -19;
+    if (usage > 0x65u) return -22;
+    uint8_t rpt[BALDUR_HID_KBD_RPT_LEN] = {};
+    rpt[0] = modifiers;
+    rpt[1] = 0u;
+    rpt[2] = usage;
+    IOLockLock(gKbdLock);
+    int rc = dispatchReport(gKbdDev, rpt, sizeof(rpt), mach_absolute_time());
+    IOLockUnlock(gKbdLock);
+    if (rc == 0 && (modifiers != 0u || usage != 0u)) {
+        baldur_hid_tickle_user_activity("baldur vkb");
+    }
+    return rc;
+}
+
+int baldur_hid_publish_media_report(uint16_t usage)
+{
+    if (!gMediaDev || !gKbdLock) return -19;
+    if (usage > 0x00EAu) return -22;
+    uint8_t rpt[BALDUR_HID_MEDIA_RPT_LEN];
+    rpt[0] = (uint8_t)(usage & 0xFFu);
+    rpt[1] = (uint8_t)((usage >> 8) & 0xFFu);
+    IOLockLock(gKbdLock);
+    int rc = dispatchReport(gMediaDev, rpt, sizeof(rpt), mach_absolute_time());
+    IOLockUnlock(gKbdLock);
+    if (rc == 0 && usage != 0u) {
+        baldur_hid_tickle_user_activity("baldur vkb media");
+    }
+    return rc;
+}
+
+void baldur_hid_release_all_keys(void)
+{
+    if (!gKbdLock) return;
+    IOLockLock(gKbdLock);
+    if (gKbdDev) {
+        const uint8_t z[BALDUR_HID_KBD_RPT_LEN] = {};
+        (void)dispatchReport(gKbdDev, z, sizeof(z), mach_absolute_time());
+    }
+    if (gMediaDev) {
+        const uint8_t zm[BALDUR_HID_MEDIA_RPT_LEN] = {};
+        (void)dispatchReport(gMediaDev, zm, sizeof(zm), mach_absolute_time());
+    }
+    IOLockUnlock(gKbdLock);
+}
+
+void baldur_hid_get_last_tap(struct baldur_touch_tap *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!gTapLock) return;
+    IOLockLock(gTapLock);
+    *out = gTapState.lastTap;
+    IOLockUnlock(gTapLock);
+}
+
+void baldur_hid_bump_tap_gen(void)
+{
+    if (!gTapLock) return;
+    IOLockLock(gTapLock);
+    gTapState.tracking = false;
+    gTapState.cancelled = true;
+    gTapState.gen++;
+    IOLockUnlock(gTapLock);
+}
+
 void baldur_hid_notify_lid(bool closed)
 {
+    if (closed) {
+        baldur_hid_release_all_keys();
+        baldur_hid_bump_tap_gen();
+    }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
         root->setProperty("AppleClamshellState", closed ? kOSBooleanTrue : kOSBooleanFalse);
@@ -904,3 +1179,153 @@ void baldur_hid_notify_lid(bool closed)
 }
 
 } /* extern "C" */
+
+/* Authorized local IOUserClient for BaldurTouchKeyboard.app (Aqua + LoginWindow).
+ * Routes keystrokes through BaldurKeyboardHid / BaldurMediaHid so macOS IOHIDSystem
+ * treats them as hardware keyboard input even under EnableSecureEventInput (Lock Screen). */
+class BaldurVirtualKeyboardUc : public IOUserClient {
+    OSDeclareDefaultStructors(BaldurVirtualKeyboardUc);
+public:
+    IOReturn clientClose(void) override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+};
+
+OSDefineMetaClassAndStructors(BaldurVirtualKeyboardUc, IOUserClient);
+
+IOReturn BaldurVirtualKeyboardUc::clientClose(void)
+{
+    baldur_hid_release_all_keys();
+    terminate();
+    return kIOReturnSuccess;
+}
+
+IOReturn BaldurVirtualKeyboardUc::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                                 __unused IOExternalMethodDispatch *dispatch,
+                                                 __unused OSObject *target, __unused void *reference)
+{
+    if (!args) return kIOReturnBadArgument;
+    switch (selector) {
+    case 0u: { /* GetInfo -> [kbdReady, mediaReady, keysSent, tapSeq] */
+        if (args->scalarOutputCount < 4u || !args->scalarOutput) return kIOReturnBadArgument;
+        struct baldur_touch_tap tap = {};
+        baldur_hid_get_last_tap(&tap);
+        args->scalarOutput[0] = gKbdDev ? 1ULL : 0ULL;
+        args->scalarOutput[1] = gMediaDev ? 1ULL : 0ULL;
+        args->scalarOutput[2] = __atomic_load_n(&gVkbKeysSent, __ATOMIC_RELAXED);
+        args->scalarOutput[3] = tap.seq;
+        args->scalarOutputCount = 4u;
+        return kIOReturnSuccess;
+    }
+    case 1u: { /* TapKey(modifiers, usage, holdMs) */
+        if (args->scalarInputCount < 2u || !args->scalarInput) return kIOReturnBadArgument;
+        const uint8_t mods  = (uint8_t)(args->scalarInput[0] & 0xFFu);
+        const uint8_t usage = (uint8_t)(args->scalarInput[1] & 0xFFu);
+        if (usage > 0x65u) return kIOReturnBadArgument;
+        uint32_t holdMs = (args->scalarInputCount >= 3u) ? (uint32_t)args->scalarInput[2] : 15u;
+        if (holdMs < 5u) holdMs = 5u;
+        if (holdMs > 80u) holdMs = 80u;
+        if (mods != 0u && usage != 0u) {
+            (void)baldur_hid_publish_key_report(mods, 0u);
+            IOSleep(4);
+        }
+        int rc = baldur_hid_publish_key_report(mods, usage);
+        if (rc != 0) return kIOReturnNotReady;
+        IOSleep(holdMs);
+        if (mods != 0u && usage != 0u) {
+            (void)baldur_hid_publish_key_report(mods, 0u);
+            IOSleep(4);
+        }
+        (void)baldur_hid_publish_key_report(0u, 0u);
+        __atomic_fetch_add(&gVkbKeysSent, 1ULL, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+    case 2u: { /* TapMedia(consumerUsage, holdMs) */
+        if (args->scalarInputCount < 1u || !args->scalarInput) return kIOReturnBadArgument;
+        const uint16_t usage = (uint16_t)(args->scalarInput[0] & 0xFFFFu);
+        if (usage > 0x00EAu) return kIOReturnBadArgument;
+        uint32_t holdMs = (args->scalarInputCount >= 2u) ? (uint32_t)args->scalarInput[1] : 20u;
+        if (holdMs < 5u) holdMs = 5u;
+        if (holdMs > 80u) holdMs = 80u;
+        int rc = baldur_hid_publish_media_report(usage);
+        if (rc != 0) return kIOReturnNotReady;
+        IOSleep(holdMs);
+        (void)baldur_hid_publish_media_report(0u);
+        __atomic_fetch_add(&gVkbKeysSent, 1ULL, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+    case 3u: /* ReleaseAll */
+        baldur_hid_release_all_keys();
+        return kIOReturnSuccess;
+    default:
+        return kIOReturnUnsupported;
+    }
+}
+
+class BaldurVirtualKeyboard : public IOService {
+    OSDeclareDefaultStructors(BaldurVirtualKeyboard);
+public:
+    bool start(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+};
+
+OSDefineMetaClassAndStructors(BaldurVirtualKeyboard, IOService);
+
+bool BaldurVirtualKeyboard::start(IOService *provider)
+{
+    if (!IOService::start(provider)) return false;
+    setName("BaldurVirtualKeyboard");
+    registerService();
+    printf("BALDUR HID: BaldurVirtualKeyboard IOService registered\n");
+    return true;
+}
+
+IOReturn BaldurVirtualKeyboard::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                              OSDictionary *properties, IOUserClient **handler)
+{
+    (void)properties;
+    if (!handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (type != 0x564B4231u) return kIOReturnUnsupported; /* 'VKB1' */
+    char pname[32] = {};
+    proc_selfname(pname, sizeof(pname));
+    const bool isAdmin = (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+    const bool isVkbApp = (strncmp(pname, "BaldurTouchKeyb", 15) == 0);
+    if (!isAdmin && !isVkbApp) {
+        return kIOReturnNotPrivileged;
+    }
+    BaldurVirtualKeyboardUc *uc = OSTypeAlloc(BaldurVirtualKeyboardUc);
+    if (!uc || !uc->initWithTask(owningTask, securityID, type)) {
+        if (uc) uc->release();
+        return kIOReturnNoMemory;
+    }
+    if (!uc->attach(this) || !uc->start(this)) {
+        uc->detach(this);
+        uc->release();
+        return kIOReturnError;
+    }
+    *handler = uc;
+    return kIOReturnSuccess;
+}
+
+namespace {
+
+void publishVirtualKeyboardService(void)
+{
+    static uint32_t once = 0u;
+    if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
+    IOService *res = IOService::getResourceService();
+    if (!res) return;
+    BaldurVirtualKeyboard *svc = OSTypeAlloc(BaldurVirtualKeyboard);
+    if (!svc) return;
+    if (!svc->init() || !svc->attach(res) || !svc->start(res)) {
+        svc->detach(res);
+        svc->release();
+        return;
+    }
+    /* Service remains retained by the IORegistry plane. */
+    svc->release();
+}
+
+} /* namespace */

@@ -2667,7 +2667,7 @@ gpu_bo_release(struct gpu_bo *b)
 }
 
 static struct {
-	bool used, reset, closing, has_fence;
+	bool used, reset, closing, has_fence, app;
 	uint64_t epoch;
 	uint64_t va_start, va_size;
 	char name[24];
@@ -3234,6 +3234,8 @@ baldur_a840_open(void)
 			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
 			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
 			proc_selfname(gpu_clients[i].name, sizeof(gpu_clients[i].name));
+			const char *nm = gpu_clients[i].name;
+			gpu_clients[i].app = *nm && strcmp(nm, "WindowServer") && strcmp(nm, "baldur-rotate");
 			c = (int)i;
 		}
 	}
@@ -3857,6 +3859,8 @@ static bool gpu_touch_enabled;
 static uint64_t gpu_last_submit_abs;
 static uint32_t gpu_reuse_lines;
 static uint64_t gpu_reuse_count, gpu_resubmit_count;
+static uint32_t ml_app_fence;
+extern void baldur_memlat_hint(int) __attribute__((weak_import));
 
 /* Keep the GMU transaction in the DCVS thread. A touch and a submit can
  * wake it concurrently and neither reason should overwrite the other. */
@@ -4336,6 +4340,80 @@ baldur_a840_observe_source(uint64_t first, uint64_t mid, uint64_t last)
 	}
 }
 
+/* R169: Software dual-priority admission & pacing on the single hardware FIFO.
+ * gpu_lock protects admission through the real doorbell. Weighted R W R W R N
+ * guarantees baldur-rotate & WindowServer never sit behind 5-11 game frames. */
+enum { SQ_N, SQ_W, SQ_R };
+struct sq_wait { struct sq_wait *next; };
+static struct sq_wait *sq[3];
+static int sq_mode = 1;
+static bool sq_rot;
+static unsigned sq_ws;
+static uint32_t sq_max, sq_count;
+
+static int
+sq_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	lck_mtx_lock(&gpu_lock);
+	int v = sq_mode;
+	lck_mtx_unlock(&gpu_lock);
+	int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr) return e;
+	if ((unsigned)v > 2u) return EINVAL;
+	lck_mtx_lock(&gpu_lock);
+	if (v != sq_mode) sq_count = sq_max = 0;
+	sq_mode = v;
+	if (!v) { sq_rot = false; sq_ws = 0; }
+	thread_wakeup((event_t)sq);
+	thread_wakeup((event_t)&gpu_fence_chan);
+	lck_mtx_unlock(&gpu_lock);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_pace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sq_ctl, "I", "0 legacy FIFO, 1 strict display priority, 2 pipelined");
+
+static int
+sq_admit(int c, uint64_t epoch, unsigned k, uint32_t size, uint32_t need, bool *slept)
+{
+	struct sq_wait me = {0}, **p = &sq[k];
+	while (*p) p = &(*p)->next;
+	*p = &me;
+	uint64_t end, tick;
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &end);
+	nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &tick);
+	int err = 0;
+	for (;;) {
+		if (!gpu_client_open_locked(c) || gpu_clients[c].epoch != epoch) { err = ENXIO; break; }
+		uint64_t now = mach_absolute_time();
+		if (now >= end) { err = EBUSY; break; }
+		unsigned pick = sq[SQ_W] && (!sq[SQ_N] || sq_ws < 2u) ? SQ_W : SQ_N;
+		if (sq[SQ_R] && (!sq_rot || !sq[pick])) pick = SQ_R;
+		bool turn = sq[k] == &me && (!sq_mode || pick == k);
+		uint32_t done = turn ? gpu_retired() : 0, d = gpu_seqno - done;
+		bool own = gpu_clients[c].has_fence && gpu_seqno - gpu_clients[c].fence < d;
+		bool credit = d < (k == SQ_R ? 2u : (unsigned)sq_mode) &&
+		    (!own || (k == SQ_N && sq_mode == 2));
+		if (turn && (!sq_mode || credit) &&
+		    ((gr(CP_RB_RPTR) - ring_wptr - 1u) & (size - 1u)) >= need) break;
+		event_t ev = turn ? (event_t)&gpu_fence_chan : (event_t)sq;
+		(void)assert_wait_deadline(ev, THREAD_UNINT, MIN(end, now + (turn ? tick : 8u * tick)));
+		if (turn && gpu_retired() != done) {
+			(void)clear_wait(current_thread(), THREAD_AWAKENED);
+			continue;
+		}
+		*slept = true;
+		lck_mtx_unlock(&gpu_lock);
+		thread_block(THREAD_CONTINUE_NULL);
+		lck_mtx_lock(&gpu_lock);
+	}
+	p = &sq[k];
+	while (*p != &me) p = &(*p)->next;
+	*p = me.next;
+	if (sq[0] || sq[1] || sq[2]) thread_wakeup((event_t)sq);
+	return err;
+}
+
 int
 baldur_a840_submit(int client, const void *records, unsigned n, uint64_t *fence)
 {
@@ -4365,7 +4443,18 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
 	/* Wait for ring space BEFORE reading BO handles; drop gpu_lock during
 	 * sleep so WindowServer/rotate/other clients are never stalled up to 1s. */
+	unsigned lane = SQ_N;
+	uint32_t base = 0;
+	bool slept = false;
 	for (unsigned waited_ms = 0; ; ) {
+		if (sq_mode || sq[0] || sq[1] || sq[2]) {
+			const char *name = gpu_clients[client].name;
+			lane = !strcmp(name, "baldur-rotate") ? SQ_R :
+			    !strcmp(name, "WindowServer") ? SQ_W : SQ_N;
+			if (lane == SQ_R) base = gpu_retired();
+			err = sq_admit(client, epoch, lane, size, need, &slept);
+			break;
+		}
 		uint32_t rptr = gr(CP_RB_RPTR);
 		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
 			break;
@@ -4406,6 +4495,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		const struct gpu_bo *b = gpu_bo_get(client, rec.handle);
 		if (!gpu_bo_contains(b, rec.iova, rec.bytes)) {
 			const struct gpu_bo *at = gpu_bo_at(rec.iova, rec.bytes);
+			if (slept || (sq_mode && at && at->freeing)) { err = EINVAL; break; }
 			gpu_stale_handle(client, &rec, i, n, b, at);
 			b = at;
 			fallback++;
@@ -4459,6 +4549,11 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		}
 		last = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
+		if (sq_mode) {
+			sq_rot = lane == SQ_R;
+			if (sq_rot) { sq_count++; sq_max = MAX(sq_max, (uint32_t)*fence - 1u - base); }
+			else sq_ws = lane == SQ_W ? MIN(sq_ws + 1u, 2u) : 0;
+		}
 		const int writers = gpu_writer_mode();
 		const bool observe = writers == 1;
 		const uint64_t posted = mach_absolute_time();
@@ -4500,6 +4595,8 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			h->dws[i] = dw[i];
 		}
 		gpu_clients[client].submits++;
+		if (gpu_clients[client].app)
+			__atomic_store_n(&ml_app_fence, (uint32_t)*fence, __ATOMIC_RELEASE);
 		gpu_clients[client].fence = (uint32_t)*fence;
 		gpu_clients[client].has_fence = true;
 		gpu_clients[client].reset = false;
@@ -4523,6 +4620,8 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		gpu_stat_fast += n - fallback;
 		gpu_stat_fallback += fallback;
 		if (++gpu_stat_submits % 500 == 0) {
+			if (sq_mode) printf("[BALDUR-A840] pace=%d rotations=%u max_ahead=%u\n", sq_mode, sq_count, sq_max);
+			sq_count = sq_max = 0;
 			const uint64_t waits = __atomic_exchange_n(&gpu_stat_waits, 0, __ATOMIC_RELAXED);
 			const uint64_t wait_ns = __atomic_exchange_n(&gpu_stat_wait_ns, 0, __ATOMIC_RELAXED);
 			const uint64_t peak_ns = __atomic_exchange_n(&gpu_stat_wait_max_ns, 0, __ATOMIC_RELAXED);
@@ -5160,6 +5259,7 @@ baldur_a840_cap_mhz(void)
 #define GPUSS_ALL 0x7ffu
 static uint32_t gpuss_request;
 static uint32_t gpuss_smooth_enabled = 1u;
+static uint32_t gpu_tj_step_enabled = 1u;
 struct gpuss_sample {
 	uint64_t stamp_us;
 	uint32_t request, valid, full;
@@ -5176,6 +5276,10 @@ struct gpu_thermal_state {
 	int32_t dc, filt_dc, cpu_filt_dc;
 	int32_t ddr_dc;
 	bool ddr_valid, ddr_hot;
+	uint32_t step;
+	uint64_t cool_us, last_us, good_us, ddr_good_us;
+	int32_t good_dc, ddr_good_dc;
+	bool staged, vote_fault;
 };
 
 static int
@@ -5192,6 +5296,22 @@ gpuss_smooth_ctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_therm_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpuss_smooth_ctl, "I", "This boot only: 0 raw GPUSS tiering, 1 IIR+dwell+confirm smoothing");
+
+static int
+gpu_tj_step_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&gpu_tj_step_enabled, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	__atomic_store_n(&gpu_tj_step_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+	gpu_dcvs_wake(GPU_KICK_POWER);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_tj_step, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_tj_step_ctl, "I", "0 legacy 110C tiering, 1 smooth stepped 115..120C GPU ladder");
 
 static uint32_t gpuss_asleep_enabled = 1u;
 
@@ -5258,10 +5378,10 @@ gpuss_poll(struct gpu_thermal_state *s, bool asleep_active)
 }
 
 static void
-gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active)
+gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active, bool due)
 {
 	uint32_t first = baldur_thermal_settings ? (baldur_thermal_settings() >> 8) & 0xffu : 0;
-	if (first < 55u || first > 120u) first = 110u;
+	if (first < 55u || first > 114u) first = 110u;
 	uint32_t t2_c = first + 3u;
 	if (t2_c < 115u) t2_c = 115u;
 	if (t2_c > 122u) t2_c = 122u;
@@ -5270,14 +5390,31 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active
 	if (t3_c > 124u) t3_c = 124u;
 	if (t3_c <= t2_c) t3_c = (t2_c < 124u) ? (t2_c + 1u) : 124u;
 	const int32_t trips[] = { (int32_t)first * 10, (int32_t)t2_c * 10, (int32_t)t3_c * 10 };
-	gpuss_poll(s, asleep_active);
 	const bool smooth = __atomic_load_n(&gpuss_smooth_enabled, __ATOMIC_ACQUIRE) != 0u;
+	const bool staged = __atomic_load_n(&gpu_tj_step_enabled, __ATOMIC_ACQUIRE) != 0u &&
+	    smooth && first == 110u && baldur_thermal_settings &&
+	    ((__atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE) & 3u) == 2u) &&
+	    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) == 0u) &&
+	    ((__atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE) & GPU_BW_POLICY_DDR_DECOUPLE) != 0u);
+	if (!due && staged == s->staged &&
+	    (!staged || (s->step == 0u && s->dc < 1120) || s->elapsed_ns < 25ull * NSEC_PER_MSEC)) return;
+	gpuss_poll(s, asleep_active);
 	if (!s->gpuss.stamp_us || s->gpuss.request != s->filt_req) {
 		s->filt_valid = false;
 		s->filt_req = s->gpuss.request;
+		s->good_us = 0;
+		s->ddr_good_us = 0;
 	} else if (s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0) {
 		s->filt_dc = s->filt_valid ? ((3 * s->filt_dc + s->gpuss.hottest + 2) >> 2) : s->gpuss.hottest;
 		s->filt_valid = true;
+		if (s->gpuss.hottest > 0) {
+			s->good_us = s->gpuss.stamp_us;
+			s->good_dc = s->gpuss.hottest;
+		}
+	}
+	if (s->ddr_valid && s->gpuss.stamp_us) {
+		s->ddr_good_us = s->gpuss.stamp_us;
+		s->ddr_good_dc = s->ddr_dc;
 	}
 
 	const int32_t cpu_dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
@@ -5300,20 +5437,66 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active
 	if (s->gpuss.full >= 3u) s->gpuss_ready = true;
 	const bool full_gpuss = s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0 &&
 	    s->gpuss.full > 0 && ((s->gpuss.request & 3u) != 2u || s->gpuss_ready);
+	const bool gpuss_fresh = mode2 && s->gpuss_ready && s->good_us &&
+	    s->gpuss.stamp_us >= s->good_us && (s->gpuss.stamp_us - s->good_us) <= 300000ull;
 	/* Compare GPUSS against the filtered CPU proxy (raw if smoothing is off).
 	 * Require full coverage to replace it. A partial scan may only raise
 	 * the temperature. While screen-off with active GPU load, CPU is parked
 	 * at OPP0, so always allow read-only TSENS5 to raise above CPU proxy. */
-	if ((mode2 || asleep_safety) && s->gpuss.channel >= 0 &&
-	    ((mode2 && full_gpuss && eval_dc < trips[1] && (s->tier < 2 || eval_dc <= trips[1] - 30)) ||
-	     s->gpuss.hottest > eval_dc)) {
-		raw_dc = s->gpuss.hottest;
-		eval_dc = (smooth && full_gpuss && s->filt_valid) ? s->filt_dc : raw_dc;
+	if ((mode2 || asleep_safety) && (s->gpuss.channel >= 0 || gpuss_fresh) &&
+	    ((mode2 && (full_gpuss || (staged && gpuss_fresh)) && eval_dc < trips[1] &&
+	      (s->tier < 2 || eval_dc <= trips[1] - 30)) ||
+	     (s->gpuss.channel >= 0 && s->gpuss.hottest > eval_dc))) {
+		raw_dc = full_gpuss ? s->gpuss.hottest :
+		    ((s->gpuss.channel >= 0 && s->gpuss.hottest > s->good_dc) ? s->gpuss.hottest : s->good_dc);
+		eval_dc = (smooth && (full_gpuss || gpuss_fresh) && s->filt_valid) ? s->filt_dc : raw_dc;
 		source = 1;
 	}
 	/* A missing reading is not a cooldown. Keep the last tier until a
 	 * valid sample arrives. A runtime trip change takes effect here too. */
-	uint32_t tier = s->tier;
+	uint32_t tier = s->tier, ceiling = top;
+	if (staged && mode2 && !panel_asleep && (s->staged || s->gpuss.full >= 3u)) {
+		static const uint32_t mhz[] = { 1200u, 1100u, 1050u, 1000u, 826u, 578u, 160u };
+		static const uint8_t pub[] = { 0u, 1u, 1u, 1u, 2u, 3u, 3u }, seed[] = { 0u, 3u, 4u, 5u };
+		const struct gpuss_sample *g = &s->gpuss;
+		const uint64_t now = g->stamp_us;
+		const uint32_t ct = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0xffu;
+		const bool scan_full = g->valid == GPUSS_ALL && g->channel >= 0 && g->hottest > 0;
+		const bool g_ok = scan_full || gpuss_fresh;
+		const bool ok = now && g_ok && cpu_dc != -1000 && ct <= 3u &&
+		    (!s->staged || !s->last_us || now - s->last_us <= 350000ull);
+		const bool ddr_fresh = s->ddr_valid ||
+		    (s->ddr_good_us && now >= s->ddr_good_us && (now - s->ddr_good_us) <= 300000ull);
+		const int32_t ddr_eval = s->ddr_valid ? s->ddr_dc : s->ddr_good_dc;
+		const bool mem = ddr_fresh && !s->ddr_hot && ddr_eval < 920;
+		const int32_t x = scan_full ? g->hottest :
+		    ((g->channel >= 0 && g->hottest > s->good_dc) ? g->hottest : s->good_dc);
+		uint32_t r = x < 1150 ? 0u : MIN(6u, 1u + (uint32_t)(x - 1150) / 10u);
+		if (cpu_dc >= 1200) r = 6u;
+		else if (cpu_dc >= 1190 || ct == 3u) r = MAX(r, 5u);
+		else if (cpu_dc >= 1150 || ct == 2u) r = MAX(r, 4u);
+		if (!ok) r = MAX(r, 4u);
+		if (!mem) r = MAX(r, 3u);
+		if (s->vote_fault) r = MAX(r, 5u);
+		uint32_t p = s->staged ? s->step : seed[MIN(tier, 3u)];
+		if (!s->staged) s->cool_us = 0;
+		if (r >= p || !ok || !mem || MAX(x, cpu_dc) > 1110 + 10 * (int32_t)p)
+			s->cool_us = 0;
+		else if (!s->cool_us) s->cool_us = now;
+		else if (now - s->cool_us >= 2000000ull) { --p; s->cool_us = 0; }
+		s->step = MAX(p, r);
+		s->last_us = now;
+		s->staged = true;
+		tier = pub[s->step];
+		while (ceiling > 1 && gpu_opps[ceiling - 1].hz > mhz[s->step] * 1000000u) --ceiling;
+		goto publish;
+	}
+	if (s->staged) {
+		s->staged = false;
+		s->cool_us = s->last_us = 0;
+		s->hold_ticks = smooth ? 15u : 0u;
+		s->cool_streak = 0;
+	}
 	if (s->hold_ticks) s->hold_ticks--;
 	if (source) {
 		/* Only direct GPUSS peaks bypass smoothing at Tier 2/3. */
@@ -5341,12 +5524,12 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active
 	/* Use this board's OPP table, not another device's level numbers.
 	 * Keep the paired DDR vote and every pre-existing cap in force. */
 	static const uint32_t limits_hz[] = { 0, 1000000000u, 826000000u, 578000000u };
-	uint32_t ceiling = top;
 	while (tier && ceiling > 1 && gpu_opps[ceiling - 1].hz > limits_hz[tier]) ceiling--;
-	if (tier != s->tier || first != s->first_c || source != s->source) {
-		printf("[BALDUR-A840] thermal: source=%s temp_dC=%d(raw=%d,smooth=%u) first_C=%u tier=%u policy_max_MHz=%u\n",
+publish:
+	if (tier != s->tier || ceiling != s->ceiling || first != s->first_c || source != s->source) {
+		printf("[BALDUR-A840] thermal: source=%s temp_dC=%d(raw=%d,smooth=%u,step=%u) first_C=%u tier=%u policy_max_MHz=%u\n",
 		    source == 1 ? "gpuss" : source == 2 ? "cpu" : "none", eval_dc, raw_dc, (unsigned)smooth,
-		    first, tier, gpu_opps[ceiling - 1].hz / 1000000u);
+		    s->staged ? s->step : 0u, first, tier, gpu_opps[ceiling - 1].hz / 1000000u);
 	}
 	s->tier = tier;
 	s->dc = raw_dc;
@@ -6054,7 +6237,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t asleep_tsens_boot = 1u;
 	if (PE_parse_boot_argn("baldur-gpu-asleep-tsens", &asleep_tsens_boot, sizeof(asleep_tsens_boot)))
 		__atomic_store_n(&gpuss_asleep_enabled, asleep_tsens_boot ? 1u : 0u, __ATOMIC_RELEASE);
-	gpu_thermal_sample(&thermal, top, false);
+	uint32_t step_boot = 1u;
+	if (PE_parse_boot_argn("tb-gpu-step", &step_boot, sizeof(step_boot)))
+		__atomic_store_n(&gpu_tj_step_enabled, step_boot ? 1u : 0u, __ATOMIC_RELEASE);
+	gpu_thermal_sample(&thermal, top, false, true);
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
 	const uint32_t start_level = MIN(initial, start_cap);
@@ -6087,6 +6273,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t reasons[GPU_BOOST_COUNT] = { 0 }, max_depth = 0, long_heads = 0;
 	uint64_t clipped_ns = 0;
 	uint32_t last_issued = baldur_a840_issued();
+	uint32_t ml_prev = __atomic_load_n(&ml_app_fence, __ATOMIC_ACQUIRE);
+	uint64_t ml_ns = 0, ml_busy = 0;
 	uint32_t head = 0;
 	uint64_t head_ns = 0, head_busy_ns = 0;
 	bool tracking = false, report_retire = false;
@@ -6302,9 +6490,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		}
 		thermal.elapsed_ns += ns;
 		const uint32_t live_cpu = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0u;
-		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC ||
-		    (live_cpu >= 2u && live_cpu > prev_cpu_tier))
-			gpu_thermal_sample(&thermal, top, panel_asleep && active);
+		thermal.vote_fault = stats.failures != 0 ||
+		    __atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE) != 0;
+		gpu_thermal_sample(&thermal, top, panel_asleep && active,
+		    thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC ||
+		    (live_cpu >= 2u && live_cpu > prev_cpu_tier));
 		prev_cpu_tier = live_cpu;
 		const uint32_t cap = gpu_thermal_limit(&thermal);
 		const bool drag = (__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE) & 2u) &&
@@ -6367,6 +6557,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			const uint32_t dp_want = MIN(dp_floor, bw_cap);
 			if (bw < dp_want) bw = dp_want;
 		}
+		if (thermal.staged && eff_cap < cur && eff_cap < stats.cap)
+			vote_backoff_until = 0;
 		if ((want != cur || bw != cur_bw) && !vote_fused &&
 		    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE) && since >= vote_backoff_until) {
 			const bool freq_change = want != cur;
@@ -6398,6 +6590,22 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				}
 			}
 			if (freq_change) down = 0;
+		}
+		if (baldur_memlat_hint) {
+			const uint32_t app = __atomic_load_n(&ml_app_fence, __ATOMIC_ACQUIRE);
+			const bool draw = interactive && app != ml_prev && (since < ui.ui_until || depth > 1u);
+			ml_prev = app;
+			ml_ns += ns;
+			ml_busy += busy_ns;
+			const bool sample = ml_ns >= DCVS_ACTIVE_MS * (uint64_t)NSEC_PER_MSEC;
+			const bool load = sample && ml_busy * 20 > ml_ns * 7;
+			const bool ac = baldur_power_source_state && baldur_power_source_state() == 1;
+			const bool ok = (!panel_asleep || dp_active) && thermal.source && thermal.tier < 2u &&
+			    thermal.gpuss.hottest < 1200 && thermal.ddr_valid && !thermal.ddr_hot &&
+			    bw_cap == NBW - 1 && !vote_fused &&
+			    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE);
+			if (sample || !ok) ml_busy = ml_ns = 0;
+			if (!ok || ac || draw || load) baldur_memlat_hint(ok);
 		}
 		stats.stamp_ns = since;
 		stats.samples++;

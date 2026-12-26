@@ -367,7 +367,7 @@ int ml_read(Ml *m, MlVotes *v)
 	if (!m || !m->running || !v)
 		return -1;
 
-	*v = (MlVotes){{0}, 0, 0};
+	*v = (MlVotes){0};
 
 	int first = 0;
 	int32_t st = 0;
@@ -392,6 +392,10 @@ int ml_read(Ml *m, MlVotes *v)
 			continue;
 		}
 
+		if (g == 2U) {
+			v->qos_raw[a->idx] = raw;
+			raw = (raw != 0U) ? 1U : 0U;
+		}
 		if (raw > high[g] ||
 		    (raw && raw < low[g])) {
 			v->bad |= 1U << i;

@@ -1044,6 +1044,11 @@ struct RotationQoS {
 
 int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t address, Kernel kernel,
           mach_vm_address_t dpAddress) {
+    const char *qos = getenv("BALDUR_ROTATE_QOS");
+    if (qos && !strcmp(qos, "interactive")) {
+        const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (rc) fprintf(stderr, "rotate: cannot set interactive QoS (%d)\n", rc);
+    }
     Rotator gpu{};
     const bool reverse = reverseBoot();
     if (!gpu.start(address, mode.bytes, mode.stride, reverse, kernel)) return 1;
@@ -1052,11 +1057,6 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     // import. This is a rotation check, not verification of panel scanout.
     const char *audit = getenv("BALDUR_ROTATE_AUDIT");
     const bool sample = audit && !strcmp(audit, "1");
-    const char *qos = getenv("BALDUR_ROTATE_QOS");
-    if (qos && !strcmp(qos, "interactive")) {
-        const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        if (rc) fprintf(stderr, "rotate: cannot set interactive QoS (%d)\n", rc);
-    }
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
     // BALDUR_ROTATE_TRACE=stages reuses the six-way breakdown without per-frame logging.

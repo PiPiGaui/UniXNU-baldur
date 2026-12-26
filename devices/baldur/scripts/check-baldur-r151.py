@@ -100,18 +100,20 @@ int main(void) {
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2200, 0, 0, 650, WUJI_THERM_VALID, busy_hi, out);
     assert(g.dom_tier[1] == 0U);
 
-    /* 2c-max: R163 tier1_c=120 -> trips 120/122/124 C (strictly < 125C silicon critical) */
+    /* 2c-max: R169 tier1_c=114 -> trips 114/117/120 C (strictly <= 120C die wall); >114 clamps to 110/115/120 */
     {
         int32_t tr[3];
+        wuji_therm_compute_trips(114U, tr);
+        assert(tr[0] == 1140 && tr[1] == 1170 && tr[2] == 1200);
         wuji_therm_compute_trips(120U, tr);
-        assert(tr[0] == 1200 && tr[1] == 1220 && tr[2] == 1240);
+        assert(tr[0] == 1100 && tr[1] == 1150 && tr[2] == 1200);
         wuji_cpufreq_gov_init(&g, 3, doms, 2);
-        g.tier1_c = 120U;
-        g.dom_temp_dc[0] = 1190; g.dom_temp_dc[1] = 1195;
-        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2210, 0, 0, 1195, WUJI_THERM_VALID, busy_hi, out);
+        g.tier1_c = 114U;
+        g.dom_temp_dc[0] = 1130; g.dom_temp_dc[1] = 1135;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2210, 0, 0, 1135, WUJI_THERM_VALID, busy_hi, out);
         assert(g.therm_tier == 0U && out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
-        g.dom_temp_dc[1] = 1240;
-        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2220, 0, 0, 1240, WUJI_THERM_VALID, busy_hi, out);
+        g.dom_temp_dc[1] = 1200;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2220, 0, 0, 1200, WUJI_THERM_VALID, busy_hi, out);
         assert(g.therm_tier == 3U);
     }
 
@@ -591,6 +593,8 @@ GPUSS_HOST = r"""
 
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
+#define NSEC_PER_MSEC 1000000ULL
+#define GPU_KICK_POWER 1u
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_PROC(...)
 #define VM_PROT_READ 1
@@ -603,6 +607,7 @@ typedef uintptr_t vm_offset_t;
 static volatile uint32_t baldur_screen_state;
 static uint32_t gpu_bw_policy;
 #define GPU_BW_POLICY_DDR_DECOUPLE (1u << 1)
+static void gpu_dcvs_wake(uint32_t k) { (void)k; }
 
 static const struct { uint32_t hz, level; } gpu_opps[] = {
     { 160000000, 0x32 }, { 191000000, 0x33 }, { 222000000, 0x34 }, { 282000000, 0x36 },
@@ -616,6 +621,7 @@ static uint32_t fake_tsens5[12];
 static uint64_t fake_clock_ns = 1000000000ULL;
 static int32_t fake_cpu_dc = 500;
 static uint32_t fake_therm_settings = (110u << 8);
+static uint32_t fake_cpu_tier = 0u;
 
 static uint64_t mach_absolute_time(void) { fake_clock_ns += 50000000ULL; return fake_clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
@@ -631,8 +637,10 @@ static uint32_t gpu_rd(vm_offset_t base, uint32_t off) {
 }
 static uint32_t baldur_thermal_settings_fn(void) { return fake_therm_settings; }
 static int32_t baldur_cpu_temp_dc_fn(void) { return fake_cpu_dc; }
+static uint32_t baldur_cpu_thermal_tier_fn(void) { return fake_cpu_tier; }
 static uint32_t (*baldur_thermal_settings)(void) = baldur_thermal_settings_fn;
 static int32_t (*baldur_cpu_temp_dc)(void) = baldur_cpu_temp_dc_fn;
+static uint32_t (*baldur_cpu_thermal_tier)(void) = baldur_cpu_thermal_tier_fn;
 """
 
 GPUSS_TEST = r"""
@@ -647,11 +655,13 @@ static void set_ddr_ch11(int32_t dc, bool valid) {
 
 int main(void) {
     (void)&gpuss_smooth_ctl;
+    (void)&gpu_tj_step_ctl;
     struct gpu_thermal_state s;
     memset(&s, 0, sizeof(s));
     const uint32_t top = (uint32_t)(sizeof(gpu_opps) / sizeof(gpu_opps[0]));
 
-    /* Enable mode 2 GPUSS independent control + R67 smoothing + DDR ch11 polling */
+    /* Part A: Legacy 110/115/120C mode (hw.baldur_gpu_tj_step=0) + R67 smoothing + DDR ch11 */
+    gpu_tj_step_enabled = 0u;
     gpuss_request = 0x102u;
     gpuss_smooth_enabled = 1u;
     gpu_bw_policy = GPU_BW_POLICY_DDR_DECOUPLE;
@@ -659,48 +669,48 @@ int main(void) {
     /* Tick 1..3: qualify 3 full 11/11 TSENS5 scans & seed IIR at 104.0 C (no throttle below 110 C); DDR at 93.0 C -> cool */
     set_gpuss_all(1040, GPUSS_ALL);
     set_ddr_ch11(930, true);
-    gpu_thermal_sample(&s, top, true);
-    gpu_thermal_sample(&s, top, true);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
+    gpu_thermal_sample(&s, top, true, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.gpuss_ready && s.source == 1u && s.tier == 0u && s.filt_valid && s.filt_dc == 1040);
     assert(s.ddr_valid && !s.ddr_hot);
 
     /* Single-tick spike to 112.0 C smoothed -> (3*1040 + 1120 + 2)/4 = 1060 < 1100 => NO Tier 1 chatter! */
     set_gpuss_all(1120, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 0u && s.filt_dc == 1060);
 
     /* Sustained 112.5 C enters Tier 1 with 15-tick dwell */
     set_gpuss_all(1125, GPUSS_ALL);
-    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
 
     /* Immediate cooling to 104.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
     set_gpuss_all(1040, GPUSS_ALL);
     for (int k = 0; k < 15; ++k) {
-        gpu_thermal_sample(&s, top, true);
+        gpu_thermal_sample(&s, top, true, true);
         assert(s.tier == 1u);
     }
     /* Incomplete (<11 ch) scan MUST NEVER relax Tier 1 */
     set_gpuss_all(950, GPUSS_ALL & ~(1u << 3));
     for (int k = 0; k < 5; ++k) {
-        gpu_thermal_sample(&s, top, true);
+        gpu_thermal_sample(&s, top, true, true);
         assert(s.tier == 1u);
     }
     /* Full 11-ch scan <= 107.0 C relaxes only after 3 consecutive cool ticks */
     set_gpuss_all(1040, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 1u);
-    gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 2u);
-    gpu_thermal_sample(&s, top, true); assert(s.tier == 0u && s.cool_streak == 0u);
+    gpu_thermal_sample(&s, top, true, true); assert(s.tier == 1u && s.cool_streak == 1u);
+    gpu_thermal_sample(&s, top, true, true); assert(s.tier == 1u && s.cool_streak == 2u);
+    gpu_thermal_sample(&s, top, true, true); assert(s.tier == 0u && s.cool_streak == 0u);
 
     /* Safety invariant: direct GPUSS raw peak >= 115.0 C escalates to Tier 2 with ZERO delay! */
     set_gpuss_all(1155, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 2u);
 
     /* Safety invariant: direct GPUSS raw peak >= 120.0 C escalates to Tier 3 with ZERO delay! */
     set_gpuss_all(1205, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 3u);
 
     /* CPU-proxy smoothing (mode 0, source == 2): transient spike does NOT falsely slam GPU to 578 MHz! */
@@ -708,33 +718,33 @@ int main(void) {
     gpuss_request = 0u;
     baldur_screen_state = 0u;
     fake_cpu_dc = 1040;
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.source == 2u && s.tier == 0u && s.cpu_filt_dc == 1040);
     fake_cpu_dc = 1120;
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 0u && s.cpu_filt_dc == 1060);
     fake_cpu_dc = 1125;
-    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
     fake_cpu_dc = 1155;
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 1u && s.cpu_filt_dc < 1150);
-    for (int k = 0; k < 16 && s.tier < 2u; ++k) gpu_thermal_sample(&s, top, true);
+    for (int k = 0; k < 16 && s.tier < 2u; ++k) gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 2u);
     /* R163 live repro: single CPU spike 105->120.5C smooths to 108.9C < 110C -> GPU stays 1200 MHz! */
     memset(&s, 0, sizeof(s));
     fake_cpu_dc = 1050;
-    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false, true);
     fake_cpu_dc = 1205;
-    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false, true);
     assert(s.source == 2u && s.cpu_filt_dc == 1089 && !s.tier && s.ceiling == top);
     /* IIR rounding guard: sustained 1150 and 1200 never stick at 1149 or 1199 */
     for (int trip = 1150; trip <= 1200; trip += 50) {
         memset(&s, 0, sizeof(s));
         fake_cpu_dc = trip - 1;
-        gpu_thermal_sample(&s, top, false);
+        gpu_thermal_sample(&s, top, false, true);
         fake_cpu_dc = trip;
-        gpu_thermal_sample(&s, top, false);
+        gpu_thermal_sample(&s, top, false, true);
         assert(s.cpu_filt_dc == trip && s.tier == (trip == 1150 ? 2u : 3u));
     }
     /* Independent GPUSS (mode=2, 3 full scans): cool GPU 78C stays 1200 MHz even during CPU spike! */
@@ -742,14 +752,14 @@ int main(void) {
     gpuss_request = 0x102u;
     set_gpuss_all(780, GPUSS_ALL);
     fake_cpu_dc = 1050;
-    gpu_thermal_sample(&s, top, false);
-    gpu_thermal_sample(&s, top, false);
-    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false, true);
+    gpu_thermal_sample(&s, top, false, true);
+    gpu_thermal_sample(&s, top, false, true);
     fake_cpu_dc = 1205;
-    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false, true);
     assert(s.source == 1u && s.cpu_filt_dc == 1089 && !s.tier && s.ceiling == top);
     set_gpuss_all(1150, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false, true);
     assert(s.source == 1u && s.tier == 2u && gpu_opps[s.ceiling - 1].hz == 826000000u);
     fake_cpu_dc = 500;
 
@@ -760,10 +770,10 @@ int main(void) {
     baldur_screen_state = 1u;
     fake_cpu_dc = 520;
     set_gpuss_all(1155, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.gpuss.valid && s.tier == 2u);
     set_gpuss_all(1205, GPUSS_ALL);
-    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true, true);
     assert(s.tier == 3u);
     baldur_screen_state = 0u;
 
@@ -771,13 +781,65 @@ int main(void) {
     memset(&s, 0, sizeof(s));
     gpuss_request = 0x102u;
     set_gpuss_all(500, GPUSS_ALL);
-    set_ddr_ch11(950, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(930, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(920, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && !s.ddr_hot);
-    set_ddr_ch11(955, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_hot);
-    set_ddr_ch11(500, false); gpu_thermal_sample(&s, top, true); assert(!s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(950, true); gpu_thermal_sample(&s, top, true, true); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(930, true); gpu_thermal_sample(&s, top, true, true); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(920, true); gpu_thermal_sample(&s, top, true, true); assert(s.ddr_valid && !s.ddr_hot);
+    set_ddr_ch11(955, true); gpu_thermal_sample(&s, top, true, true); assert(s.ddr_hot);
+    set_ddr_ch11(500, false); gpu_thermal_sample(&s, top, true, true); assert(!s.ddr_valid && s.ddr_hot);
 
-    puts("PASS GPUSS+CPU-Proxy Smoothing & TSENS5 DDR (110/115/120C tiers up to 120C, 3-scan qual, IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay GPUSS T2/T3, DDR 95/92C)");
+    /* Part B: R169 stepped 115..120C GPU thermal ladder (hw.baldur_gpu_tj_step=1, default) */
+    memset(&s, 0, sizeof(s));
+    gpu_tj_step_enabled = 1u;
+    gpuss_request = 0x102u;
+    gpuss_smooth_enabled = 1u;
+    gpu_bw_policy = GPU_BW_POLICY_DDR_DECOUPLE;
+    fake_cpu_dc = 700;
+    fake_cpu_tier = 0u;
+    set_ddr_ch11(700, true);
+    set_gpuss_all(700, GPUSS_ALL);
+    /* First 2 cool scans stay 1200 MHz without false 8s wake clamp; 3rd enters staged cleanly at step 0 (1200 MHz) */
+    gpu_thermal_sample(&s, top, false, true); assert(gpu_opps[s.ceiling - 1].hz == 1200000000u && !s.staged);
+    gpu_thermal_sample(&s, top, false, true); assert(gpu_opps[s.ceiling - 1].hz == 1200000000u && !s.staged);
+    gpu_thermal_sample(&s, top, false, true); assert(s.staged && s.step == 0u && gpu_opps[s.ceiling - 1].hz == 1200000000u);
+    /* Sustains full 1200 MHz right up to 114.9 C! */
+    set_gpuss_all(1149, GPUSS_ALL);
+    gpu_thermal_sample(&s, top, false, true);
+    assert(s.staged && s.step == 0u && s.tier == 0u && gpu_opps[s.ceiling - 1].hz == 1200000000u);
+    static const struct { int32_t dc; uint32_t step; uint32_t mhz; } ladder[] = {
+        { 1150, 1u, 1100u }, { 1160, 2u, 1050u }, { 1170, 3u, 1000u },
+        { 1180, 4u, 826u  }, { 1190, 5u, 578u  }, { 1200, 6u, 160u  },
+    };
+    for (unsigned i = 0; i < 6; ++i) {
+        set_gpuss_all(ladder[i].dc, GPUSS_ALL);
+        gpu_thermal_sample(&s, top, false, true);
+        assert(s.staged && s.step == ladder[i].step && gpu_opps[s.ceiling - 1].hz == ladder[i].mhz * 1000000u);
+    }
+    /* Single-step recovery after >= 2.0s cool hold (40 ticks @ 50 ms) */
+    set_gpuss_all(900, GPUSS_ALL);
+    for (int k = 0; k < 41; ++k) gpu_thermal_sample(&s, top, false, true);
+    assert(s.step == 5u && gpu_opps[s.ceiling - 1].hz == 578000000u);
+    /* Single transient TSENS5 ch11 DDR blip (<300 ms) MUST NOT drop 1200 MHz to 1000 MHz! */
+    s.step = 0u;
+    set_gpuss_all(620, GPUSS_ALL);
+    set_ddr_ch11(650, true);
+    gpu_thermal_sample(&s, top, false, true);
+    set_ddr_ch11(650, false);
+    gpu_thermal_sample(&s, top, false, true);
+    assert(s.staged && s.step == 0u && gpu_opps[s.ceiling - 1].hz == 1200000000u);
+    set_ddr_ch11(650, true);
+    gpu_thermal_sample(&s, top, false, true);
+    /* Single transient TSENS5 ADC conversion blip (<300 ms) MUST NOT drop 1200 MHz to 826 MHz! */
+    set_gpuss_all(620, GPUSS_ALL);
+    gpu_thermal_sample(&s, top, false, true);
+    assert(s.staged && s.step == 0u && gpu_opps[s.ceiling - 1].hz == 1200000000u);
+    set_gpuss_all(620, GPUSS_ALL & ~(1u << 2));
+    gpu_thermal_sample(&s, top, false, true);
+    assert(s.staged && s.step == 0u && s.source == 1u && gpu_opps[s.ceiling - 1].hz == 1200000000u);
+    /* Sustained incomplete TSENS5 scans (>300 ms = 7 ticks @ 50 ms) MUST fail-closed to >= step 4 (<=826 MHz) */
+    for (int k = 0; k < 7; ++k) gpu_thermal_sample(&s, top, false, true);
+    assert(s.staged && s.step >= 4u && gpu_opps[s.ceiling - 1].hz <= 826000000u);
+
+    puts("PASS GPUSS+CPU-Proxy Smoothing, R169 Stepped 115..120C Ladder & TSENS5 DDR");
     return 0;
 }
 """
@@ -845,6 +907,10 @@ int main(void) {
     struct baldur_dpu_panel_flip f;
     const uint32_t iovas[3] = { 0x40000000U, 0x42000000U, 0x44000000U };
     assert(baldur_dpu_panel_flip_init(&f, iovas, BALDUR_PANEL_STRIDE));
+    /* R169: invalid init MUST fail atomically without mutating existing f.iova[] */
+    const uint32_t bad_iovas[3] = { 0x50000000U, 0x52000000U, 0x52000000U };
+    assert(!baldur_dpu_panel_flip_init(&f, bad_iovas, BALDUR_PANEL_STRIDE));
+    assert(f.iova[0] == iovas[0] && f.iova[1] == iovas[1] && f.iova[2] == iovas[2]);
     uint32_t hw_addr = iovas[0], rng = 0x15415415U;
     unsigned submits = 0, vblanks = 0;
     for (unsigned step = 0; step < 50000U; ++step) {
@@ -1605,8 +1671,9 @@ int main(void)
     calls = 0;
 
     assert(ml_read(&m, &v) == -6);
-    assert(v.valid == 0x7d);
-    assert(v.bad == 0x780);
+    assert(v.valid == 0x7fd);
+    assert(v.bad == 0);
+    assert(v.max[2] == 1U && v.qos_raw[0] == 2U && v.qos_raw[3] == 2U);
     assert(v.max[0] == 547000);
     assert(m.status == -3);
 

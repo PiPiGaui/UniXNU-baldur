@@ -86,6 +86,8 @@ class BaldurUsbNub : public IOService {
 	uint32_t capVer_ = 0;
 	uint32_t rtsOff_ = 0, delivered_[2] = {};
 	uint32_t pollOverrideMs_ = 0, lastPollMs_ = 4U;
+	uint32_t irMode_ = 2U, wake_ = 0U, lastPollUs_ = 0U;
+	uint64_t tickHotAbs_ = 0ULL, tickConnAbs_ = 0ULL;
 	volatile uint64_t lastActiveNs_ = 0ULL;
 	bool host_ = false;
 	static BaldurUsbNub *volatile active_;
@@ -132,6 +134,37 @@ class BaldurUsbNub : public IOService {
 		if (n) {
 			__atomic_store_n(&n->lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
 			n->deliver(0U);
+			if (n->irMode_ == 2U && n->host_ && pollCall_ &&
+			    (__atomic_load_n(&n->enabled_, __ATOMIC_ACQUIRE) & 6U) &&
+			    !__atomic_load_n(&gUsbPhyTransition, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&n->wake_, 1U, __ATOMIC_RELEASE);
+				thread_call_enter(pollCall_);
+			}
+		}
+	}
+
+	void rearmUs(uint32_t us, uint64_t previous = 0ULL)
+	{
+		if (!pollCall_ || __atomic_load_n(&active_, __ATOMIC_ACQUIRE) != this ||
+		    !(__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & 6U)) return;
+		__atomic_store_n(&lastPollUs_, us, __ATOMIC_RELAXED);
+		__atomic_store_n(&lastPollMs_, us >= 1000U ? (us / 1000U) : 1U, __ATOMIC_RELAXED);
+		uint64_t dl = 0ULL;
+		const uint64_t stepAbs = (us == 500U && tickHotAbs_) ? tickHotAbs_ :
+		                         (us == 1000U && tickConnAbs_) ? tickConnAbs_ : 0ULL;
+		if (stepAbs && !__atomic_load_n(&gUsbPhyTransition, __ATOMIC_ACQUIRE)) {
+			uint64_t t = 0ULL;
+			clock_get_uptime(&t);
+			dl = previous ? (previous + stepAbs) : (t + stepAbs);
+			if (dl <= t) dl += ((t - dl) / stepAbs + 1ULL) * stepAbs;
+			auto stamp = reinterpret_cast<thread_call_param_t>(uintptr_t(dl));
+			thread_call_enter1_delayed(pollCall_, stamp, dl);
+		} else {
+			clock_interval_to_deadline(us, NSEC_PER_USEC, &dl);
+			thread_call_enter1_delayed(pollCall_, nullptr, dl);
+		}
+		if (__atomic_load_n(&wake_, __ATOMIC_ACQUIRE)) {
+			thread_call_enter(pollCall_);
 		}
 	}
 
@@ -139,6 +172,10 @@ class BaldurUsbNub : public IOService {
 	{
 		if (!pollCall_ || __atomic_load_n(&active_, __ATOMIC_ACQUIRE) != this ||
 		    !(__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & 6U)) return;
+		if (irMode_ && !pollOverrideMs_) {
+			rearmUs(delayMs ? (delayMs * 1000U) : 1000U, 0ULL);
+			return;
+		}
 		const uint32_t ms = delayMs ? delayMs : computePollDelayMs(nowNs());
 		__atomic_store_n(&lastPollMs_, ms, __ATOMIC_RELAXED);
 		uint64_t deadline = 0;
@@ -146,12 +183,15 @@ class BaldurUsbNub : public IOService {
 		thread_call_enter_delayed(pollCall_, deadline);
 	}
 
-	static void pollSecondary(thread_call_param_t, thread_call_param_t)
+	static void pollSecondary(thread_call_param_t, thread_call_param_t stamp)
 	{
 		auto *n = __atomic_load_n(&active_, __ATOMIC_ACQUIRE);
 		if (!n || !n->host_ || !n->runtime_) return;
+		const bool fast = (n->irMode_ != 0U) && !n->pollOverrideMs_;
+		if (fast) (void)__atomic_exchange_n(&n->wake_, 0U, __ATOMIC_ACQ_REL);
 		if (__atomic_load_n(&gUsbPhyTransition, __ATOMIC_ACQUIRE) != 0U) {
-			n->armPoll(n->pollOverrideMs_ ? n->pollOverrideMs_ : 4U);
+			if (fast) n->rearmUs(4000U, 0ULL);
+			else n->armPoll(n->pollOverrideMs_ ? n->pollOverrideMs_ : 4U);
 			return;
 		}
 		// route() drains this call before resetting the core or changing roles.
@@ -159,7 +199,8 @@ class BaldurUsbNub : public IOService {
 		// IP (bit 0) is pending even if IE (bit 1) is temporarily masked.
 		// Only AppleUSBXHCI acknowledges it and drains the event ring.
 		const uint64_t now = nowNs();
-		const bool running = !n->op_ || ((n->op_[0] & 1U) != 0U);
+		const uint32_t cmd = n->op_ ? n->op_[0] : 1U;
+		const bool running = (cmd != UINT32_MAX) && ((cmd & 1U) != 0U);
 		const uint32_t p1 = (n->op_ && running) ? n->op_[0x400U / 4U] : 0U;
 		const uint32_t p2 = (n->op_ && running && (n->capVer_ >> 24) >= 2U) ? n->op_[0x410U / 4U] : 0U;
 		const bool portConn = !n->op_ || (running && (((p1 | p2) & 1U) != 0U));
@@ -167,7 +208,7 @@ class BaldurUsbNub : public IOService {
 
 		const uint32_t enabled = __atomic_load_n(&n->enabled_, __ATOMIC_ACQUIRE);
 		uint32_t pending = 0;
-		if (n->pollOverrideMs_ || portConn || eint) {
+		if (fast ? running : (n->pollOverrideMs_ || portConn || eint)) {
 			for (unsigned i = 1; i <= 2; ++i) {
 				if (!(enabled & (1U << i))) continue;
 				const uint32_t iman = n->runtime_[(0x20U + i * 0x20U) / 4U];
@@ -185,7 +226,14 @@ class BaldurUsbNub : public IOService {
 			ml_set_interrupts_enabled(saved);
 		}
 		__atomic_add_fetch(&n->polls_, 1U, __ATOMIC_RELAXED);
-		n->armPoll(n->computePollDelayMs(now));
+		if (fast) {
+			const uint64_t last = __atomic_load_n(&n->lastActiveNs_, __ATOMIC_RELAXED);
+			const bool hot = pending || now <= last || (now - last) < 25000000ULL;
+			const uint32_t nextUs = (!running || !portConn) ? 100000U : (hot ? 500U : 1000U);
+			n->rearmUs(nextUs, reinterpret_cast<uintptr_t>(stamp));
+		} else {
+			n->armPoll(n->computePollDelayMs(now));
+		}
 	}
 
 	void syncMask()
@@ -215,6 +263,14 @@ public:
 		} else {
 			pollOverrideMs_ = 0U;
 		}
+		uint32_t m = 2U;
+		if (PE_parse_boot_argn("usb-ir-mode", &m, sizeof(m)) && m <= 2U) {
+			irMode_ = m;
+		} else {
+			irMode_ = 2U;
+		}
+		clock_interval_to_absolutetime_interval(500U, NSEC_PER_USEC, &tickHotAbs_);
+		clock_interval_to_absolutetime_interval(1000U, NSEC_PER_USEC, &tickConnAbs_);
 		__atomic_store_n(&lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
 		return true;
 	}
@@ -222,6 +278,13 @@ public:
 	void kickPoll()
 	{
 		__atomic_store_n(&lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
+		if (irMode_ && !pollOverrideMs_ && pollCall_ &&
+		    __atomic_load_n(&active_, __ATOMIC_ACQUIRE) == this &&
+		    (__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & 6U)) {
+			__atomic_store_n(&wake_, 1U, __ATOMIC_RELEASE);
+			thread_call_enter(pollCall_);
+			return;
+		}
 		armPoll(pollOverrideMs_ ? pollOverrideMs_ : 1U);
 	}
 
@@ -275,7 +338,11 @@ public:
 		if (!valid(source) || !handler) rc = kIOReturnNoInterrupt;
 		else if (sources_[source].action || (!source && native_usb_stats[51])) rc = kIOReturnNoResources;
 		else if (source && !pollCall_) {
-			pollCall_ = thread_call_allocate(pollSecondary, nullptr);
+			pollCall_ = irMode_
+			    ? thread_call_allocate_with_options(pollSecondary, nullptr,
+			                                        THREAD_CALL_PRIORITY_HIGH,
+			                                        THREAD_CALL_OPTIONS_ONCE)
+			    : thread_call_allocate(pollSecondary, nullptr);
 			if (!pollCall_) rc = kIOReturnNoResources;
 		}
 		lastRegister_ = (uint32_t)rc;
