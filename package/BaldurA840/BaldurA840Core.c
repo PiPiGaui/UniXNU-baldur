@@ -6039,6 +6039,7 @@ extern int baldur_dpu_refresh_set(uint32_t target_hz) __attribute__((weak_import
 extern size_t baldur_touch_format_status(char *buf, size_t cap) __attribute__((weak_import));
 extern int baldur_touch_get_sense_mode(void) __attribute__((weak_import));
 extern int baldur_touch_set_sense_mode(int mode) __attribute__((weak_import));
+extern int baldur_power_mode_get(void) __attribute__((weak_import));
 
 static int
 dpu_timing_read SYSCTL_HANDLER_ARGS
@@ -6497,7 +6498,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		    (live_cpu >= 2u && live_cpu > prev_cpu_tier));
 		prev_cpu_tier = live_cpu;
 		const uint32_t cap = gpu_thermal_limit(&thermal);
-		const bool drag = (__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE) & 2u) &&
+		const bool low_power = baldur_power_mode_get && baldur_power_mode_get() == 1;
+		const bool drag = !low_power && (__atomic_load_n(&gpu_drag_mode, __ATOMIC_ACQUIRE) & 2u) &&
 		    interactive && !panel_asleep && !dp_active && baldur_power_source_state &&
 		    baldur_power_source_state() == 1 && baldur_dpu_live_hz && baldur_dpu_live_hz() >= 144u &&
 		    baldur_cpu_thermal_tier && !live_cpu && !thermal.tier && thermal.source == 1u &&
@@ -6517,7 +6519,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				/* Keep GX/CX powered (never enter slumber here), clamp to OPP1 160 MHz. */
 				want = 1u;
 				floor = 1u;
-				tick_ms = DCVS_QUIET_MS;
+				tick_ms = 500u;
 			} else if (!active) {
 				/* 100 ms asleep hysteresis prevents OPP1<->OPPmax oscillation between sync CBs. */
 				want = MIN(cur, eff_cap);
@@ -6530,6 +6532,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				tick_ms = DCVS_ACTIVE_MS;
 			}
 		} else {
+			if (low_power) {
+				const uint32_t lpm_cap = gpu_level_for(646000000ull, top);
+				if (lpm_cap > 0u && lpm_cap < eff_cap) eff_cap = lpm_cap;
+			}
 			want = MAX(want, floor);
 		}
 		stats.demand = want;
@@ -6549,7 +6555,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			bw_cap = bw_tbl[top - 1];
 		}
 		uint32_t bw = bw_tbl[want - 1];
-		if (!screen_off && interactive && since < ui.ui_until && thermal.source)
+		if (!screen_off && !low_power && interactive && since < ui.ui_until && thermal.source)
 			bw = MAX(bw, bw_cap);
 		if ((bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) && dp_active && !panel_asleep &&
 		    thermal.source != 0 && thermal.tier <= 1u) {
@@ -6600,12 +6606,13 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			const bool sample = ml_ns >= DCVS_ACTIVE_MS * (uint64_t)NSEC_PER_MSEC;
 			const bool load = sample && ml_busy * 20 > ml_ns * 7;
 			const bool ac = baldur_power_source_state && baldur_power_source_state() == 1;
-			const bool ok = (!panel_asleep || dp_active) && thermal.source && thermal.tier < 2u &&
+			const bool ok = !low_power && (!panel_asleep || dp_active) && thermal.source && thermal.tier < 2u &&
 			    thermal.gpuss.hottest < 1200 && thermal.ddr_valid && !thermal.ddr_hot &&
 			    bw_cap == NBW - 1 && !vote_fused &&
 			    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE);
 			if (sample || !ok) ml_busy = ml_ns = 0;
-			if (!ok || ac || draw || load) baldur_memlat_hint(ok);
+			if (!ok || ac || load || (interactive && depth > 1u)) baldur_memlat_hint(ok);
+			(void)draw;
 		}
 		stats.stamp_ns = since;
 		stats.samples++;

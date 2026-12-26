@@ -1090,7 +1090,7 @@ void touchWorker(void *, wait_result_t)
                 touchPublishSnapshot(st, touchNowUs());
                 wasAsleep = true;
             }
-            IOSleep(25);
+            IOSleep(100);
             continue;
         }
         if (wasAsleep) {
@@ -1344,16 +1344,27 @@ void buttonsAndLidWorker(void *, wait_result_t)
     (void)baldur_tlmm_config_gpio(BALDUR_LID_HALL_GPIO, false, false, 0u, 0u);
 
     uint32_t lastMask = 0;
+    uint32_t pwrBtnMode = 1u; /* 1 = short tap (<1.3s) locks+sleeps display, long press forwards HID Power; 0 = legacy */
+    (void)PE_parse_boot_argn("baldur-pwr-btn", &pwrBtnMode, sizeof(pwrBtnMode));
     uint64_t powerHoldUntil = 0;
     uint64_t powerHoldDelta = 0;
+    uint64_t powerLongDelta = 0;
+    uint64_t powerDebounceDelta = 0;
     nanoseconds_to_absolutetime(420ULL * NSEC_PER_MSEC, &powerHoldDelta);
+    nanoseconds_to_absolutetime(1300ULL * NSEC_PER_MSEC, &powerLongDelta);
+    nanoseconds_to_absolutetime(800ULL * NSEC_PER_MSEC, &powerDebounceDelta);
     bool prevPhysPower = false;
     bool suppressPowerUntilRelease = false;
+    bool powerHolding = false;
+    bool powerLongSent = false;
+    uint64_t powerDownAbs = 0;
+    uint64_t powerWakeBlockUntil = 0;
 
     bool lidClosed = false;
     uint32_t lidDebounceCnt = 0;
 
-    printf("BALDUR Buttons/Lid: monitoring PMK8850 PON + GPIO101(Vol+) + GPIO65(Hall Lid)\n");
+    printf("BALDUR Buttons/Lid: monitoring PMK8850 PON + GPIO101(Vol+) + GPIO65(Hall Lid) pwr_btn=%u\n",
+           (unsigned)pwrBtnMode);
 
     for (;;) {
         uint32_t mask = 0;
@@ -1370,17 +1381,55 @@ void buttonsAndLidWorker(void *, wait_result_t)
             mask |= BALDUR_BTN_VOL_UP;
         }
 
-        /* When the panel is asleep (baldur_screen_state != 0), consume the power tap as a pure
-         * wake event via IOPMrootDomain::requestUserActive without forwarding a 420ms HID Power
-         * hold (which would immediately trigger SACLockScreenImmediate and re-sleep 10s later). */
+        uint64_t nowAbs = mach_absolute_time();
+        const bool screenAsleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
         const bool physPower = (mask & BALDUR_BTN_POWER) != 0u;
-        if (physPower && !prevPhysPower &&
-            __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0u) {
+
+        /* When the panel is asleep (baldur_screen_state != 0), consume the power tap as a pure
+         * wake event via IOPMrootDomain::requestUserActive without forwarding HID Power. */
+        if (physPower && !prevPhysPower && screenAsleep) {
             suppressPowerUntilRelease = true;
-            baldur_touch_set_panel_awake(true);
-            baldur_hid_tickle_user_activity("baldur power wake");
-            if (baldur_backlight_power) {
-                baldur_backlight_power(true);
+            powerHolding = false;
+            powerLongSent = false;
+            if (nowAbs >= powerWakeBlockUntil) {
+                baldur_touch_set_panel_awake(true);
+                baldur_hid_tickle_user_activity("baldur power wake");
+                if (baldur_backlight_power) {
+                    baldur_backlight_power(true);
+                }
+            }
+        } else if (pwrBtnMode != 0u) {
+            /* R170: Single short tap (<1.3s) while awake -> lock screen + display sleep.
+             * Long press (>=1.3s) -> forward HID Power for native macOS Shut Down/Restart dialog. */
+            if (physPower && !prevPhysPower && !suppressPowerUntilRelease) {
+                powerHolding = true;
+                powerLongSent = false;
+                powerDownAbs = nowAbs;
+            }
+            if (powerHolding) {
+                if (physPower) {
+                    if (!powerLongSent && nowAbs >= powerDownAbs + powerLongDelta) {
+                        powerLongSent = true;
+                    }
+                    if (!powerLongSent) {
+                        mask &= ~BALDUR_BTN_POWER;
+                    }
+                } else {
+                    const bool wasShort = !powerLongSent;
+                    powerHolding = false;
+                    powerLongSent = false;
+                    if (wasShort && !screenAsleep) {
+                        powerWakeBlockUntil = nowAbs + powerDebounceDelta;
+                        /* Tap Ctrl+Cmd+Q (HID LeftCtrl=0x01 | LeftGUI=0x08, 'q'=0x14) without
+                         * tickling UserIsActive so macOS locks the session cleanly, then request
+                         * display sleep via baldur-powerd (`pmset displaysleepnow`). */
+                        (void)baldur_hid_publish_key_report_ex(0x09u, 0x14u, false);
+                        IOSleep(25);
+                        (void)baldur_hid_publish_key_report_ex(0x00u, 0x00u, false);
+                        IOSleep(100);
+                        baldur_request_display_sleep(true);
+                    }
+                }
             }
         }
         prevPhysPower = physPower;
@@ -1393,15 +1442,16 @@ void buttonsAndLidWorker(void *, wait_result_t)
             }
         }
 
-        /* macOS loginwindow requires >= 350ms power press; hold brief taps to 420ms. */
-        uint64_t nowAbs = mach_absolute_time();
-        if ((mask & BALDUR_BTN_POWER) && !(lastMask & BALDUR_BTN_POWER)) {
-            powerHoldUntil = nowAbs + powerHoldDelta;
-        } else if (!(mask & BALDUR_BTN_POWER) && (lastMask & BALDUR_BTN_POWER) &&
-                   powerHoldUntil != 0ULL && nowAbs < powerHoldUntil) {
-            mask |= BALDUR_BTN_POWER;
-        } else if (!(mask & BALDUR_BTN_POWER) || nowAbs >= powerHoldUntil) {
-            if (!(mask & BALDUR_BTN_POWER)) powerHoldUntil = 0ULL;
+        if (pwrBtnMode == 0u) {
+            /* Legacy mode: stretch brief taps to 420ms HID Power hold. */
+            if ((mask & BALDUR_BTN_POWER) && !(lastMask & BALDUR_BTN_POWER)) {
+                powerHoldUntil = nowAbs + powerHoldDelta;
+            } else if (!(mask & BALDUR_BTN_POWER) && (lastMask & BALDUR_BTN_POWER) &&
+                       powerHoldUntil != 0ULL && nowAbs < powerHoldUntil) {
+                mask |= BALDUR_BTN_POWER;
+            } else if (!(mask & BALDUR_BTN_POWER) || nowAbs >= powerHoldUntil) {
+                if (!(mask & BALDUR_BTN_POWER)) powerHoldUntil = 0ULL;
+            }
         }
 
         if (mask != lastMask) {
@@ -1411,7 +1461,7 @@ void buttonsAndLidWorker(void *, wait_result_t)
             }
         }
 
-        /* TLMM GPIO 65 Hall Lid Switch (active-low, 50ms debounce = 3 consecutive 20ms polls). */
+        /* TLMM GPIO 65 Hall Lid Switch (active-low, 50ms debounce = 3 consecutive polls). */
         bool rawClosed = ((rd32(st->tlmm.va, BALDUR_LID_HALL_GPIO * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u) == 0u);
         if (rawClosed != lidClosed) {
             if (++lidDebounceCnt >= 3u) {
@@ -1429,7 +1479,7 @@ void buttonsAndLidWorker(void *, wait_result_t)
             lidDebounceCnt = 0u;
         }
 
-        IOSleep(20);
+        IOSleep(screenAsleep && !physPower ? 50 : 20);
     }
 }
 

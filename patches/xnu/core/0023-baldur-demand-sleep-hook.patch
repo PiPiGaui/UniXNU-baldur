@@ -1,0 +1,36 @@
+Subject: [PATCH] baldur: forward demand system sleep to board display-sleep hook when system sleep is disabled
+
+On TB323FU (baldur), system S3 sleep is disabled (gSleepDisabledFlag /
+kPMConfigPreventSystemSleep) so IOPMrootDomain::privateSleepSystem() rejects
+Apple Menu -> Sleep and `pmset sleepnow` with kIOReturnNotPermitted before
+reaching evaluatePolicy(kStimulusDemandSystemSleep). Expose a nullable
+`baldur_demand_sleep_hook` invoked from privateSleepSystem() when system
+sleep is disabled for software/clamshell sleep requests so the board converts
+user Sleep requests into clean display standby and returns kIOReturnSuccess.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,8 @@
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++extern "C" void (*baldur_demand_sleep_hook)(uint32_t);
++void (*baldur_demand_sleep_hook)(uint32_t) = NULL;
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -3026,6 +3028,13 @@
+ 	/* Called from both gated and non-gated context */
+ 
+ 	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
++		if (gSleepDisabledFlag && !systemBooting && !systemShutdown && !gWillShutdown &&
++		    (sleepReason == kIOPMSleepReasonSoftware || sleepReason == kIOPMSleepReasonClamshell)) {
++			if (void (*fn)(uint32_t) = __atomic_load_n(&baldur_demand_sleep_hook, __ATOMIC_ACQUIRE)) {
++				fn(sleepReason);
++				return kIOReturnSuccess;
++			}
++		}
+ 		return kIOReturnNotPermitted;
+ 	}
+ 

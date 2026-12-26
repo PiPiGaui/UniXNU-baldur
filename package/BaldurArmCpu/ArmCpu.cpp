@@ -803,7 +803,8 @@ extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));
 
 static uint32_t c4Ready;
 static uint32_t c4On;
-static uint32_t c4Mask = 0x80U; // Default CPU7-only safest mask; override via baldur-psci-c4-mask or hw.baldur_psci_c4_mask
+static uint32_t c4Auto;
+static uint32_t c4Mask = 0xC0U; // Default Prime CPU6+7 verified mask; override via baldur-psci-c4-mask or hw.baldur_psci_c4_mask
 
 static bool c4Hvc;
 
@@ -869,6 +870,7 @@ static int c4Wait (unsigned cpu)
   if (rc) {
     __atomic_store_n (&c4Last, rc, __ATOMIC_RELAXED);
     __atomic_fetch_add (&c4Errors, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n (&c4Auto, 0U, __ATOMIC_RELEASE);
     __atomic_store_n (&c4On, 0U, __ATOMIC_RELEASE);
   } else {
     __atomic_fetch_add (&c4Returns[cpu], 1ULL, __ATOMIC_RELAXED);
@@ -900,8 +902,10 @@ extern "C" void baldur_c4_prepare (void)
   if (c4Feat < 0) { return; }
 
   uint32_t boot = 0;
-  uint32_t mask = 0x80U;
+  uint32_t autoBoot = 1;
+  uint32_t mask = 0xC0U;
   PE_parse_boot_argn ("baldur-psci-c4", &boot, sizeof (boot));
+  PE_parse_boot_argn ("baldur-psci-c4-auto", &autoBoot, sizeof (autoBoot));
   PE_parse_boot_argn ("baldur-psci-c4-mask", &mask, sizeof (mask));
   if (!mask || (mask & ~0xffU)) { return; }
 
@@ -910,6 +914,7 @@ extern "C" void baldur_c4_prepare (void)
 
   __atomic_store_n (&c4Mask, mask, __ATOMIC_RELEASE);
   __atomic_store_n (&baldur_c4_wait, &c4Wait, __ATOMIC_RELEASE);
+  __atomic_store_n (&c4Auto, (boot == 0 && autoBoot != 0) ? 1U : 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&c4On, boot == 1 ? 1U : 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&c4Ready, 1U, __ATOMIC_RELEASE);
 }
@@ -923,8 +928,39 @@ extern "C" int baldur_c4_set (int mode)
 {
   if (static_cast<unsigned> (mode) > 1U) { return EINVAL; }
   if (!__atomic_load_n (&c4Ready, __ATOMIC_ACQUIRE)) { return mode ? ENOTSUP : 0; }
+  __atomic_store_n (&c4Auto, 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&c4On, static_cast<uint32_t> (mode), __ATOMIC_RELEASE);
   return 0;
+}
+
+extern "C" int baldur_c4_auto_get (void)
+{
+  return static_cast<int> (__atomic_load_n (&c4Auto, __ATOMIC_ACQUIRE));
+}
+
+extern "C" int baldur_c4_auto_set (int mode)
+{
+  if (static_cast<unsigned> (mode) > 1U) { return EINVAL; }
+  if (!__atomic_load_n (&c4Ready, __ATOMIC_ACQUIRE)) { return mode ? ENOTSUP : 0; }
+  if (mode && __atomic_load_n (&c4Errors, __ATOMIC_ACQUIRE) != 0ULL) { return EIO; }
+  __atomic_store_n (&c4Auto, static_cast<uint32_t> (mode), __ATOMIC_RELEASE);
+  if (!mode) {
+    __atomic_store_n (&c4On, 0U, __ATOMIC_RELEASE);
+  }
+  return 0;
+}
+
+extern "C" void baldur_c4_auto_update (bool screen_off, bool low_power)
+{
+  if (!__atomic_load_n (&c4Ready, __ATOMIC_ACQUIRE) ||
+      !__atomic_load_n (&c4Auto, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n (&c4Errors, __ATOMIC_ACQUIRE) != 0ULL) {
+    return;
+  }
+  const uint32_t want = (screen_off || low_power) ? 1U : 0U;
+  if (__atomic_load_n (&c4On, __ATOMIC_RELAXED) != want) {
+    __atomic_store_n (&c4On, want, __ATOMIC_RELEASE);
+  }
 }
 
 extern "C" uint32_t baldur_c4_mask_get (void)
@@ -949,9 +985,10 @@ extern "C" size_t baldur_c4_stats (char *b, size_t cap)
 
   int k = snprintf (
     b, cap,
-    " c4_ready=%u c4=%d mask=0x%x feat=%d errors=%llu last=%d",
+    " c4_ready=%u c4=%d c4_auto=%d mask=0x%x feat=%d errors=%llu last=%d",
     ready,
     baldur_c4_get (),
+    baldur_c4_auto_get (),
     ready ? mask : 0U,
     ready ? c4Feat : -1,
     static_cast<unsigned long long> (__atomic_load_n (&c4Errors, __ATOMIC_RELAXED)),
@@ -979,33 +1016,55 @@ extern "C" size_t baldur_c4_stats (char *b, size_t cap)
 // halt_all_cpus() spins if the platform returns. The firmware call belongs
 // at the end of XNU's normal shutdown sequence, never in the request path.
 // Resolve the conduit while the registry is available. No locks, I/O or
-// sleeps in the callback. Preserve the existing halt and panic behaviour.
+// sleeps in the callback. Preserve panic hang/debug behaviour.
 static bool gRestartHvc;
+static bool gSystemOffReady;
+static constexpr uint32_t kBaldurSystemOff   = 0x84000008U;
 static constexpr uint32_t kBaldurSystemReset = 0x84000009U;
 
 static int baldurRestart (unsigned type)
 {
-  if (type != kPERestartCPU) { return -1; }
-  __asm__ volatile ("dsb sy" ::: "memory");
-  (void)psciCall (gRestartHvc, kBaldurSystemReset, 0, 0, 0);
-  return -1; // PSCI SYSTEM_RESET must not return on success.
+  if (type == kPERestartCPU) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+    (void)psciCall (gRestartHvc, kBaldurSystemReset, 0, 0, 0);
+    return -1; // PSCI SYSTEM_RESET must not return on success.
+  }
+  if ((type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) &&
+      __atomic_load_n (&gSystemOffReady, __ATOMIC_ACQUIRE)) {
+    __asm__ volatile ("dsb sy" ::: "memory");
+    (void)psciCall (gRestartHvc, kBaldurSystemOff, 0, 0, 0);
+    return -1; // PSCI SYSTEM_OFF must not return on success.
+  }
+  return -1;
+}
+
+extern "C" bool baldur_poweroff_ready (void)
+{
+  return __atomic_load_n (&gSystemOffReady, __ATOMIC_ACQUIRE) &&
+         PE_halt_restart == baldurRestart;
 }
 
 static void installBaldurRestart (void)
 {
   if (PE_halt_restart || !psciConduit (&gRestartHvc)) { return; }
   const int32_t version = static_cast<int32_t> (psciCall (gRestartHvc, 0x84000000U, 0, 0, 0));
-  if (version < 2) { return; } // 0.2 introduced SYSTEM_RESET
+  if (version < 2) { return; } // 0.2 introduced SYSTEM_OFF and SYSTEM_RESET
   if (version >= 0x10000 &&
       static_cast<int32_t> (psciCall (gRestartHvc, 0x8400000aU, kBaldurSystemReset, 0, 0)) < 0) {
     printf ("[Baldur] PSCI SYSTEM_RESET unavailable\n");
     return;
   }
+  uint32_t pwrOffArg = 1U;
+  (void)PE_parse_boot_argn ("baldur-poweroff", &pwrOffArg, sizeof (pwrOffArg));
+  const bool offFeat = (version < 0x10000) ||
+      static_cast<int32_t> (psciCall (gRestartHvc, 0x8400000aU, kBaldurSystemOff, 0, 0)) >= 0;
+  __atomic_store_n (&gSystemOffReady, (pwrOffArg != 0U) && offFeat, __ATOMIC_RELEASE);
   int (*empty) (unsigned) = nullptr;
   if (__atomic_compare_exchange_n (&PE_halt_restart, &empty, &baldurRestart, false,
                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-    printf ("[Baldur] PSCI SYSTEM_RESET installed via %s version=%x\n",
-            gRestartHvc ? "hvc" : "smc", static_cast<unsigned> (version));
+    printf ("[Baldur] PSCI SYSTEM_RESET/OFF installed via %s version=%x off=%u\n",
+            gRestartHvc ? "hvc" : "smc", static_cast<unsigned> (version),
+            gSystemOffReady ? 1U : 0U);
   }
 }
 
@@ -1020,6 +1079,7 @@ enum { kBootCancel = 0, kBootProbe = 1, kBootPrepare = 2 };
 void ArmCpu::publishBootControl (IOReturn status, uint32_t raw)
 {
   IORegistryEntry::setProperty ("BaldurBootResetReady", PE_halt_restart == baldurRestart, 32);
+  IORegistryEntry::setProperty ("BaldurBootPowerOffReady", baldur_poweroff_ready (), 32);
   IORegistryEntry::setProperty ("BaldurBootReasonSupported", 1ULL, 32);
   IORegistryEntry::setProperty ("BaldurBootArmed", bootReasonOwned && raw != UINT32_MAX, 32);
   IORegistryEntry::setProperty ("BaldurBootReasonRaw", raw, 32);

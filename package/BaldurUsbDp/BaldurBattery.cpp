@@ -17,6 +17,8 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 
+extern "C" volatile uint32_t baldur_screen_state __attribute__((weak_import));
+
 class BaldurBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(BaldurBattery)
 
@@ -35,6 +37,7 @@ class BaldurBattery : public IOPMPowerSource {
     int rootAC = -1;
 #endif
     int lastPercent = -1, lastCharging = -1, lastExternal = -1;
+    uint64_t lastPublishAbs = 0ULL;
 
 public:
     void publish(int percent, int charging, int external, int millivolts, int milliamps)
@@ -78,7 +81,21 @@ public:
         }
 #endif
         // On first match powerd must already see a complete registry snapshot.
-        updateStatus();
+        // While screen is off, throttle unchanged gauge refreshes to 30 s so powerd
+        // is not woken every ~5.75 s for no-op battery samples.
+        const bool stateChanged = first || lastPercent != percent ||
+            lastCharging != charging || lastExternal != external;
+        const bool asleep = (&baldur_screen_state != nullptr) &&
+            ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+        const uint64_t nowAbs = mach_absolute_time();
+        uint64_t elapsedNs = 0ULL;
+        if (lastPublishAbs != 0ULL && nowAbs > lastPublishAbs) {
+            absolutetime_to_nanoseconds(nowAbs - lastPublishAbs, &elapsedNs);
+        }
+        if (stateChanged || !asleep || lastPublishAbs == 0ULL || elapsedNs >= 30ULL * NSEC_PER_SEC) {
+            updateStatus();
+            lastPublishAbs = nowAbs;
+        }
         if (first) registerService();
         if (lastPercent != percent || lastCharging != charging || lastExternal != external) {
             IOLog("BALDUR Battery: %d%% charging=%d external=%d\n", percent, charging, external);

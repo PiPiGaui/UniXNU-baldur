@@ -229,7 +229,9 @@ uint64_t nowMs(void)
 
 uint32_t samplePeriodMs(const wuji_cpufreq_gov &gov, uint64_t now, bool asleep, bool submitted)
 {
-	if (asleep) return 250U;
+	if (asleep) {
+		return (gov.cur_idx[0] == 0U && gov.cur_idx[1] == 0U) ? 1000U : 100U;
+	}
 	if (gov.mode != 3U) return 40U;
 	const bool dispBoost = (gov.joint_policy & WUJI_CPU_JOINT_DISP_BOOST) != 0U;
 	if (gov.legacy_boost || (dispBoost ? gov.therm_tier >= 2U : gov.therm_tier != 0U)) return 16U;
@@ -407,12 +409,17 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	const uint32_t reqProf = baldur_sched_profile_get();
 	const int extState = baldur_power_source_state ? baldur_power_source_state() : -1;
 	const int bypassOn = baldur_power_bypass_active ? baldur_power_bypass_active() : 0;
+	const bool lowPower = (baldur_power_mode_get() == 1);
 	const uint8_t effMode = baldur_sched_resolve(reqProf, extState);
 	if (effMode == WUJI_SCHED_PROFILE_BATTERY) {
 		tflags |= WUJI_THERM_ON_BATTERY;
 	} else if (effMode == WUJI_SCHED_PROFILE_LEGACY) {
 		tflags |= WUJI_THERM_PROFILE_LEGACY;
 	}
+	if (lowPower) {
+		tflags |= WUJI_THERM_LOW_POWER;
+	}
+	baldur_c4_auto_update((tflags & WUJI_THERM_SCREEN_OFF) != 0U, lowPower);
 	gCf.gov.batt_small_cap_pct = (uint8_t)baldur_batt_small_cap_pct_get();
 	if (effMode != gCf.lastEffPowerMode) {
 		if (baldur_edge_apply_mode) {
@@ -507,7 +514,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		const bool batt = effMode == 2U && ((gCf.dfMask & 2U) != 0U) &&
 		    v.mode == 3U && busy && (input || render);
 		uint64_t dl = 0ULL;
-		if (!asleep && v.mode != 0U && known && (ac || batt)) {
+		if (!asleep && !lowPower && v.mode != 0U && known && (ac || batt)) {
 			clock_interval_to_deadline(96U, NSEC_PER_MSEC, &dl);
 			dl = (dl & ~3ULL) | effMode;
 		}

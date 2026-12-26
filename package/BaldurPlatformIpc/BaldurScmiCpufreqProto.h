@@ -151,6 +151,7 @@ int wuji_limits_capture(const struct wuji_scmi_transport *tr,
 #define WUJI_THERM_EXT_ACTIVE         (1U << 11)
 #define WUJI_THERM_ON_BATTERY         (1U << 12) /* R161: unplugged battery mode (limit small, Prime-first UI, FPS-first unlock) */
 #define WUJI_THERM_PROFILE_LEGACY     (1U << 13) /* R161: legacy R160 spread/DVFS for A/B rollback */
+#define WUJI_THERM_LOW_POWER          (1U << 14) /* R170: macOS Low Power Mode (50% Perf / 65% Prime caps, efficiency-first) */
 
 /* R161 power-aware scheduling profile selector (hw.baldur_sched_profile). */
 #define WUJI_SCHED_PROFILE_AUTO       0U
