@@ -1173,6 +1173,140 @@ int main(void) {
 """
 
 
+TOUCH_TEST = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "BaldurNt36536.h"
+
+static void ack(void *ctx, uint32_t val)
+{
+    assert(val == 0 && *(unsigned *)ctx == 1);
+    *(unsigned *)ctx = val;
+}
+
+static int fake(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    unsigned *sticky = ctx;
+
+    /* ACK must already have happened before SPI begins. */
+    assert(*sticky == 0);
+    assert(len == 110 && tx[0] == 0);
+
+    /* A second edge arrives mid-SPI and must survive into the next poll. */
+    *sticky = 1;
+
+    memset(rx, 0, len);
+    rx[2] = 0x09;
+    rx[4] = 100;
+    rx[6] = 200;
+    return 0;
+}
+
+int main(void)
+{
+    /* TLMM rising-edge latch configuration across all 16-bit masks. */
+    for (uint32_t v = 0; v < 65536u; ++v)
+        assert(nvt_latch_cfg(v) == ((v & ~31u) | 0x16u));
+
+    assert(nvt_due(UINT32_MAX, 1, 0, 2) == NVT_BAD);
+    assert(nvt_due(0, 3999, 0, 4000) == NVT_WAIT);
+    assert(nvt_due(0, 4000, 0, 4000) == NVT_FALLBACK);
+    assert(nvt_due(1, 4000, 4000, 4000) == NVT_EDGE);
+    assert(nvt_due(0, 4000, 4000, 4000) == NVT_CONFIRM);
+
+    /* Torn-frame protection and genuine lift confirmation. */
+    uint64_t due = 0;
+    assert(nvt_defer_lift(true, 0, 100, &due));
+    assert(due == 2100);
+    assert(nvt_defer_lift(true, 0, 2099, &due));
+    assert(due == 2100);
+    assert(!nvt_defer_lift(true, 1, 2100, &due));
+    assert(!due);
+    assert(nvt_defer_lift(true, 0, 3000, &due));
+    assert(!nvt_defer_lift(true, 0, 5000, &due));
+    assert(!due);
+
+    /* ACK-before-SPI ordering and real SPI decoder. */
+    struct baldur_touch_frame f = {0};
+    struct baldur_touch_frame p = {0}, n, pkt;
+    unsigned sticky = 1;
+    uint8_t tx[128], rx[128];
+    struct baldur_nvt_dev dev = {
+        .ops = { &sticky, fake, NULL },
+        .tx_buf = tx,
+        .rx_buf = rx
+    };
+
+    assert(nvt_due(sticky, 5, 0, 4000) == NVT_EDGE);
+    assert(!nvt_read_due(&dev, &f, NVT_EDGE, ack));
+    assert(f.count == 1 && f.contacts[0].x == 100 && f.contacts[0].y == 200);
+    /* A post-SPI ACK would destroy this mid-SPI edge. */
+    assert(nvt_due(sticky, 55, 0, 4055) == NVT_EDGE);
+
+    /* Duplicate IDs, reordered slots, and single-unit MOVE sensitivity. */
+    f.count = 3;
+    f.contacts[0] = (struct baldur_touch_contact){0, 1, 100, 200, 1};
+    f.contacts[1] = f.contacts[0];
+    f.contacts[2] = (struct baldur_touch_contact){9, 1, 300, 400, 1};
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+    assert(n.count == 2 && pkt.count == 2 && n.contacts[1].id == 10);
+
+    p = n;
+    f.contacts[0] = f.contacts[2];
+    f.count = 2;
+    assert(nvt_prepare_direct(&f, &p, &n, &pkt));
+
+    f.contacts[1].x++;
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+
+    /* Same count, different ID set generates explicit release slot. */
+    f.contacts[1].id = 1;
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+    assert(pkt.count == 3 && !pkt.contacts[2].active && pkt.contacts[2].id == 1);
+
+    /* Verify HID release Confidence=1 (0x04) in slot[0]. */
+    uint8_t b[BALDUR_HID_TOUCH_RPT_LEN];
+    baldur_nvt_encode_touch_hid(&pkt, 0x1234, b);
+    assert(b[13] == 4 && b[14] == 1 && b[15] == 100 && b[17] == 200);
+    assert(b[61] == 3 && b[62] == 0x34 && b[63] == 0x12);
+
+    /* Failed publication retains previous contacts; committed release empties state. */
+    f.count = 0;
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+    assert(pkt.count == 2);
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+    assert(pkt.count == 2);
+    p = n;
+    assert(!nvt_prepare_direct(&f, &p, &n, &pkt));
+    assert(!pkt.count);
+
+    /* 64-entry rate ring and 64-bit timestamps. */
+    struct nvt_rate r = {0};
+    uint64_t avg, m, t = 5000000000ULL;
+    nvt_rate_push(&r, t);
+    assert(!nvt_rate_get(&r, t, &avg, &m));
+    for (unsigned i = 0; i < 70; ++i)
+        nvt_rate_push(&r, t += 4000);
+    assert(nvt_rate_get(&r, t, &avg, &m) == 250);
+    assert(avg == 4000 && m == 4000);
+    nvt_rate_push(&r, t += 24000);
+    assert(nvt_rate_get(&r, t, &avg, &m) == 232);
+    assert(avg == 4317 && m == 24000);
+    assert(!nvt_rate_get(&r, t + 100000, &avg, &m));
+
+    r = (struct nvt_rate){0};
+    for (unsigned i = 0; i < 32; ++i)
+        nvt_rate_push(&r, t += 6061);
+    assert(nvt_rate_get(&r, t, &avg, &m) == 165);
+    assert(m == 6061);
+
+    puts("PASS NT36536 R166 (TLMM rising-edge latch, ACK-before-SPI, HID dedup/release, 64-entry rate ring)");
+    return 0;
+}
+"""
+
+
 def gpuss_source() -> str:
     core = (ROOT / "package/BaldurA840/BaldurA840Core.c").read_text(encoding="utf-8")
     a = core.index("#define GPUSS_ALL 0x7ffu")
@@ -1249,6 +1383,17 @@ def main():
             [str(ROOT / "package/BaldurAudio/wuji_audio_gpr_proto.c"), str(main_c)],
             [*san, "-I", str(ROOT / "package/BaldurAudio")],
         )
+
+    # 7. NT36536 TLMM rising-edge latch, ACK-before-SPI, HID dedup/release, and 64-entry rate ring
+    touch = ROOT / "package/BaldurTouch"
+    run_test(
+        "touch",
+        "cc",
+        "-std=gnu11",
+        [str(touch / "BaldurNt36536.c")],
+        [*san, "-I", str(touch)],
+        stdin_src=TOUCH_TEST,
+    )
 
 
 if __name__ == "__main__":

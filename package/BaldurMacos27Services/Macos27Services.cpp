@@ -37,6 +37,7 @@ extern "C" void baldur_audio_start(void) __attribute__((weak_import));
 extern "C" void baldur_usb_dp_start(void) __attribute__((weak_import));
 extern "C" void baldur_camera_start(void) __attribute__((weak_import));
 extern "C" void baldur_video_start(void) __attribute__((weak_import));
+extern "C" int baldur_video_wait_boot_completion(uint32_t timeout_ms) __attribute__((weak_import));
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
@@ -332,6 +333,12 @@ extern "C" void native_baldur_services_start(void)
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);
         printf("BALDUR Services: GopDisplay async thread=%p\n", (void *)thr);
+    }
+
+    /* Guarantee Iris VPU 4.0 READY + kern.vt_paravirt=2 before launchd/loginwindow/Safari starts. */
+    if (baldur_video_wait_boot_completion) {
+        const int vrc = baldur_video_wait_boot_completion(12000U);
+        printf("BALDUR Services: video boot barrier rc=%d\n", vrc);
     }
 }
 

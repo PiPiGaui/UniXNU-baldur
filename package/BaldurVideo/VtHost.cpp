@@ -60,12 +60,15 @@ ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
-volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_sessions, vt_host_live_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_dcop_miss;
+char vt_host_last_dcop[48];
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+uint32_t vt_host_active_sessions(void);
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 #ifdef QCOM_IRIS_HEAP_TABLES
 char vt_host_trace[8][112];
@@ -1795,6 +1798,7 @@ void createDecoder(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
         c->sessions = s;
         IOLockUnlock(c->listLock);
         vt_host_sessions = vt_host_sessions + 1;
+        __atomic_fetch_add(&vt_host_live_sessions, 1U, __ATOMIC_ACQ_REL);
     }
     s->codec = uint32_t(codec);
     Plist *p = new Plist();
@@ -2393,6 +2397,7 @@ void vt_host_client_close(void *host) {
         if (s) c->sessions = s->next;
         IOLockUnlock(c->listLock);
         if (!s) break;
+        __atomic_fetch_sub(&vt_host_live_sessions, 1U, __ATOMIC_ACQ_REL);
         teardown(s);
         answerAllFrames(s, -12903);
         IOLockFree(s->lock);
@@ -2543,6 +2548,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             }
             delete p;
         } else {
+            __atomic_fetch_add(&vt_host_dcop_miss, 1U, __ATOMIC_RELAXED);
+            if (name[0]) strlcpy(vt_host_last_dcop, name, sizeof(vt_host_last_dcop));
+            trace("dcop miss pid=%d key=%s", c->pid, name[0] ? name : "?");
             replyStatus(c, h, -12900);
         }
         break;
@@ -2595,6 +2603,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             for (Session **at = &c->sessions; *at; at = &(*at)->next)
                 if (*at == s) { *at = s->next; break; }
             IOLockUnlock(c->listLock);
+            __atomic_fetch_sub(&vt_host_live_sessions, 1U, __ATOMIC_ACQ_REL);
             IOLockFree(s->lock);
             IOLockFree(s->surfaceLock);
             forgetStartMessage(s);
@@ -2609,6 +2618,10 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     }
     IOLockUnlock(c->lock);
     return 0;
+}
+
+uint32_t vt_host_active_sessions(void) {
+    return __atomic_load_n(&vt_host_live_sessions, __ATOMIC_ACQUIRE);
 }
 
 }  // extern "C"

@@ -99,9 +99,18 @@ int  baldur_tlmm_restore_cfg(uint32_t pin, uint32_t saved_cfg);
 int  baldur_tlmm_set_out(uint32_t pin, bool high);
 int  baldur_tlmm_read_in(uint32_t pin);
 
-/* ---- Shared Apps-SMMU (0x15000000) Mutex ---- */
-int  baldur_apps_smmu_lock(void);
-void baldur_apps_smmu_unlock(void);
+/* ---- Shared Apps-SMMU (0x15000000) Mutex & CB Software Reservations ---- */
+enum baldur_smmu_cb_owner {
+	BALDUR_SMMU_OWNER_FREE = 0U,
+	BALDUR_SMMU_OWNER_DPU  = 1U,
+	BALDUR_SMMU_OWNER_IRIS = 2U,
+};
+
+int      baldur_apps_smmu_lock(void);
+void     baldur_apps_smmu_unlock(void);
+void     baldur_apps_smmu_reserve_cb(uint32_t bank, uint32_t owner);
+void     baldur_apps_smmu_release_cb(uint32_t bank, uint32_t owner);
+uint32_t baldur_apps_smmu_cb_owner(uint32_t bank);
 
 /* ---- Kernel-level Polled GENI I2C Bus Manager (I2C4 Audio, I2C5 FSA4480, I2C12 Backlight) ---- */
 enum baldur_i2c_bus_id {

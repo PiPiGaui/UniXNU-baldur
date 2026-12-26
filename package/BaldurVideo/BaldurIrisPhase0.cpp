@@ -56,8 +56,13 @@
 
 extern "C" {
 int vt_paravirt_attach(void);
+int vt_paravirt_publish(void);
+uint32_t vt_host_active_sessions(void) __attribute__((weak_import));
 extern volatile uint32_t vt_paravirt_stage;
 extern volatile uint32_t vt_host_sessions;
+extern volatile uint32_t vt_host_live_sessions;
+extern volatile uint32_t vt_host_dcop_miss;
+extern char vt_host_last_dcop[48];
 extern volatile uint32_t vt_host_frames_in;
 extern volatile uint32_t vt_host_frames_out;
 extern volatile uint32_t vt_host_errors;
@@ -578,6 +583,8 @@ void runEmbeddedDecodeSelfTest(VideoProbeState *v)
 	}
 }
 
+void teardownIrisSmmu(VideoProbeState *v);
+
 int setupIrisSmmu(VideoProbeState *v)
 {
 	if (!mapMmio(v->smmu, BALDUR_DPU_SMMU_PA, BALDUR_DPU_SMMU_SIZE)) return -ENOMEM;
@@ -674,6 +681,9 @@ int setupIrisSmmu(VideoProbeState *v)
 	}
 	for (uint32_t b = 0U; b < ncb; ++b) {
 		sctlrs[b] = rd32(v->smmu.va, (numpage + b) * page);
+		if (baldur_apps_smmu_cb_owner(b) != BALDUR_SMMU_OWNER_FREE) {
+			sctlrs[b] |= 1U;
+		}
 	}
 
 	const uint32_t bank = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
@@ -694,16 +704,19 @@ int setupIrisSmmu(VideoProbeState *v)
 			const uint32_t mask = (smrs[i] >> 16) & 0x7FFFU;
 			const uint32_t sid  = smrs[i] & 0x7FFFU;
 			if ((((uint32_t)kSids[k] ^ sid) & ~mask & 0x7FFFU) == 0U) {
-				if (mask != 0U) {
-					/* Do not clobber a shared masked SMR! */
+				if (mask != 0U || existing != ~0U) {
+					/* Do not clobber a shared masked or duplicated SMR! */
 					baldur_apps_smmu_unlock();
 					return -EBUSY;
 				}
 				existing = i;
-				break;
 			}
 		}
 		if (existing != ~0U) {
+			if (claimed[existing]) {
+				baldur_apps_smmu_unlock();
+				return -EBUSY;
+			}
 			chosenSmr[k] = existing;
 			claimed[existing] = true;
 		} else {
@@ -754,6 +767,7 @@ int setupIrisSmmu(VideoProbeState *v)
 		return -EIO;
 	}
 
+	bool smrOk = true;
 	for (unsigned k = 0U; k < 4U; ++k) {
 		const uint32_t idx = chosenSmr[k];
 		v->smrIdx[k]   = idx;
@@ -761,9 +775,29 @@ int setupIrisSmmu(VideoProbeState *v)
 		v->oldS2cr[k]  = s2crs[idx];
 		v->smrSaved[k] = true;
 		/* Program S2CR first, then enable SMR (exact ARM SMMU v2 safe ordering). */
-		wr32(v->smmu.va, 0xC00U + 4U * idx, bank & 0xFFU);
-		wr32(v->smmu.va, 0x800U + 4U * idx, (1U << 31) | (uint32_t)kSids[k]);
+		const uint32_t wantS2cr = bank & 0xFFU;
+		const uint32_t wantSmr  = (1U << 31) | (uint32_t)kSids[k];
+		wr32(v->smmu.va, 0xC00U + 4U * idx, wantS2cr);
+		wr32(v->smmu.va, 0x800U + 4U * idx, wantSmr);
+		if ((rd32(v->smmu.va, 0xC00U + 4U * idx) & 0x300FFU) != wantS2cr ||
+		    rd32(v->smmu.va, 0x800U + 4U * idx) != wantSmr) {
+			smrOk = false;
+			break;
+		}
 	}
+	if (!smrOk) {
+		for (unsigned k = 0U; k < 4U; ++k) {
+			if (!v->smrSaved[k] || v->smrIdx[k] == ~0U) continue;
+			wr32(v->smmu.va, 0x800U + 4U * v->smrIdx[k], v->oldSmr[k]);
+			wr32(v->smmu.va, 0xC00U + 4U * v->smrIdx[k], v->oldS2cr[k]);
+			v->smrSaved[k] = false;
+		}
+		wr32(cbVa, 0x00U, 0U);
+		(void)smmuTlbSync(cbVa, asid);
+		baldur_apps_smmu_unlock();
+		return -EIO;
+	}
+	baldur_apps_smmu_reserve_cb(bank, BALDUR_SMMU_OWNER_IRIS);
 	v->bank = bank;
 	v->cbVa = cbVa;
 	v->smmuArmed = true;
@@ -773,6 +807,10 @@ int setupIrisSmmu(VideoProbeState *v)
 		v, mmuAllocPtPage, mmuFreePtPage, mmuCleanCache, mmuTlbSyncCb
 	};
 	v->mmuInited = baldur_iris_mmu_init(&v->mmu, &mops, l1, l2);
+	if (!v->mmuInited) {
+		teardownIrisSmmu(v);
+		return -ENOMEM;
+	}
 	return 0;
 }
 
@@ -793,9 +831,10 @@ void teardownIrisSmmu(VideoProbeState *v)
 			wr32(v->cbVa, 0x00U, 0U);
 			(void)smmuTlbSync(v->cbVa, v->bank & 0xFFFFU);
 		}
+		baldur_apps_smmu_release_cb(v->bank, BALDUR_SMMU_OWNER_IRIS);
+		v->smmuArmed = false;
 		baldur_apps_smmu_unlock();
 	}
-	v->smmuArmed = false;
 }
 
 int loadAndAuthFirmware(VideoProbeState *v, const uint8_t *fwData, size_t fwLen)
@@ -988,28 +1027,55 @@ void shutdownHardware(VideoProbeState *v, bool powerDownRails)
 	}
 }
 
+static volatile uint32_t gBootDone = 0U;
+static volatile int gBootRc = 0;
+static bool gBootAutoPublish = false;
+static IOLock *gBootLock = nullptr;
+
+void finishBootVideo(int rc)
+{
+	if (gBootLock) IOLockLock(gBootLock);
+	if (__atomic_load_n(&gBootDone, __ATOMIC_ACQUIRE) == 0U) {
+		gBootRc = rc;
+		__atomic_store_n(&gBootDone, 1U, __ATOMIC_RELEASE);
+		if (gBootLock) IOLockWakeup(gBootLock, const_cast<uint32_t *>(&gBootDone), false);
+	}
+	if (gBootLock) IOLockUnlock(gBootLock);
+}
+
 void videoProbeThread(void *arg, wait_result_t)
 {
 	thread_set_thread_name(current_thread(), "baldur-iris-p0");
-	const uint32_t mode = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+	const uintptr_t rawArg = reinterpret_cast<uintptr_t>(arg);
+	const uint32_t mode = static_cast<uint32_t>(rawArg & 0xFFU);
+	const bool isBoot = (rawArg & 0x100U) != 0U;
 	auto *v = gVid;
 	const char *note = "ok";
-
-	/* Step 1: Serialize behind GPU zap and ADSP cold-boot. */
-	v->step = 1U;
-	for (unsigned i = 0U; i < 60U; ++i) {
-		const bool gpuOk  = !baldur_a840_ready || baldur_a840_ready() != 0;
-		const bool adspOk = baldur_adsp_boot_state() != 1U;
-		if (gpuOk && adspOk) break;
-		IOSleep(250);
-	}
-
-	/* Step 2: Load vpu40_2v.mbn (NGPUADD2 cache -> read-only LUN0 super/vendor_a). */
-	v->step = 2U;
 	const uint8_t *fwData = nullptr;
 	uint8_t *ownedFw = nullptr;
 	size_t fwLen = 0U;
 	uint32_t cachedLen = 0U;
+
+	/* Step 1: Serialize behind GPU zap and ADSP cold-boot with monotonic 15 s deadline. */
+	v->step = 1U;
+	unsigned a840Mode = 0U;
+	(void)PE_parse_boot_argn("baldur-a840", &a840Mode, sizeof(a840Mode));
+	uint64_t depDeadline = 0ULL;
+	clock_interval_to_deadline(15000U, NSEC_PER_MSEC, &depDeadline);
+	for (;;) {
+		const bool gpuOk  = (a840Mode == 0U) || !baldur_a840_ready || baldur_a840_ready() != 0;
+		const bool adspOk = baldur_adsp_boot_state() != 1U;
+		if (gpuOk && adspOk) break;
+		if (mach_absolute_time() >= depDeadline) {
+			v->err = -ETIMEDOUT;
+			note = "dependency-timeout";
+			goto out;
+		}
+		IOSleep(10);
+	}
+
+	/* Step 2: Load vpu40_2v.mbn (NGPUADD2 cache -> read-only LUN0 super/vendor_a). */
+	v->step = 2U;
 	if (baldur_addon_fw_get_cached("vpu40_2v.mbn", &fwData, &cachedLen) == 0 && fwData && cachedLen > 0U) {
 		fwLen = cachedLen;
 		strlcpy(v->fwSource, "addon", sizeof(v->fwSource));
@@ -1139,11 +1205,15 @@ void videoProbeThread(void *arg, wait_result_t)
 				IOSleep(2);
 			}
 		}
-		if (v->hfi.sys_error || v->hfi.init_failed || !v->hfi.init_done) {
+		const uint32_t wdogNow = __atomic_load_n(&v->irqWdog, __ATOMIC_ACQUIRE);
+		if (v->hfi.sys_error || v->hfi.init_failed || !v->hfi.init_done ||
+		    wdogNow != 0U || v->hfi.fw_version[0] == '\0') {
 			if (ucVa) cleanToPoc(ucVa + BALDUR_IRIS_SFR_OFF, BALDUR_IRIS_UC_MAP_BYTES - BALDUR_IRIS_SFR_OFF, true);
 			baldur_iris_hfi_read_sfr(&v->hfi);
-			v->err = v->hfi.init_done ? -EIO : -ETIMEDOUT;
-			note = v->hfi.sys_error ? "hfi-syserr" : (v->hfi.init_failed ? "hfi-init-fail" : "hfi-timeout");
+			v->err = (v->hfi.init_done && !wdogNow) ? -EIO : -ETIMEDOUT;
+			note = wdogNow ? "irq-wdog"
+			     : (v->hfi.sys_error ? "hfi-syserr"
+			     : (v->hfi.init_failed ? "hfi-init-fail" : "hfi-timeout"));
 		} else {
 			v->step = 10U;
 			note = "READY";
@@ -1164,15 +1234,12 @@ out:
 	if (ownedFw && fwLen) IOFreeData(ownedFw, fwLen);
 
 	/* On mode=3 (full cycle test) OR any failure, cleanly power down Iris VPU & rails
-	 * and release resources so the probe can be re-triggered cleanly at runtime. */
+	 * and release resources without transiently exposing READY state. */
 	const bool tornDown = (mode == 3U || v->err != 0);
 	if (tornDown) {
 		shutdownHardware(v, true);
 		if (v->err == 0 && mode == 3U) note = "READY+CYCLED";
-	}
-	__atomic_store_n(&gProbeState, 2U, __ATOMIC_RELEASE);
-	publishStatus(v, note);
-	if (tornDown) {
+		publishStatus(v, note);
 		unmapMmio(v->iris);
 		unmapMmio(v->vcc);
 		unmapMmio(v->gcc);
@@ -1182,8 +1249,20 @@ out:
 		if (v->mediaLock) { IOLockFree(v->mediaLock); v->mediaLock = nullptr; }
 		if (v->scmLock) { IOLockFree(v->scmLock); v->scmLock = nullptr; }
 		gVid = nullptr;
+		const int errCopy = v->err;
 		IOFreeData(v, sizeof(VideoProbeState));
 		__atomic_store_n(&gProbeState, 0U, __ATOMIC_RELEASE);
+		if (isBoot) finishBootVideo(errCopy);
+	} else {
+		__atomic_store_n(&gProbeState, 2U, __ATOMIC_RELEASE);
+		int pubRc = 0;
+		if (isBoot && gBootAutoPublish && (mode == 1U || (mode == 2U && v->decLast.ok))) {
+			pubRc = vt_paravirt_publish();
+			baldur_boot_log("baldur-video: auto vt_paravirt_publish rc=%d stage=%u\r\n",
+			                pubRc, (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE));
+		}
+		if (isBoot) finishBootVideo(pubRc);
+		publishStatus(v, note);
 	}
 	thread_terminate(current_thread());
 }
@@ -1193,8 +1272,11 @@ void warmDecodeThread(void *, wait_result_t)
 	thread_set_thread_name(current_thread(), "baldur-iris-dec");
 	auto *v = gVid;
 	if (v && v->hfi.init_done && !v->hfi.sys_error) {
+		const baldur_iris_hfi_session_cb_t savedCb = v->hfi.session_cb;
+		void *const savedCtx = v->hfi.session_cb_ctx;
 		v->step = 11U;
 		runEmbeddedDecodeSelfTest(v);
+		baldur_iris_hfi_set_session_cb(&v->hfi, savedCb, savedCtx);
 		if (v->smmu.va) v->gfsr = rd32(v->smmu.va, 0x48U);
 		if (v->cbVa) {
 			v->cbFsr = rd32(v->cbVa, 0x58U);
@@ -1211,27 +1293,34 @@ void warmDecodeThread(void *, wait_result_t)
 	thread_terminate(current_thread());
 }
 
-int launchProbe(uint32_t mode)
+int launchProbe(uint32_t mode, bool isBoot)
 {
 	if (mode != 1U && mode != 2U && mode != 3U) return EINVAL;
 	uint32_t expected = 0U;
 	if (!__atomic_compare_exchange_n(&gProbeState, &expected, 1U, false,
 	                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		/* Allow mode=2 warm H.264 decode self-test when Iris is already READY and no VT sessions are open. */
-		if (mode == 2U && expected == 2U && gVid && gVid->hfi.init_done && !gVid->hfi.sys_error) {
-			if (baldur_iris_dev_has_active_media()) return EBUSY;
+		/* Allow mode=2 warm H.264 decode self-test when Iris is READY and zero media/VT sessions are live. */
+		if (mode == 2U && expected == 2U && gVid && gVid->mediaLock &&
+		    gVid->hfi.init_done && !gVid->hfi.sys_error) {
+			IOLock *ml = gVid->mediaLock;
+			IOLockLock(ml);
+			const bool busy = baldur_iris_dev_has_active_media() ||
+			                  (vt_host_active_sessions && vt_host_active_sessions() != 0U);
 			uint32_t expReady = 2U;
-			if (__atomic_compare_exchange_n(&gProbeState, &expReady, 1U, false,
-			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-				thread_t dthr = THREAD_NULL;
-				if (kernel_thread_start(warmDecodeThread, nullptr, &dthr) != KERN_SUCCESS) {
-					__atomic_store_n(&gProbeState, 2U, __ATOMIC_RELEASE);
-					return EAGAIN;
-				}
-				thread_deallocate(dthr);
-				return 0;
+			bool reserved = false;
+			if (!busy) {
+				reserved = __atomic_compare_exchange_n(&gProbeState, &expReady, 1U, false,
+				                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 			}
-			return EBUSY;
+			IOLockUnlock(ml);
+			if (!reserved) return EBUSY;
+			thread_t dthr = THREAD_NULL;
+			if (kernel_thread_start(warmDecodeThread, nullptr, &dthr) != KERN_SUCCESS) {
+				__atomic_store_n(&gProbeState, 2U, __ATOMIC_RELEASE);
+				return EAGAIN;
+			}
+			thread_deallocate(dthr);
+			return 0;
 		}
 		return expected == 1U ? EBUSY : EALREADY;
 	}
@@ -1255,8 +1344,9 @@ int launchProbe(uint32_t mode)
 	__atomic_store_n(&gProbeMode, mode, __ATOMIC_RELEASE);
 	strlcpy(gStatusSnap, "running", sizeof(gStatusSnap));
 
+	const uintptr_t thrArg = static_cast<uintptr_t>(mode) | (isBoot ? 0x100U : 0U);
 	thread_t thr = THREAD_NULL;
-	if (kernel_thread_start(videoProbeThread, reinterpret_cast<void *>((uintptr_t)mode), &thr) != KERN_SUCCESS) {
+	if (kernel_thread_start(videoProbeThread, reinterpret_cast<void *>(thrArg), &thr) != KERN_SUCCESS) {
 		__atomic_store_n(&gProbeState, 0U, __ATOMIC_RELEASE);
 		return EAGAIN;
 	}
@@ -1423,22 +1513,64 @@ bool baldur_iris_dev_has_active_media(void)
 extern "C" void
 baldur_video_start(void)
 {
-	/* Always attach VideoToolbox paravirt class + kern.vt_paravirt sysctl (opt-in: vt-paravirt=0 default). */
-	int vtrc = vt_paravirt_attach();
-	baldur_boot_log("baldur-video: vt_paravirt_attach rc=%d stage=%u\r\n",
-	                vtrc, (unsigned)vt_paravirt_stage);
-	uint32_t mode = 0U;
-	if (!PE_parse_boot_argn("baldur-video", &mode, sizeof(mode)) || (mode != 1U && mode != 2U && mode != 3U)) {
+	if (!gBootLock) gBootLock = IOLockAlloc();
+	uint32_t mode = 1U;      /* R166 default: fast READY at boot; rollback: baldur-video=0 */
+	uint32_t vtEnabled = 1U; /* R166 default: auto-publish kern.vt_paravirt=2; rollback: vt-paravirt=0 */
+	(void)PE_parse_boot_argn("baldur-video", &mode, sizeof(mode));
+	(void)PE_parse_boot_argn("vt-paravirt", &vtEnabled, sizeof(vtEnabled));
+
+	const int vtrc = vt_paravirt_attach();
+	baldur_boot_log("baldur-video: vt_paravirt_attach rc=%d stage=%u mode=%u vt=%u\r\n",
+	                vtrc, (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE),
+	                mode, vtEnabled);
+	gBootAutoPublish = (vtrc == 0 && vtEnabled == 1U && (mode == 1U || mode == 2U));
+
+	if (mode == 0U || mode > 3U) {
+		finishBootVideo(0);
 		return;
 	}
-	(void)launchProbe(mode);
+	const int rc = launchProbe(mode, true);
+	if (rc != 0) {
+		finishBootVideo(rc);
+	}
+}
+
+extern "C" int
+baldur_video_wait_boot_completion(uint32_t timeout_ms)
+{
+	if (__atomic_load_n(&gBootDone, __ATOMIC_ACQUIRE) != 0U) {
+		return gBootRc;
+	}
+	uint64_t dl = 0ULL;
+	clock_interval_to_deadline(timeout_ms ? timeout_ms : 12000U, NSEC_PER_MSEC, &dl);
+	if (gBootLock) {
+		IOLockLock(gBootLock);
+		while (__atomic_load_n(&gBootDone, __ATOMIC_ACQUIRE) == 0U) {
+			if (mach_absolute_time() >= dl) {
+				IOLockUnlock(gBootLock);
+				baldur_boot_log("baldur-video: boot barrier timeout (%u ms) state=%u vt=%u\r\n",
+				                timeout_ms,
+				                (unsigned)__atomic_load_n(&gProbeState, __ATOMIC_ACQUIRE),
+				                (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE));
+				return ETIMEDOUT;
+			}
+			(void)IOLockSleepDeadline(gBootLock, const_cast<uint32_t *>(&gBootDone), dl, THREAD_UNINT);
+		}
+		const int rc = gBootRc;
+		IOLockUnlock(gBootLock);
+		return rc;
+	}
+	while (__atomic_load_n(&gBootDone, __ATOMIC_ACQUIRE) == 0U && mach_absolute_time() < dl) {
+		IOSleep(10);
+	}
+	return __atomic_load_n(&gBootDone, __ATOMIC_ACQUIRE) ? gBootRc : ETIMEDOUT;
 }
 
 extern "C" int
 baldur_video_trigger_probe(int mode)
 {
 	if (mode != 1 && mode != 2 && mode != 3) return EINVAL;
-	return launchProbe(static_cast<uint32_t>(mode));
+	return launchProbe(static_cast<uint32_t>(mode), false);
 }
 
 extern "C" size_t
@@ -1451,15 +1583,18 @@ baldur_video_format_status(char *dst, size_t cap)
 	const uint32_t liveSe  = v ? (v->hfi.sys_error ? 1U : 0U) : 0U;
 	const uint32_t liveFsr = (v && v->smmuArmed && v->cbVa) ? rd32(v->cbVa, 0x58U) : 0U;
 	int n = snprintf(dst, cap,
-	                 "%s vt=st%u/s%u/in%u/out%u/err%u(%u:%d)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/de='%s'",
+	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/de='%s'",
 	                 gStatusSnap,
-	                 (unsigned)vt_paravirt_stage,
+	                 (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE),
 	                 (unsigned)vt_host_sessions,
+	                 (unsigned)__atomic_load_n(&vt_host_live_sessions, __ATOMIC_ACQUIRE),
 	                 (unsigned)vt_host_frames_in,
 	                 (unsigned)vt_host_frames_out,
 	                 (unsigned)vt_host_errors,
 	                 (unsigned)vt_host_error_stage,
 	                 (int)vt_host_error_value,
+	                 (unsigned)__atomic_load_n(&vt_host_dcop_miss, __ATOMIC_RELAXED),
+	                 vt_host_last_dcop,
 	                 (unsigned)iris_media_stats[0],
 	                 (unsigned)iris_media_stats[2],
 	                 (unsigned)iris_media_stats[9],

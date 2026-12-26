@@ -105,6 +105,34 @@ void baldur_nvt_encode_touch_hid(const struct baldur_touch_frame *frame,
 void baldur_nvt_encode_pen_hid(const struct baldur_pen_state *pen,
                                uint8_t out[BALDUR_HID_PEN_RPT_LEN]);
 
+/* R166 pure-C TLMM rising-edge latch scheduling, lift confirmation, exact dedup, and 64-sample rate ring. */
+enum nvt_reason {
+    NVT_BAD = -1,
+    NVT_WAIT = 0,
+    NVT_EDGE,
+    NVT_CONFIRM,
+    NVT_FALLBACK
+};
+
+struct nvt_rate {
+    uint64_t t[64];
+    unsigned head;
+    unsigned n;
+};
+
+uint32_t nvt_latch_cfg(uint32_t old_cfg);
+int      nvt_due(uint32_t sts, uint64_t now_us, uint64_t confirm_us, uint64_t fallback_us);
+int      nvt_read_due(struct baldur_nvt_dev *dev, struct baldur_touch_frame *out,
+                      int why, void (*ack)(void *, uint32_t));
+bool     nvt_defer_lift(bool was_live, unsigned count, uint64_t now_us, uint64_t *due_us);
+bool     nvt_prepare_direct(const struct baldur_touch_frame *in,
+                            const struct baldur_touch_frame *prev,
+                            struct baldur_touch_frame *next,
+                            struct baldur_touch_frame *packet);
+void     nvt_rate_push(struct nvt_rate *r, uint64_t us);
+uint32_t nvt_rate_get(const struct nvt_rate *r, uint64_t now_us,
+                      uint64_t *avg_us, uint64_t *maxdt_us);
+
 #ifdef __cplusplus
 }
 #endif
