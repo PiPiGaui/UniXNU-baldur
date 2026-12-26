@@ -29,6 +29,7 @@ bool     baldur_dpu_flush_pending(uint32_t *raw_flush);
 bool     baldur_dpu_faulted(void);
 uint32_t baldur_dpu_vig0_addr(void);
 uint32_t baldur_dpu_panel_iova(void);
+uint32_t baldur_dpu_panel_epoch(void);
 uint32_t baldur_dpu_panel_stride(void);
 uint32_t baldur_dpu_live_hz(void);
 bool     baldur_dpu_set_refresh_hz(uint32_t target_hz);
@@ -81,6 +82,7 @@ struct baldur_dpu_layer_caps {
 bool     baldur_dpu_layers_caps(struct baldur_dpu_layer_caps *out);
 bool     baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_count);
 bool     baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned count);
+int      baldur_dpu_layers_try_present(const struct baldur_dpu_layer_req *layers, unsigned count);
 bool     baldur_dpu_layers_disable(void);
 bool     baldur_dpu_int_smmu_acquire(void);
 void     baldur_dpu_int_smmu_release(void);

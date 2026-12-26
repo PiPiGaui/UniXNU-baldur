@@ -35,6 +35,21 @@ struct TbPlane {
     baldur_dpu_layer_req nextReqs[BALDUR_DPU_MAX_EXTRA_LAYERS];
     unsigned nextSlots[BALDUR_DPU_MAX_EXTRA_LAYERS];
     unsigned multiSubmits, multiOnlyExtra, multiRejects;
+    /* R169: cursor-specific PFN fence + dedicated async DPU presentation worker */
+    bool cursorFence, asyncCursor;
+    IOWorkLoop *asyncLoop;
+    IOInterruptEventSource *asyncRun;
+    IOInterruptEventSource *asyncDone;
+    const OriginalLegacySwapRequest *asyncReq;
+    enum AsyncState : uint32_t { kAsyncIdle = 0, kAsyncQueued = 1, kAsyncRunning = 2, kAsyncDone = 3 };
+    struct AsyncJob {
+        volatile uint32_t state;
+        uint32_t epoch;
+        bool remove;
+        int rc;
+        baldur_dpu_layer_req reqs[BALDUR_DPU_MAX_EXTRA_LAYERS];
+        unsigned slots[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    } job;
 };
 static TbPlane &tbPlane() { static TbPlane p={};return p; }
 bool tbPlaneAsleep() const {
@@ -211,6 +226,14 @@ static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
 }
 void tbPlaneStop() {
     auto &p=tbPlane();if(p.owner!=this)return;
+    /* Drain any in-flight async cursor DPU commit before tearing down mappings. */
+    for(unsigned w=0;w<60u && __atomic_load_n(&p.job.state,__ATOMIC_ACQUIRE)!=TbPlane::kAsyncIdle;++w) {
+        IOSleep(1);
+    }
+    p.asyncReq=nullptr;
+    if(p.asyncDone){if(auto *w=getWorkLoop())w->removeEventSource(p.asyncDone);OSSafeReleaseNULL(p.asyncDone);}
+    if(p.asyncRun){if(p.asyncLoop)p.asyncLoop->removeEventSource(p.asyncRun);OSSafeReleaseNULL(p.asyncRun);}
+    OSSafeReleaseNULL(p.asyncLoop);
     tbPlaneDrop();
     if(p.multiLayer && p.active){p.owner=nullptr;return;}
     if((p.multiLayer || p.smmuAcquired) && !p.active) {
@@ -319,6 +342,29 @@ void tbPlaneStart() {
         p.enabled=true;
         p.multiLayer=true;
         p.caps=caps;
+        uint32_t cf=1u,ac=1u;
+        (void)PE_parse_boot_argn("tb-cur-fence",&cf,sizeof(cf));
+        (void)PE_parse_boot_argn("tb-plane-async",&ac,sizeof(ac));
+        p.cursorFence=(cf!=0u);
+        p.asyncCursor=false;
+        if(ac!=0u) {
+            p.asyncLoop=IOWorkLoop::workLoop();
+            p.asyncRun=IOInterruptEventSource::interruptEventSource(
+                this,OSMemberFunctionCast(IOInterruptEventAction,this,&NativeLegacyDisplay::tbPlaneAsyncWorker));
+            p.asyncDone=IOInterruptEventSource::interruptEventSource(
+                this,OSMemberFunctionCast(IOInterruptEventAction,this,&NativeLegacyDisplay::tbPlaneAsyncFinish));
+            if(p.asyncLoop && p.asyncRun && p.asyncDone &&
+               p.asyncLoop->addEventSource(p.asyncRun)==kIOReturnSuccess &&
+               wl->addEventSource(p.asyncDone)==kIOReturnSuccess) {
+                p.asyncRun->enable();
+                p.asyncDone->enable();
+                p.asyncCursor=true;
+            } else {
+                if(p.asyncDone){wl->removeEventSource(p.asyncDone);OSSafeReleaseNULL(p.asyncDone);}
+                if(p.asyncRun){if(p.asyncLoop)p.asyncLoop->removeEventSource(p.asyncRun);OSSafeReleaseNULL(p.asyncRun);}
+                OSSafeReleaseNULL(p.asyncLoop);
+            }
+        }
         for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
             p.pools[e].shownSlot=~0u;
             p.nextSlots[e]=~0u;
@@ -662,38 +708,126 @@ void tbPlaneFault() {
     auto &p=tbPlane();p.pending=nullptr;p.enabled=false;
     tbPlaneReport("fallback");p.active=true;tbPlaneDrop();tbPublishLayersCount(1u,false);
 }
+static bool tbCursorSourceReady(const OriginalLegacySwapRequest *r,OSObject *s,NativeLegacyDisplay *self) {
+    if(!&baldur_a840_frame_fence || !r || !s)return false;
+    TbGeometry g={};
+    if(!self->tbPlaneLayoutAt(r,s,1u,g,BALDUR_DPU_INT_SLOT_BYTES))return false;
+    if(g.hidden)return true;
+    const uint64_t len=g.mem ? g.mem->getLength() : 0ULL;
+    if(!g.mem || !len || len>(256ULL*0x1000ULL))return false;
+    uint32_t pfns[256];
+    unsigned count=0u;
+    for(IOByteCount off=0;off<len;) {
+        IOByteCount segLen=0;
+        const addr64_t pa=g.mem->getPhysicalSegment(off,&segLen,kIOMemoryMapperNone);
+        if(!pa || !segLen || (pa&0xfffu) || (pa>>44)!=0ULL)return false;
+        IOByteCount rem=len-off;
+        if(segLen>rem)segLen=rem;
+        for(IOByteCount pOff=0;pOff<segLen;pOff+=0x1000u) {
+            if(count>=256u)return false;
+            pfns[count++]=uint32_t((pa+pOff)>>12);
+        }
+        off+=segLen;
+    }
+    if(!count)return false;
+    for(unsigned i=1u;i<count;++i) {
+        const uint32_t key=pfns[i];
+        unsigned j=i;
+        while(j>0u && pfns[j-1u]>key){pfns[j]=pfns[j-1u];--j;}
+        pfns[j]=key;
+    }
+    uint32_t target=0u,retired=0u,tail=0u;
+    const int rc=baldur_a840_frame_fence(pfns,count,&target,&retired,&tail);
+    return rc==2 && int32_t(retired-target)>=0;
+}
+void tbPublishLatchedMulti(const baldur_dpu_layer_req reqs[BALDUR_DPU_MAX_EXTRA_LAYERS],
+                           const unsigned slots[BALDUR_DPU_MAX_EXTRA_LAYERS],
+                           const OriginalLegacySwapRequest *r) {
+    auto &p=tbPlane();
+    bool anyActive=false;
+    for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+        auto &pool=p.pools[e];
+        if(reqs[e].width && reqs[e].height && reqs[e].iova) {
+            pool.active=true;
+            pool.req=reqs[e];
+            if(slots[e]!=~0u) {
+                pool.shownSlot=slots[e];
+                pool.nextSlot=(slots[e]+1u)%BALDUR_DPU_INT_SLOTS_PER_LAYER;
+            }
+            anyActive=true;
+        } else {
+            pool.active=false;
+            pool.shownSlot=~0u;
+            pool.req={};
+        }
+    }
+    p.active=anyActive;
+    p.multiSubmits++;
+    const bool onlyExtra=r && tbPlaneOnlyExtra(tbPlaneWord(r,kRequestMasks));
+    if(onlyExtra)p.multiOnlyExtra++;
+    if(p.multiSubmits<=3u || !(p.multiSubmits%240u) || (onlyExtra && p.multiOnlyExtra==1u)) {
+        tbPlaneReport(onlyExtra?"extra-only":"surface");
+    }
+}
+void tbPlaneAsyncWorker(IOInterruptEventSource *,int) {
+    auto &p=tbPlane();
+    uint32_t exp=TbPlane::kAsyncQueued;
+    if(!__atomic_compare_exchange_n(&p.job.state,&exp,TbPlane::kAsyncRunning,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return;
+    const uint32_t curEp=baldur_dpu_panel_epoch();
+    if(!p.job.epoch || curEp!=p.job.epoch) {
+        p.job.rc=0;
+    } else if(p.job.remove) {
+        p.job.rc=baldur_dpu_layers_disable() ? 0 : -1;
+    } else {
+        p.job.rc=baldur_dpu_layers_try_present(p.job.reqs,BALDUR_DPU_MAX_EXTRA_LAYERS);
+    }
+    __atomic_store_n(&p.job.state,TbPlane::kAsyncDone,__ATOMIC_RELEASE);
+    if(p.asyncDone)p.asyncDone->interruptOccurred(nullptr,nullptr,0);
+}
+void tbPlaneAsyncFinish(IOInterruptEventSource *,int) {
+    auto &p=tbPlane();
+    if(p.owner!=this)return;
+    if(__atomic_load_n(&p.job.state,__ATOMIC_ACQUIRE)!=TbPlane::kAsyncDone)return;
+    const OriginalLegacySwapRequest *doneReq=p.asyncReq;
+    const int rc=p.job.rc;
+    baldur_dpu_layer_req reqs[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    unsigned slots[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    memcpy(reqs,p.job.reqs,sizeof(reqs));
+    memcpy(slots,p.job.slots,sizeof(slots));
+    p.asyncReq=nullptr;
+    if(p.pending==doneReq)p.pending=nullptr;
+    for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e)p.nextSlots[e]=~0u;
+    __atomic_store_n(&p.job.state,TbPlane::kAsyncIdle,__ATOMIC_RELEASE);
+    if(tbPlaneAsleep()) {
+        tbPlaneDrop();
+    } else if(rc<0) {
+        tbPlaneFault();
+    } else if(rc==0) {
+        p.active=false;
+        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+            p.pools[e].active=false;p.pools[e].shownSlot=~0u;p.pools[e].req={};
+        }
+    } else {
+        tbPublishLatchedMulti(reqs,slots,doneReq);
+    }
+    if(doneReq) {
+        transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,doneReq,0);
+        finishTransfer(doneReq,false,mach_absolute_time());
+        kickOnce();
+    }
+}
 void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     auto &p=tbPlane();if(p.pending!=r || p.owner!=this)return;
     p.pending=nullptr;
     if(tbPlaneAsleep()){tbPlaneDrop();return;}
     if(p.multiLayer) {
         if(p.remove || !p.advertised){tbPlaneDrop(false,true);return;}
-        if(!baldur_dpu_layers_present(p.nextReqs,BALDUR_DPU_MAX_EXTRA_LAYERS)){tbPlaneFault();return;}
-        bool anyActive=false;
-        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
-            auto &pool=p.pools[e];
-            if(p.nextReqs[e].width && p.nextReqs[e].height && p.nextReqs[e].iova) {
-                pool.active=true;
-                pool.req=p.nextReqs[e];
-                if(p.nextSlots[e]!=~0u) {
-                    pool.shownSlot=p.nextSlots[e];
-                    pool.nextSlot=(p.nextSlots[e]+1u)%BALDUR_DPU_INT_SLOTS_PER_LAYER;
-                }
-                anyActive=true;
-            } else {
-                pool.active=false;
-                pool.shownSlot=~0u;
-                pool.req={};
-            }
-            p.nextSlots[e]=~0u;
-        }
-        p.active=anyActive;
-        p.multiSubmits++;
-        const bool onlyExtra=tbPlaneOnlyExtra(tbPlaneWord(r,kRequestMasks));
-        if(onlyExtra)p.multiOnlyExtra++;
-        if(p.multiSubmits<=3u || !(p.multiSubmits%240u) || (onlyExtra && p.multiOnlyExtra==1u)) {
-            tbPlaneReport(onlyExtra?"extra-only":"surface");
-        }
+        const int rc=baldur_dpu_layers_try_present(p.nextReqs,BALDUR_DPU_MAX_EXTRA_LAYERS);
+        if(rc<0){tbPlaneFault();return;}
+        if(rc==0){tbPlaneDrop(false,true);return;}
+        tbPublishLatchedMulti(p.nextReqs,p.nextSlots,r);
+        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e)p.nextSlots[e]=~0u;
         return;
     }
     if(p.remove || (!p.testNext && !p.advertised)){tbPlaneDrop(false,true);return;}
@@ -725,6 +859,10 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
     if(!owner)return false;
     const auto mask=tbPlaneWord(r,kRequestMasks);
     if(p.multiLayer) {
+        if(p.asyncReq) {
+            transferred=true;
+            return true;
+        }
         if(tbPlaneBgOnly(mask,tbPlaneWord(r,kRequestMasks+4),tbPlaneWord(r,kRequestMasks+8))) {
             transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
             finishTransfer(r,false,mach_absolute_time());return true;
@@ -738,7 +876,9 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
             for(unsigned i=1u;i<4u;++i) {
                 if((mask&(1u<<i)) && tbPlaneSurfaceAt(r,i)){anyUpdatedSurf=true;break;}
             }
-            if(anyUpdatedSurf && !gpuWrote(r)){transferred=true;return true;}
+            const bool cursorOnlyReady=p.cursorFence && (mask&0xfu)==2u && anyUpdatedSurf &&
+                tbCursorSourceReady(r,tbPlaneSurfaceAt(r,1u),this);
+            if(anyUpdatedSurf && !cursorOnlyReady && !gpuWrote(r)){transferred=true;return true;}
             bool anyDesired=false,anyChanged=false,copyFail=false;
             for(unsigned i=1u;i<4u;++i) {
                 const unsigned e=i-1u;
@@ -764,6 +904,19 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
             }
         }
         if(tbPlaneOnlyExtra(mask)) {
+            if(p.asyncCursor && p.pending==r &&
+               __atomic_load_n(&p.job.state,__ATOMIC_ACQUIRE)==TbPlane::kAsyncIdle) {
+                p.asyncReq=r;
+                p.job.epoch=baldur_dpu_panel_epoch();
+                p.job.remove=p.remove || !p.advertised;
+                p.job.rc=0;
+                memcpy(p.job.reqs,p.nextReqs,sizeof(p.job.reqs));
+                memcpy(p.job.slots,p.nextSlots,sizeof(p.job.slots));
+                __atomic_store_n(&p.job.state,TbPlane::kAsyncQueued,__ATOMIC_RELEASE);
+                p.asyncRun->interruptOccurred(nullptr,nullptr,0);
+                transferred=true;
+                return true;
+            }
             transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
             finishTransfer(r,false,mach_absolute_time());return true;
         }

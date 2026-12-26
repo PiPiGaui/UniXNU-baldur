@@ -809,6 +809,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" bool baldur_dpu_faulted(void);\n'
          'extern "C" uint32_t baldur_dpu_vig0_addr(void);\n'
          'extern "C" uint32_t baldur_dpu_panel_iova(void);\n'
+         'extern "C" uint32_t baldur_dpu_panel_epoch(void);\n'
          'extern "C" uint32_t baldur_dpu_panel_stride(void);\n'
          '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
          'extern "C" bool baldur_touch_keyboard_visible(void);\n'
@@ -1290,9 +1291,10 @@ def add_landscape_mode(text):
         text = text.replace(before, after, 1)
 
     board_hook('#include "GopDisplayLayout.h"\n',
-               '#include "GopDisplayLayout.h"\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <kern/task.h>\n'
+               '#include "GopDisplayLayout.h"\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <IOKit/IOInterruptEventSource.h>\n#include <kern/task.h>\n'
                '#include "../BaldurDpuDisplay/BaldurDpuDisplay.h"\n'
-               '#include "../BaldurDpuDisplay/BaldurDpuProto.h"\nextern "C" unsigned baldur_overlay_take_test(void);\nextern "C" void baldur_pacing_set_irq(bool);\n')
+               '#include "../BaldurDpuDisplay/BaldurDpuProto.h"\nextern "C" unsigned baldur_overlay_take_test(void);\nextern "C" void baldur_pacing_set_irq(bool);\n'
+               'extern "C" int baldur_a840_frame_fence(const uint32_t *, unsigned, uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));\n')
     board_hook('void sheng_display_standby_wait_awake(void)', 'bool sheng_display_standby_wait_awake(void)')
     board_hook('        publishOneLayer();\n', '')
     a = text.index('        return true;\n    }\n    // CoreAnimation reads how many layers')

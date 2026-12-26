@@ -29,6 +29,7 @@ extern uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
 extern uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
 extern uint32_t baldur_edge_active_mode __attribute__((weak_import));
 extern void baldur_edge_apply_mode(uint32_t mode) __attribute__((weak_import));
+extern uint64_t baldur_edge_df_until __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
 bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
                                uint32_t valid[2], int32_t *dc, uint32_t *tier);
@@ -86,6 +87,7 @@ struct BaldurCpuFreqState {
 	GovernorWindow      window;
 	bool                wasAsleep;
 	uint8_t             lastEffPowerMode;
+	uint32_t            dfMask;
 	int32_t             probeRc;
 	int32_t             lastScmiSt;
 	uint32_t            protoVer;
@@ -300,6 +302,8 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		if (PE_parse_boot_argn("baldur-sched-profile", &schedProfBoot, sizeof(schedProfBoot))) {
 			baldur_sched_profile_set(schedProfBoot);
 		}
+		gCf.dfMask = 3U;
+		(void)PE_parse_boot_argn("baldur-edge-df", &gCf.dfMask, sizeof(gCf.dfMask));
 		uint32_t battSmallCapBoot = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
 		if (PE_parse_boot_argn("baldur-batt-small-cap", &battSmallCapBoot, sizeof(battSmallCapBoot))) {
 			baldur_batt_small_cap_pct_set(battSmallCapBoot);
@@ -493,6 +497,22 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	gCf.gov.tier1_c = (uint8_t)(baldur_thermal_settings() & 0xffU);
 	wuji_cpufreq_gov_step_ex(&gCf.gov, gCf.domains, gCf.numDomains, now,
 	                         touchEv, gpuSub, maxTemp, tflags, gCf.busy, want);
+	if (&baldur_edge_df_until) {
+		const auto &v = gCf.gov;
+		const bool input = v.last_touch_ev != 0U && now <= v.touch_hold_until_ms;
+		const bool render = v.gpu_rate_hz >= 85U && now <= v.gpu_hold_until_ms;
+		const bool busy = v.last_busy_pm[0] >= 250U || v.last_busy_pm[1] >= 250U;
+		const bool known = reqProf != WUJI_SCHED_PROFILE_AUTO || extState >= 0;
+		const bool ac = effMode == 1U && ((gCf.dfMask & 1U) != 0U);
+		const bool batt = effMode == 2U && ((gCf.dfMask & 2U) != 0U) &&
+		    v.mode == 3U && busy && (input || render);
+		uint64_t dl = 0ULL;
+		if (!asleep && v.mode != 0U && known && (ac || batt)) {
+			clock_interval_to_deadline(96U, NSEC_PER_MSEC, &dl);
+			dl = (dl & ~3ULL) | effMode;
+		}
+		__atomic_store_n(&baldur_edge_df_until, dl, __ATOMIC_RELEASE);
+	}
 	const uint32_t thermal = (uint16_t)maxTemp | ((uint32_t)gCf.gov.therm_tier << 16);
 	__atomic_store_n(&gCpuThermalSample, thermal, __ATOMIC_RELEASE);
 	/* Weight the readbacks by time so the 8 ms polls do not double the

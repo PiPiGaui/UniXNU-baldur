@@ -40,6 +40,23 @@ extern "C" {
  *   [1]     mask: bit0=menu/home, bit1=power, bit2=vol_up, bit3=vol_down */
 #define BALDUR_HID_BTN_RPT_LEN 2u
 
+/* Virtual Keyboard (no Report ID, 8 bytes: modifiers, reserved, 6x Page 0x07 usages)
+ * and Virtual Media Keys (no Report ID, 2 bytes: 16-bit LE Page 0x0C usage). */
+#define BALDUR_HID_KBD_RPT_LEN   8u
+#define BALDUR_HID_MEDIA_RPT_LEN 2u
+
+struct baldur_touch_tap {
+    uint64_t seq;
+    uint64_t gen;
+    uint64_t down_ms;
+    uint64_t up_ms;
+    uint32_t x_q32;
+    uint32_t y_q32;
+    uint16_t contact_id;
+    uint16_t flags;
+    uint32_t reserved;
+};
+
 #define BALDUR_BTN_MENU      (1u << 0)
 #define BALDUR_BTN_POWER     (1u << 1)
 #define BALDUR_BTN_VOL_UP    (1u << 2)
@@ -96,6 +113,12 @@ int  baldur_hid_publish_touch_ex(const struct baldur_touch_frame *frame, uint64_
                                  bool dedup_enabled, bool *did_send, bool *changed);
 int  baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs);
 int  baldur_hid_publish_buttons(uint32_t mask);
+int  baldur_hid_publish_key_report(uint8_t modifiers, uint8_t usage);
+int  baldur_hid_publish_media_report(uint16_t usage);
+void baldur_hid_release_all_keys(void);
+void baldur_hid_get_last_tap(struct baldur_touch_tap *out);
+void baldur_hid_bump_tap_gen(void);
+uint64_t baldur_touch_get_last_finger_ms(void);
 void baldur_hid_notify_lid(bool closed);
 void baldur_hid_tickle_user_activity(const char *reason);
 

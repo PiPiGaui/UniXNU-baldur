@@ -60,6 +60,7 @@ typedef struct {
 
 typedef struct {
 	uint32_t max[3], valid, bad;
+	uint32_t qos_raw[4];
 } MlVotes;
 
 extern const MlMon ml_mon[11];

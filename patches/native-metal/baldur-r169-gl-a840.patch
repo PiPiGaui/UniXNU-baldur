@@ -1,0 +1,179 @@
+﻿--- a/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-26 16:49:56
++++ b/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-27 01:20:08
+@@ -1755,7 +1755,18 @@
+         if (st != NM_EMIT_OK) return st;
+         st = emit_event_write7(writer, CCU_INVALIDATE_DEPTH);
+         if (st != NM_EMIT_OK) return st;
+-        if (writer.is_a750()) {
++        static const int a840_entry_sync = []() -> int {
++            const char *v = std::getenv("NM_A840_GMEM_ENTRY_SYNC");
++            if (!v) return 1;
++            if (std::strcmp(v, "0") == 0) return 0;
++            if (std::strcmp(v, "2") == 0) return 2;
++            return 1;
++        }();
++        if (writer.is_a8xx() && a840_entry_sync == 2) {
++            st = writer.emit_a740_safe_uche_invalidate();
++            if (st != NM_EMIT_OK) return st;
++        }
++        if (writer.is_a750() || (writer.is_a8xx() && a840_entry_sync != 0)) {
+             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+             if (st != NM_EMIT_OK) return st;
+         }
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-26 01:23:58
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-27 01:20:08
+@@ -1679,6 +1679,12 @@
+             st = emit_ccu_ev(CCU_CLEAN_COLOR);
+             if (st != NM_EMIT_OK) return st;
+             st = emit_ccu_ev(CCU_CLEAN_DEPTH);
++            if (st != NM_EMIT_OK) return st;
++            st = emit_ccu_ev(CCU_RESOLVE_CLEAN);
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+             if (st != NM_EMIT_OK) return st;
+             st = emit_ccu_ev(CCU_INVALIDATE_COLOR);
+             if (st != NM_EMIT_OK) return st;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 23:25:54
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-27 01:25:09
+@@ -3380,7 +3380,11 @@
+                 active = 0;
+             }
+         }
+-        if (active >= 30 && active <= 144)
++        static const bool allow165 = []() -> bool {
++            const char *v = getenv("BALDUR_DISABLE_CA165");
++            return !(v && v[0] == '1');
++        }();
++        if (active >= 30 && (active <= 144 || (allow165 && active == 165)))
+             gNmCaPanelHz.store(active, std::memory_order_relaxed);
+     }
+     return gNmCaPanelHz.load(std::memory_order_relaxed);
+@@ -4359,6 +4363,7 @@
+     io_service_t _acceleratorPort;
+     NMV2Lock _glSurfaceLock;
+     io_connect_t _glSurfaceConnect;
++    std::atomic<uint64_t> _r169LastGlFence;
+     // M2.8: the GPU scanout hand-off (fb-gpu=1). The serving thread and its connect
+     // are that thread's alone; the counters are read by the boot page.
+     io_connect_t _gopConnect;
+@@ -11229,6 +11234,17 @@
+ }
+ - (int)signalSharedEvent:(id)sharedEvent value:(uint64_t)value operation:(uint64_t)operation {
+     (void)operation;
++    static const bool syncGlEvent = []() -> bool {
++        const char *e = getenv("BALDUR_R169_GL_EVENT_SYNC");
++        return !(e && e[0] == '0');
++    }();
++    if (syncGlEvent && _st && _st->_dev && nm_v2_is_a840_chip(_st->_devInfo.chip_id) &&
++        !nm_v2_is_window_server_proc()) {
++        const uint64_t f = _st->_r169LastGlFence.load(std::memory_order_acquire);
++        if (f != 0ULL) {
++            (void)nm_v2_wait_fence(_st->_dev, f, 50000000ULL);
++        }
++    }
+     if (sharedEvent && [sharedEvent respondsToSelector:@selector(setSignaledValue:)]) {
+         [(id<MTLSharedEvent>)sharedEvent setSignaledValue:value];
+     }
+@@ -13524,6 +13540,9 @@
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
++    uint64_t _r169F[2];
++    uint64_t _r169Miss;
++    uint32_t _r169Next;
+     NSUInteger _maxCommandBufferCount;
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+@@ -28264,6 +28283,41 @@
+     auto remainingWaitNs = [sharedWaitDeadlineNs]() -> uint64_t {
+         const uint64_t now = nm_v2_uptime_ns();
+         return (now < sharedWaitDeadlineNs) ? (sharedWaitDeadlineNs - now) : 1ULL;
++    };
++    static const bool r169GlPace = []() -> bool {
++        const char *e = getenv("BALDUR_R169_GL_DEPTH2");
++        return !(e && e[0] == '0');
++    }();
++    NMV2CommandQueue *r169Q = _queue;
++    const bool r169IsGlQ = r169Q && (r169Q->_isOpenGLQueue || r169Q->_openGLModeEnabled);
++    const bool r169PaceActive = r169GlPace && r169IsGlQ &&
++        st && st->_dev && nm_v2_is_a840_chip(nm_v2_state_chip_id(st)) &&
++        !nm_v2_is_window_server_proc();
++    auto r169Admit = [&]() -> bool {
++        if (!r169PaceActive) return true;
++        const uint64_t oldF = r169Q->_r169F[r169Q->_r169Next];
++        if (!oldF) return true;
++        const int32_t wrc = nm_v2_wait_fence(st->_dev, oldF,
++            std::min<uint64_t>(remainingWaitNs(), 16000000ULL));
++        if (wrc == NM_V2_OK) return true;
++        if (wrc == NM_V2_ERR_TIMEOUT) { ++r169Q->_r169Miss; return true; }
++        r169Q->_r169F[0] = r169Q->_r169F[1] = 0ULL;
++        commitRc = wrc;
++        hasExistingError = YES;
++        NMV2_LOCK(self) {
++            if (!_error) _error = nm_make_error(wrc, @"R169 GL pacing fence failed");
++        }
++        return false;
++    };
++    auto r169Note = [&](uint64_t f) {
++        if (!f || !st) return;
++        if (r169PaceActive) {
++            r169Q->_r169F[r169Q->_r169Next] = f;
++            r169Q->_r169Next ^= 1u;
++        }
++        if (r169IsGlQ && !nm_v2_is_window_server_proc()) {
++            st->_r169LastGlFence.store(f, std::memory_order_release);
++        }
+     };
+ 
+     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
+@@ -28329,12 +28383,18 @@
+                             break;
+                         }
+                     }
++                    if (!r169Admit()) {
++                        if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
++                        if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
++                        break;
++                    }
+                     uint64_t segFence = 0;
+                     BOOL segPreFault = NO;
+                     const int32_t crc = [st _commitBatchWithDirectLease:segLeaseId
+                                                                   batch:seg->_batch
+                                                                outFence:&segFence
+                                                              outFaulted:&segPreFault];
++                    if (!segPreFault && crc == NM_V2_OK) r169Note(segFence);
+                     if (segPreFault) {
+                         if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
+                         if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
+@@ -28650,11 +28710,25 @@
+             }
+             _committingTailBatch = YES;
+         }
++        if (!r169Admit()) {
++            if (tailDirectLeaseId != 0ULL) {
++                [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
++                tailDirectLeaseId = 0ULL;
++            }
++            if (tailReservationsHeld) {
++                [st _releaseShadowReservationsForEntries:mergedTailShadowSyncs];
++                tailReservationsHeld = NO;
++            }
++            hasExistingError = YES;
++        }
+         BOOL tailPreFault = NO;
+-        commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
+-                                             batch:_batch
+-                                          outFence:&submittedFence
+-                                        outFaulted:&tailPreFault];
++        if (!hasExistingError) {
++            commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
++                                                 batch:_batch
++                                              outFence:&submittedFence
++                                            outFaulted:&tailPreFault];
++            if (!tailPreFault && commitRc == NM_V2_OK) r169Note(submittedFence);
++        }
+         if (tailPreFault) {
+             if (tailDirectLeaseId != 0ULL) {
+                 [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];

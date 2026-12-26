@@ -96,7 +96,8 @@ struct WujiAudioState {
 	uint32_t bootMode;     /* 0=off, 1=probe only, 2=full */
 	uint64_t dmaPa;        /* default 0xD0000000 */
 	uint16_t streamBits;   /* 16 or 24 */
-	uint8_t  initVolPct;   /* default 88% (-12.5 dB; safely below -6 dB hardware cap) */
+	uint8_t  initVolPct;   /* default 82% (-15.875 dB; safely below -6 dB hardware cap) */
+	bool     loudnessCurve;/* R169b: recover +2.25 dB mid-volume double-attenuation (baldur-audio-curve=0 rollback) */
 	uint32_t apmSrcPort;   /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
 	uint32_t prmSrcPort;   /* default WUJI_GPR_PORT_PRM (2); overridable via audio-gpr-port */
 	uint32_t dataSrcPort;  /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
@@ -716,7 +717,7 @@ frames_now(const WujiAudioState *st)
 }
 
 static uint8_t
-hal_gain_q24_to_hw_pct(uint32_t gain_q24, uint8_t max_pct)
+hal_gain_q24_to_hw_pct(uint32_t gain_q24, uint8_t max_pct, bool louder)
 {
 	if (gain_q24 == 0U || max_pct == 0U) {
 		return 0U;
@@ -725,11 +726,13 @@ hal_gain_q24_to_hw_pct(uint32_t gain_q24, uint8_t max_pct)
 		return max_pct;
 	}
 	/* ShengAudioPlugIn already applies macOS's perceptual dB volume curve to PCM
-	 * in gOut. Keep hardware attenuation gentle (-2 pct per 6 dB octave, clamped
-	 * at max_pct / 2) so mid-volume playback never double-attenuates to -60 dB. */
+	 * in gOut. With louder=true (R169b default), keep PA at max_pct for the top
+	 * 2 octaves (-12 dB) so normal 50-100% listening does not double-attenuate. */
 	const uint32_t bit = 31U - (uint32_t)__builtin_clz(gain_q24);
 	const uint32_t octaves_down = (bit < 24U) ? (24U - bit) : 0U;
-	const uint32_t drop = octaves_down * 2U;
+	const uint32_t drop = louder
+	    ? ((octaves_down > 2U) ? ((octaves_down - 2U) * 2U) : 0U)
+	    : (octaves_down * 2U);
 	const uint32_t floor_pct = (max_pct > 1U) ? ((uint32_t)max_pct / 2U) : 1U;
 	if (drop >= (uint32_t)max_pct || ((uint32_t)max_pct - drop) < floor_pct) {
 		return (uint8_t)floor_pct;
@@ -745,40 +748,19 @@ sync_hal_volume_mute(WujiAudioState *st)
 	}
 	const uint32_t ctlState = __atomic_load_n(&st->ctl->state, __ATOMIC_ACQUIRE);
 	const uint32_t volQ24   = __atomic_load_n(&st->ctl->volume_gain_q24, __ATOMIC_ACQUIRE);
-	const bool     wantMute = ((ctlState & kShengAudioOutputMuted) != 0U) || (volQ24 == 0U);
-
-	if (!st->halVolSyncInit) {
-		st->lastHalVolQ24  = volQ24;
-		st->lastHalMuted   = wantMute;
-		st->lastHwVolPct   = st->initVolPct;
-		st->halVolSyncInit = true;
-		if (wantMute) {
-			(void)wuji_aw88480_drv_set_mute(true);
-		}
+	const uint8_t  targetPct = ((ctlState & kShengAudioOutputMuted) != 0U) ? 0U :
+	    hal_gain_q24_to_hw_pct(volQ24, st->initVolPct, st->loudnessCurve);
+	if (st->halVolSyncInit && targetPct == st->lastHwVolPct) {
 		return;
 	}
-
-	if (wantMute) {
-		if (!st->lastHalMuted) {
-			st->lastHalMuted = true;
-			(void)wuji_aw88480_drv_set_mute(true);
-		}
-		st->lastHalVolQ24 = volQ24;
+	if (wuji_aw88480_drv_set_volume(targetPct) != 0) {
+		st->halVolSyncInit = false;
 		return;
 	}
-
-	if (volQ24 != st->lastHalVolQ24) {
-		st->lastHalVolQ24 = volQ24;
-		const uint8_t targetPct = hal_gain_q24_to_hw_pct(volQ24, st->initVolPct);
-		if (targetPct != st->lastHwVolPct) {
-			st->lastHwVolPct = targetPct;
-			(void)wuji_aw88480_drv_set_volume(targetPct);
-		}
-	}
-	if (st->lastHalMuted) {
-		st->lastHalMuted = false;
-		(void)wuji_aw88480_drv_set_mute(false);
-	}
+	st->lastHwVolPct   = targetPct;
+	st->lastHalMuted   = (targetPct == 0U);
+	st->lastHalVolQ24  = volQ24;
+	st->halVolSyncInit = true;
 }
 
 /* --- AudioReach Graph Bring-Up, Period Streaming & AW88480 Ordering --- */
@@ -1542,9 +1524,12 @@ audio_worker_thread(void *arg, wait_result_t)
 			continue;
 		}
 
-		/* Active serving loop */
+		/* Active serving loop: sample wakeSeq before control processing, drain RX
+		 * non-blocking, then sleep only when idle so StartOutput/volume never stall 100 ms. */
+		const uint32_t wakeSeq = __atomic_load_n(&st->wakeSeq, __ATOMIC_ACQUIRE);
 		struct wuji_ar_answer a;
-		if (pop_rx_answer(st, &a, (st->running || st->micRunning) ? 20U : 100U)) {
+		const bool gotRx = pop_rx_answer(st, &a, 0U);
+		if (gotRx) {
 			handle_async_answer(st, a);
 		}
 
@@ -1639,6 +1624,9 @@ audio_worker_thread(void *arg, wait_result_t)
 				              (unsigned)ls, (unsigned)rs);
 				stop_output_path(st);
 			}
+		}
+		if (!gotRx) {
+			wait_worker_ms(st, wakeSeq, (st->running || st->micRunning) ? 20U : 100U);
 		}
 	}
 }
@@ -1846,6 +1834,9 @@ wuji_audio_start(void)
 	if (PE_parse_boot_argn("wuji-audio-vol", &volArg, sizeof(volArg))) {
 		st->initVolPct = (volArg > 100U) ? 100U : (uint8_t)volArg;
 	}
+	uint32_t curveArg = 1U;
+	(void)PE_parse_boot_argn("baldur-audio-curve", &curveArg, sizeof(curveArg));
+	st->loudnessCurve = (curveArg != 0U);
 	uint32_t bitsArg = 0U;
 	if (PE_parse_boot_argn("wuji-audio-bits", &bitsArg, sizeof(bitsArg)) &&
 	    (bitsArg == 16U || bitsArg == 24U)) {

@@ -86,6 +86,7 @@ struct wuji_scmi_domain {
 	uint32_t use_lidx;        /* 0=write opp_perf[i], 1=write opp_lidx[i] (ClockDxe index fallback) */
 	uint32_t sustained_freq_khz;
 	uint32_t sustained_perf;
+	uint32_t rate_limit_us;
 	uint32_t opp_count;
 	uint32_t opp_perf[WUJI_SCMI_MAX_OPPS];
 	uint32_t opp_lidx[WUJI_SCMI_MAX_OPPS];
@@ -169,7 +170,7 @@ int wuji_limits_capture(const struct wuji_scmi_transport *tr,
  * critical=125 C, HW TSENS reset=130 C). Default 110/115/120 C keeps silicon
  * strictly below 125 C critical while unlocking full burst headroom. */
 #define WUJI_THERM_TIER1_MIN_C        55U
-#define WUJI_THERM_TIER1_MAX_C        120U
+#define WUJI_THERM_TIER1_MAX_C        114U
 #define WUJI_THERM_TIER1_ENTER_DC     1100 /* default 110 C, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
 #define WUJI_THERM_TIER1_CLEAR_DC     1070 /* default clear point (-3 C) */
 #define WUJI_THERM_TIER2_ENTER_DC     1150 /* default >= 115.0 C -> cap 55% d0 / 42% d1 */

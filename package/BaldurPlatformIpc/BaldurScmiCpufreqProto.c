@@ -249,6 +249,7 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 		if (last_scmi_status_out) *last_scmi_status_out = (int32_t)rx[0];
 		if ((int32_t)rx[0] != 0) return -21;
 		dom->domain_attrs       = rx[1];
+		dom->rate_limit_us      = rx[2] & 0xFFFFFU;
 		dom->level_indexing     = is_v4 ? ((rx[1] >> 25) & 1U) : 0U;
 		dom->sustained_freq_khz = rx[3];
 		dom->sustained_perf     = rx[4];
@@ -265,6 +266,7 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 
 		/* 4. PERF_DESCRIBE_LEVELS (0x04): paginate until remaining == 0 */
 		uint32_t level_idx = 0U;
+		bool complete = false;
 		for (uint32_t iter = 0U; iter < 64U && dom->opp_count < WUJI_SCMI_MAX_OPPS; iter++) {
 			uint32_t tx2[2] = { d, level_idx };
 			hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_DESCRIBE_LEVELS, WUJI_SCMI_PROTO_PERF, (uint16_t)(30U + d * 16U + iter));
@@ -275,7 +277,8 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 			uint32_t rem_cnt = (rx[1] >> 16) & 0xFFFFU;
 			if (ret_cnt == 0U) break;
 			uint32_t avail_words = (rx_n > 2U) ? (rx_n - 2U) : 0U;
-			uint32_t stride = (is_v4 && avail_words >= ret_cnt * 5U) ? 5U : 3U;
+			uint32_t stride = is_v4 ? 5U : 3U;
+			if (ret_cnt > avail_words / stride || ret_cnt > WUJI_SCMI_MAX_OPPS - dom->opp_count) break;
 			for (uint32_t k = 0U; k < ret_cnt && dom->opp_count < WUJI_SCMI_MAX_OPPS; k++) {
 				if (2U + k * stride + stride > rx_n) break;
 				uint32_t perf_val = rx[2U + k * stride + 0U];
@@ -298,8 +301,9 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 				dom->opp_count++;
 			}
 			level_idx += ret_cnt;
-			if (rem_cnt == 0U) break;
+			if (rem_cnt == 0U) { complete = true; break; }
 		}
+		if (!complete || dom->opp_count == 0U) return -22;
 
 		/* Ensure OPPs are sorted ascending by MHz (or perf_level if MHz equal) */
 		for (uint32_t a = 0U; a < dom->opp_count; a++) {

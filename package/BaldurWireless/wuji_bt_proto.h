@@ -299,6 +299,7 @@ struct wuji_bt_tx_filter {
 	uint32_t cmds_seen;
 	uint32_t le_mask_widens;
 	uint32_t coex_clamps;
+	uint8_t  mask_policy; /* 0=legacy widen, 1=passthrough, 2=only ext-adv bit12 (default R169b) */
 };
 
 struct wuji_bt_links {
