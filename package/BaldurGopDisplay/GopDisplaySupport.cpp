@@ -861,7 +861,7 @@ struct GopTiming {
     struct Drag {
         GopDuration client, pre, ahead, own, post;
         unsigned slow, cold, lowBW, bw11, peak, unknown, coldSlow, lowSlow;
-    } drag[3];
+    } drag[4];
     unsigned rejected, idle;
     void record(const BaldurPanelTimes &p, uint64_t end, uint64_t last) {
         if (!p.ordered(end)) { ++rejected; return; }
@@ -881,7 +881,7 @@ struct GopTiming {
         uint64_t parts[4] = {};
         const int q = baldur_a840_drag_sample ?
             baldur_a840_drag_sample(p.offer, p.callback, &vote, parts) : -1;
-        if (q >= 0 && q < 3) {
+        if (q >= 0 && q < 4) {
             auto &d = drag[q];
             d.client.add(p.callback - p.offer);
             const bool slow = GopDuration::us(p.callback - p.offer) >= 2000;
@@ -2079,7 +2079,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
         printf("BALDUR GopDisplay: arrival count:avg/max_us overlap=%u:%llu/%llu next=%u:%llu/%llu idle=%u\n",
                t.overlap.count, t.overlap.avgUs(), t.overlap.maxUs(),
                t.next.count, t.next.avgUs(), t.next.maxUs(), t.idle);
-        for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned i = 0; i < 4; ++i) {
             const auto &d = t.drag[i];
             if (d.client.count)
                 printf("BALDUR drag class=%u n=%u ge2ms=%u lt826_n_slow=%u/%u ltBW9_n_slow=%u/%u bw11=%u peak1200=%u unknown=%u "

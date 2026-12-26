@@ -86,6 +86,7 @@ extern "C" {
 #define BALDUR_HFI_PROP_AV1_FILM_GRAIN    0x03000180U
 #define BALDUR_HFI_PROP_AV1_SUPER_BLOCK   0x03000181U
 #define BALDUR_HFI_PROP_OPB_ENABLE        0x03000184U
+#define BALDUR_HFI_PROP_AV1_DRAP_CONFIG   0x03000189U
 #define BALDUR_HFI_PROP_COMV_BUF_COUNT    0x03000193U
 #define BALDUR_HFI_PROP_END               0x03FFFFFFU
 
@@ -96,9 +97,14 @@ extern "C" {
 #define BALDUR_HFI_SYS_ERROR_WD_TIMEOUT   0x05000001U
 #define BALDUR_HFI_SYS_ERR_END            0x05FFFFFFU
 #define BALDUR_HFI_INFO_BEGIN             0x06000000U
+#define BALDUR_HFI_INFO_DATA_CORRUPT      0x06000002U
+#define BALDUR_HFI_INFO_BUFFER_OVERFLOW   0x06000004U
 #define BALDUR_HFI_INFO_DRAIN_LAST        0x06000006U
 #define BALDUR_HFI_INFO_PSC_LAST          0x06000007U
 #define BALDUR_HFI_INFO_END               0x06FFFFFFU
+
+/* Picture type bits */
+#define BALDUR_HFI_PICTURE_NOSHOW         0x00000040U
 
 /* Subscribe Modes */
 #define BALDUR_HFI_MODE_PSC               0x00000001U
@@ -115,6 +121,7 @@ extern "C" {
 /* Buffer types */
 #define BALDUR_HFI_BUF_BITSTREAM          1U
 #define BALDUR_HFI_BUF_RAW                2U
+#define BALDUR_HFI_BUF_PARTIAL_DATA       5U
 #define BALDUR_HFI_BUF_DPB                6U
 #define BALDUR_HFI_BUF_BIN                7U
 #define BALDUR_HFI_BUF_LINE               8U
@@ -181,6 +188,14 @@ struct baldur_iris_hfi_buffer {
 	uint32_t reserved[5];
 };
 
+/* Message-scoped frame metadata pre-scanned across all packets of one HFI message. */
+struct baldur_hfi_frame_info {
+	uint32_t picture;
+	bool     no_output;
+	bool     corrupt;
+	bool     overflow;
+};
+
 typedef void (*baldur_iris_hfi_session_cb_t)(void *ctx,
                                              uint32_t session_id,
                                              uint32_t type,
@@ -188,7 +203,8 @@ typedef void (*baldur_iris_hfi_session_cb_t)(void *ctx,
                                              uint32_t port,
                                              uint32_t payload_info,
                                              const uint8_t *payload,
-                                             uint32_t payload_bytes);
+                                             uint32_t payload_bytes,
+                                             const struct baldur_hfi_frame_info *info);
 
 typedef void (*baldur_iris_hfi_dbg_cb_t)(void *ctx, uint32_t level, const char *msg);
 

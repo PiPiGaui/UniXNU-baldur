@@ -8,13 +8,169 @@
 
 #include <string.h>
 
-enum {
-	INT_PERSIST  = 0,
-	INT_BIN      = 1,
-	INT_LINE     = 2,
-	INT_COMV     = 3,
-	INT_NON_COMV = 4,
-};
+bool baldur_iris_list(const struct baldur_iris_dec_buf_plan *p,
+                      struct baldur_iris_int_list *list)
+{
+	if (!p || !list || !p->persist_bytes || !p->bin_bytes || !p->line_bytes)
+		return false;
+
+	const struct baldur_iris_int_desc items[] = {
+		{ BALDUR_HFI_BUF_PERSIST,      BALDUR_HFI_PORT_NONE,      p->persist_bytes },
+		{ BALDUR_HFI_BUF_BIN,          BALDUR_HFI_PORT_BITSTREAM, p->bin_bytes },
+		{ BALDUR_HFI_BUF_COMV,         BALDUR_HFI_PORT_BITSTREAM, p->comv_bytes },
+		{ BALDUR_HFI_BUF_NON_COMV,     BALDUR_HFI_PORT_BITSTREAM, p->non_comv_bytes },
+		{ BALDUR_HFI_BUF_LINE,         BALDUR_HFI_PORT_BITSTREAM, p->line_bytes },
+		{ BALDUR_HFI_BUF_PARTIAL_DATA, BALDUR_HFI_PORT_BITSTREAM, p->partial_bytes },
+	};
+
+	list->count = 0U;
+	for (unsigned i = 0U; i < (unsigned)(sizeof(items) / sizeof(items[0])); ++i) {
+		if (!items[i].bytes) continue;
+		if (list->count == BALDUR_IRIS_INT_BUF_CNT) return false;
+		list->d[list->count++] = items[i];
+	}
+	return true;
+}
+
+bool baldur_av1_scan_obus(const uint8_t *p,
+                          uint32_t n,
+                          bool known,
+                          bool reduced,
+                          bool config,
+                          struct baldur_av1_scan *out)
+{
+	struct baldur_av1_scan r = {0};
+	uint32_t i = 0U;
+
+	if (!out || (!p && n)) return false;
+
+	r.known = known;
+	r.reduced = reduced;
+
+	while (i < n) {
+		const uint32_t begin = i;
+		const uint8_t h = p[i++];
+		const unsigned t = (h >> 3) & 15U;
+
+		if ((h & 0x81U) || t == 0U || (t >= 8U && t < 15U))
+			return false;
+
+		if (h & 4U) {
+			if (i == n || (p[i] & 0x1fU)) return false;
+			++i;
+		}
+
+		uint64_t len = n - i;
+		if (h & 2U) {
+			len = 0U;
+			for (unsigned j = 0U; ; ++j) {
+				if (j == 8U || i == n) return false;
+				const uint8_t b = p[i++];
+				len |= (uint64_t)(b & 127U) << (7U * j);
+				if (!(b & 128U)) break;
+			}
+		} else if (config) {
+			return false;
+		}
+
+		if (len > n - i) return false;
+		if (config && t != 1U && t != 5U && t != 15U) return false;
+
+		if (t == 2U) {
+			if (begin || len || !(h & 2U)) return false;
+			r.td = i;
+		} else if (t == 1U) {
+			if (r.frame || !len || (p[i] >> 5)) return false;
+			const bool red = (p[i] & 8U) != 0U;
+			if ((red && !(p[i] & 16U)) || (r.known && red != r.reduced))
+				return false;
+			r.seq = true;
+			r.known = true;
+			r.reduced = red;
+		} else if (t == 3U || t == 6U) {
+			if (!len || !r.known) return false;
+			const uint8_t b = p[i];
+			const bool existing = !r.reduced && (b & 128U);
+			if (existing && t == 6U) return false;
+			const bool show = r.reduced || existing || (b & 16U);
+			if (show && r.shown) return false;
+			if (!r.frame) {
+				r.key = r.reduced || (!existing && !(b & 96U) && show);
+			}
+			r.frame = true;
+			r.shown |= show;
+		} else if ((t == 4U || t == 7U) && (!r.frame || !len)) {
+			return false;
+		}
+
+		i += (uint32_t)len;
+	}
+
+	r.sync = r.seq && r.key;
+	*out = r;
+	return config || r.frame;
+}
+
+bool baldur_vp9_scan(const uint8_t *p,
+                     uint32_t n,
+                     unsigned profile,
+                     bool *sync,
+                     bool *hidden)
+{
+	if (!p || !n || !sync || !hidden || (profile != 0U && profile != 2U))
+		return false;
+
+	const uint8_t marker = p[n - 1U];
+	unsigned frames = 1U;
+	unsigned mag = 0U;
+	unsigned shown = 0U;
+	uint32_t end = n;
+	uint32_t idx = 0U;
+	uint32_t pos = 0U;
+
+	/* Per VP9 spec B.2.1: a superframe index is only present if BOTH the trailing
+	 * marker byte and the matching header marker byte at p[n - sf_bytes] match. */
+	if ((marker & 224U) == 192U) {
+		const unsigned sf_frames = (marker & 7U) + 1U;
+		const unsigned sf_mag = ((marker >> 3) & 3U) + 1U;
+		const uint32_t sf_bytes = 2U + sf_mag * sf_frames;
+		if (n > sf_bytes && p[n - sf_bytes] == marker) {
+			frames = sf_frames;
+			mag = sf_mag;
+			end = n - sf_bytes;
+			idx = end + 1U;
+		}
+	}
+
+	bool firstKey = false;
+	for (unsigned k = 0U; k < frames; ++k) {
+		uint32_t len = mag ? 0U : end;
+		for (unsigned j = 0U; j < mag; ++j)
+			len |= (uint32_t)p[idx++] << (8U * j);
+		if (!len || len > end - pos) return false;
+
+		const uint8_t b = p[pos];
+		const unsigned parsedProfile = ((b >> 5) & 1U) | ((b >> 3) & 2U);
+		if ((b >> 6) != 2U || parsedProfile != profile) return false;
+
+		const bool existing = (b & 8U) != 0U;
+		const bool key = !existing && !(b & 4U);
+		if (key && (len < 4U ||
+		            p[pos + 1U] != 0x49U ||
+		            p[pos + 2U] != 0x83U ||
+		            p[pos + 3U] != 0x42U))
+			return false;
+
+		if (!k) firstKey = key;
+		if (existing || (b & 2U)) ++shown;
+		pos += len;
+	}
+
+	if (pos != end || shown > 1U) return false;
+	*sync = firstKey;
+	*hidden = (shown == 0U);
+	return true;
+}
 
 struct session_ctx {
 	uint32_t session_id;
@@ -81,9 +237,11 @@ static void on_session_packet(void *raw_ctx,
                               uint32_t port,
                               uint32_t payload_info,
                               const uint8_t *payload,
-                              uint32_t payload_bytes)
+                              uint32_t payload_bytes,
+                              const struct baldur_hfi_frame_info *info)
 {
 	(void)payload_info;
+	(void)info;
 	struct session_ctx *s = (struct session_ctx *)raw_ctx;
 	if (!s) return;
 	if (type == BALDUR_HFI_CMD_OPEN) {
@@ -302,6 +460,8 @@ bool baldur_iris_session_decode_frame(struct baldur_iris_hfi_state *hfi,
 	s.fw_stride        = plan.raw.y_stride;
 	s.fw_scanlines     = plan.raw.y_scanlines;
 
+	struct baldur_iris_int_list active = {0};
+	struct baldur_iris_int_list retiring = {0};
 	struct baldur_iris_buf_mem int_bufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem old_int_bufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem bs_buf;
@@ -359,41 +519,30 @@ bool baldur_iris_session_decode_frame(struct baldur_iris_hfi_state *hfi,
 		goto cleanup;
 	}
 
-	/* Stage 3: Allocate & enqueue PERSIST (PORT_NONE) and input internal buffers
-	 * (BIN, COMV, NON_COMV, LINE on PORT_BITSTREAM) before START(BITSTREAM). */
-	const uint32_t int_sizes[BALDUR_IRIS_INT_BUF_CNT] = {
-		plan.persist_bytes, plan.bin_bytes, plan.line_bytes, plan.comv_bytes, plan.non_comv_bytes
-	};
-	const uint32_t int_types[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_BUF_PERSIST, BALDUR_HFI_BUF_BIN, BALDUR_HFI_BUF_LINE,
-		BALDUR_HFI_BUF_COMV, BALDUR_HFI_BUF_NON_COMV
-	};
-	const uint32_t int_ports[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_PORT_NONE, BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM,
-		BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM
-	};
-	for (uint32_t i = 0U; i < BALDUR_IRIS_INT_BUF_CNT; ++i) {
-		if (!ops->alloc_buf(ops->ctx, int_sizes[i], &int_bufs[i])) {
+	/* Stage 3: Allocate & enqueue codec-specific internal buffers before START(BITSTREAM). */
+	if (!baldur_iris_list(&plan, &active)) {
+		out->fail_stage = 13U;
+		goto cleanup;
+	}
+	for (uint32_t i = 0U; i < active.count; ++i) {
+		const struct baldur_iris_int_desc *d = &active.d[i];
+		if (!ops->alloc_buf(ops->ctx, d->bytes, &int_bufs[i])) {
 			out->fail_stage = 13U;
 			goto cleanup;
 		}
 		memset(int_bufs[i].va, 0, int_bufs[i].size);
 		if (ops->sync_for_device) ops->sync_for_device(ops->ctx, int_bufs[i].va, int_bufs[i].size);
-	}
-	if (!queue_internal_buf(hfi, session_id, int_types[INT_PERSIST], int_ports[INT_PERSIST],
-	                        &int_bufs[INT_PERSIST], false) ||
-	    !queue_internal_buf(hfi, session_id, int_types[INT_BIN], int_ports[INT_BIN],
-	                        &int_bufs[INT_BIN], false) ||
-	    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, session_id, BALDUR_HFI_PORT_BITSTREAM,
-	        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, plan.min_output_count) ||
-	    !queue_internal_buf(hfi, session_id, int_types[INT_COMV], int_ports[INT_COMV],
-	                        &int_bufs[INT_COMV], false) ||
-	    !queue_internal_buf(hfi, session_id, int_types[INT_NON_COMV], int_ports[INT_NON_COMV],
-	                        &int_bufs[INT_NON_COMV], false) ||
-	    !queue_internal_buf(hfi, session_id, int_types[INT_LINE], int_ports[INT_LINE],
-	                        &int_bufs[INT_LINE], false)) {
-		out->fail_stage = 15U;
-		goto cleanup;
+		if (d->type == BALDUR_HFI_BUF_COMV) {
+			if (!baldur_iris_hfi_enqueue_session_prop_u32(hfi, session_id, BALDUR_HFI_PORT_BITSTREAM,
+			        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, plan.comv_count)) {
+				out->fail_stage = 15U;
+				goto cleanup;
+			}
+		}
+		if (!queue_internal_buf(hfi, session_id, d->type, d->port, &int_bufs[i], false)) {
+			out->fail_stage = 15U;
+			goto cleanup;
+		}
 	}
 
 	/* Stage 4: Subscribe input PSC + properties, then START input (BITSTREAM) port ONLY. */
@@ -459,19 +608,16 @@ bool baldur_iris_session_decode_frame(struct baldur_iris_hfi_state *hfi,
 	 * PSC (release old BIN/COMV/NON_COMV/LINE and queue fresh ones with updated COMV count,
 	 * matching upstream iris_process_streamon_output), send STAGE/PIPE + RESUME, subscribe &
 	 * START RAW port, then queue DPB + RAW + DRAIN. */
-	uint32_t dpb_want = s.sub_min_out ? s.sub_min_out : 4U;
-	if (dpb_want > BALDUR_IRIS_MAX_OUT_BUFS) dpb_want = BALDUR_IRIS_MAX_OUT_BUFS;
-	uint32_t want_out = dpb_want;
-	if (want_out < 4U) want_out = 4U;
-	if (want_out > BALDUR_IRIS_MAX_OUT_BUFS) want_out = BALDUR_IRIS_MAX_OUT_BUFS;
-	if (!baldur_iris_vpu4x_plan_decode(codec, s.fw_width, s.fw_height, want_out, &plan)) {
+	uint32_t min_want = s.sub_min_out ? s.sub_min_out : 4U;
+	if (min_want > BALDUR_IRIS_MAX_OUT_BUFS) min_want = BALDUR_IRIS_MAX_OUT_BUFS;
+	if (!baldur_iris_vpu4x_plan_decode(codec, s.fw_width, s.fw_height, min_want, &plan)) {
 		out->fail_stage = 20U;
 		goto cleanup;
 	}
 	s.fw_stride    = plan.raw.y_stride;
 	s.fw_scanlines = plan.raw.y_scanlines;
-	dpb_buf_cnt    = dpb_want;
-	out_buf_cnt    = want_out;
+	dpb_buf_cnt    = plan.dpb_count;
+	out_buf_cnt    = plan.min_output_count;
 
 	for (uint32_t i = 0U; i < dpb_buf_cnt; ++i) {
 		if (!ops->alloc_buf(ops->ctx, plan.dpb_bytes, &dpb_bufs[i])) {
@@ -504,41 +650,52 @@ bool baldur_iris_session_decode_frame(struct baldur_iris_hfi_state *hfi,
 		goto cleanup;
 	}
 	if (s.psc_received) {
-		/* Reconfigure input internal buffers on PSC (keep old buffers mapped until cleanup). */
-		const uint32_t new_int_sizes[BALDUR_IRIS_INT_BUF_CNT] = {
-			plan.persist_bytes, plan.bin_bytes, plan.line_bytes, plan.comv_bytes, plan.non_comv_bytes
-		};
-		static const uint32_t kReconfOrder[4] = {
-			INT_BIN, INT_COMV, INT_NON_COMV, INT_LINE
-		};
-		for (uint32_t k = 0U; k < 4U; ++k) {
-			const uint32_t idx = kReconfOrder[k];
-			old_int_bufs[idx] = int_bufs[idx];
-			memset(&int_bufs[idx], 0, sizeof(int_bufs[idx]));
-			if (!queue_internal_buf(hfi, session_id, int_types[idx], int_ports[idx],
-			                        &old_int_bufs[idx], true)) {
-				out->fail_stage = 21U;
-				goto cleanup;
-			}
-			if (!ops->alloc_buf(ops->ctx, new_int_sizes[idx], &int_bufs[idx])) {
-				out->fail_stage = 21U;
-				goto cleanup;
-			}
-			memset(int_bufs[idx].va, 0, int_bufs[idx].size);
-			if (ops->sync_for_device) ops->sync_for_device(ops->ctx, int_bufs[idx].va, int_bufs[idx].size);
-		}
-		if (!queue_internal_buf(hfi, session_id, int_types[INT_BIN], int_ports[INT_BIN],
-		                        &int_bufs[INT_BIN], false) ||
-		    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, session_id, BALDUR_HFI_PORT_BITSTREAM,
-		        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, dpb_buf_cnt) ||
-		    !queue_internal_buf(hfi, session_id, int_types[INT_COMV], int_ports[INT_COMV],
-		                        &int_bufs[INT_COMV], false) ||
-		    !queue_internal_buf(hfi, session_id, int_types[INT_NON_COMV], int_ports[INT_NON_COMV],
-		                        &int_bufs[INT_NON_COMV], false) ||
-		    !queue_internal_buf(hfi, session_id, int_types[INT_LINE], int_ports[INT_LINE],
-		                        &int_bufs[INT_LINE], false)) {
+		/* Reconfigure non-PERSIST internal buffers on PSC (keep old buffers mapped until cleanup). */
+		struct baldur_iris_int_list next_list = {0};
+		if (!baldur_iris_list(&plan, &next_list)) {
 			out->fail_stage = 21U;
 			goto cleanup;
+		}
+		retiring = active;
+		struct baldur_iris_buf_mem persist_mem = {0};
+		for (uint32_t i = 0U; i < active.count; ++i) {
+			if (active.d[i].type == BALDUR_HFI_BUF_PERSIST) {
+				persist_mem = int_bufs[i];
+				memset(&int_bufs[i], 0, sizeof(int_bufs[i]));
+				continue;
+			}
+			old_int_bufs[i] = int_bufs[i];
+			memset(&int_bufs[i], 0, sizeof(int_bufs[i]));
+			if (!queue_internal_buf(hfi, session_id, active.d[i].type, active.d[i].port,
+			                        &old_int_bufs[i], true)) {
+				out->fail_stage = 21U;
+				goto cleanup;
+			}
+		}
+		active = next_list;
+		for (uint32_t i = 0U; i < active.count; ++i) {
+			const struct baldur_iris_int_desc *d = &active.d[i];
+			if (d->type == BALDUR_HFI_BUF_PERSIST) {
+				int_bufs[i] = persist_mem;
+				continue;
+			}
+			if (!ops->alloc_buf(ops->ctx, d->bytes, &int_bufs[i])) {
+				out->fail_stage = 21U;
+				goto cleanup;
+			}
+			memset(int_bufs[i].va, 0, int_bufs[i].size);
+			if (ops->sync_for_device) ops->sync_for_device(ops->ctx, int_bufs[i].va, int_bufs[i].size);
+			if (d->type == BALDUR_HFI_BUF_COMV) {
+				if (!baldur_iris_hfi_enqueue_session_prop_u32(hfi, session_id, BALDUR_HFI_PORT_BITSTREAM,
+				        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, plan.comv_count)) {
+					out->fail_stage = 21U;
+					goto cleanup;
+				}
+			}
+			if (!queue_internal_buf(hfi, session_id, d->type, d->port, &int_bufs[i], false)) {
+				out->fail_stage = 21U;
+				goto cleanup;
+			}
 		}
 	}
 	if (!baldur_iris_hfi_enqueue_session_prop_u32(hfi, session_id, BALDUR_HFI_PORT_NONE,
@@ -706,11 +863,12 @@ cleanup:
 				(void)baldur_iris_hfi_enqueue_buffer(hfi, session_id, BALDUR_HFI_PORT_RAW, &db, true);
 			}
 		}
-		for (uint32_t i = 0U; i < BALDUR_IRIS_INT_BUF_CNT; ++i) {
+		for (uint32_t i = 0U; i < active.count; ++i) {
 			if (int_bufs[i].iova) {
-				(void)queue_internal_buf(hfi, session_id, int_types[i], int_ports[i], &int_bufs[i], true);
+				(void)queue_internal_buf(hfi, session_id, active.d[i].type, active.d[i].port, &int_bufs[i], true);
 			}
 		}
+		(void)retiring;
 		(void)baldur_iris_hfi_enqueue_session_cmd(hfi, session_id, BALDUR_HFI_PORT_NONE, BALDUR_HFI_CMD_CLOSE);
 		(void)kick_and_wait(hfi, ops, &s.closed, &s, 100U, false);
 	}

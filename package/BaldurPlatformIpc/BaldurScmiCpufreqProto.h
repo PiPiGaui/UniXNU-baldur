@@ -71,6 +71,14 @@ struct wuji_scmi_fastchannel {
 	uint64_t db_preserve_mask;
 };
 
+struct wuji_limits {
+	int      io;
+	int      rc;
+	int32_t  st;
+	uint32_t max;
+	uint32_t min;
+};
+
 struct wuji_scmi_domain {
 	uint32_t domain_id;
 	uint32_t domain_attrs;
@@ -92,6 +100,16 @@ struct wuji_scmi_domain {
 	uint32_t lim_min;
 	uint32_t lim_max;
 	uint32_t hw_get_raw;
+	struct wuji_limits before;
+	struct wuji_limits set;
+	struct wuji_limits after;
+	uint32_t raw_perf[WUJI_SCMI_MAX_OPPS];
+	uint32_t indicative[WUJI_SCMI_MAX_OPPS];
+	int      level_rc;
+	int32_t  level_st;
+	uint32_t level_read;
+	uint32_t fc_read;
+	uint32_t fc_present;
 	struct wuji_scmi_fastchannel fc_set;
 	struct wuji_scmi_fastchannel fc_get;
 	char     name[16];
@@ -105,6 +123,13 @@ struct wuji_scmi_transport {
 	            const uint32_t *tx_words, uint32_t tx_nwords,
 	            uint32_t *rx_words, uint32_t rx_cap, uint32_t *rx_nwords);
 };
+
+int wuji_limits_capture(const struct wuji_scmi_transport *tr,
+                        uint32_t domain_id,
+                        int set,
+                        uint32_t range_max,
+                        uint32_t range_min,
+                        struct wuji_limits *out);
 
 /* SM8850 (canoe_v2.dts) CPU cluster TSENS blocks (qcom,tsens-v2, status regs at +0xa0 + 4*i) */
 #define WUJI_TSENS1_PA                0x0C22A000ULL /* dom0 (Perf 6x Oryon): 12 sensors */

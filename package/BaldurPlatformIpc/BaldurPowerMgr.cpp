@@ -1090,6 +1090,73 @@ baldur_last_flight_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_last_flight, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, baldur_last_flight_read, "A",
     "Persistent previous-boot heartbeat or panic tail captured across warm reset");
+
+static int
+cf_diag_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+
+	char b[2048] = {};
+
+	if (!req->oldptr)
+		return SYSCTL_OUT(req, b, sizeof(b));
+
+	size_t n = baldur_cpufreq_format_diag(b, sizeof(b));
+
+	if (n < sizeof(b))
+		n += baldur_c4_stats(b + n, sizeof(b) - n);
+
+	return SYSCTL_OUT(req, b, n + 1U);
+}
+
+static int
+c4_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+
+	int v = baldur_c4_get();
+
+	if (req->newptr && req->newlen != sizeof(v))
+		return EINVAL;
+
+	int e = sysctl_handle_int(oidp, &v, 0, req);
+
+	return (e || !req->newptr) ? e : baldur_c4_set(v);
+}
+
+static int
+c4_mask_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+
+	uint32_t v = baldur_c4_mask_get();
+
+	if (req->newptr && req->newlen != sizeof(v))
+		return EINVAL;
+
+	int e = sysctl_handle_int(oidp, &v, 0, req);
+
+	return (e || !req->newptr) ? e : baldur_c4_mask_set(v);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cf_diag_read, "A",
+    "PDP limits, OPP records and C4 counters");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_psci_c4,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, c4_ctl, "I",
+    "0 WFI, 1 eligible per-core retention");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_psci_c4_mask,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, c4_mask_ctl, "IU",
+    "Eligible logical CPU bitmask for per-core C4 retention (writable when C4=0)");
 #endif
 
 extern "C" size_t
@@ -1115,6 +1182,8 @@ baldur_platform_ipc_start(void)
 	baldur_boot_log("BALDUR-IPC: SM8850P platform core online\n");
 	baldur_log_boot_reset_reason_once();
 	baldur_cpufreq_schedule_start();
+	baldur_c4_prepare();
+	baldur_memlat_schedule_start();
 }
 
 /* ---- Refcounted WCN7860 Power Manager ---- */

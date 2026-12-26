@@ -58,10 +58,12 @@ def main() -> None:
         "BaldurUfsFat.c",
         "BaldurUfsSuperExt4.c",
         "BaldurScmiCpufreqProto.c",
+        "BaldurScmiMemlatProto.c",
     ]
     cxx_sources = [
         "BaldurPowerMgr.cpp",
         "BaldurScmiCpufreq.cpp",
+        "BaldurScmiMemlat.cpp",
     ]
 
     objects: list[Path] = []

@@ -1,0 +1,37 @@
+Subject: [PATCH] baldur: add opt-in per-core PSCI C4 retention hook in cpu_idle()
+
+Hooks the exact WFI instruction site in osfmk/arm64/cpu.c::cpu_idle() for
+non-Apple ARM64 builds via a nullable function pointer `baldur_c4_wait`.
+Defaults to NULL (preserving ordinary WFI) until BaldurArmCpu publishes
+c4Wait() after PSCI capability verification.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -118,6 +118,8 @@
+ #if !defined(APPLE_ARM64_ARCH_FAMILY)
+ /* SM8850P Oryon stays hardware-coherent across WFI; avoid the BCM2837 set/way L1D flush storm. */
+ static TUNABLE(unsigned int, baldur_idle_cache_flush, "baldur-idle-flush", 0);
++extern int (*baldur_c4_wait)(unsigned);
++int (*baldur_c4_wait)(unsigned) = NULL;
+ #endif
+ #if DEVELOPMENT || DEBUG
+ 
+@@ -616,9 +618,17 @@ cpu_idle(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif !defined(APPLE_ARM64_ARCH_FAMILY)
++		int (*waitfn)(unsigned) =
++		    __atomic_load_n(&baldur_c4_wait, __ATOMIC_ACQUIRE);
++		if (wfi != 1 || !waitfn ||
++		    !waitfn((unsigned)cpu_data_ptr->cpu_number)) {
++			__builtin_arm_dsb(DSB_SY);
++			__builtin_arm_wfi();
++		}
+ #else
+ 		__builtin_arm_wfi();
+ #endif
+ 
+ #if defined(APPLETYPHOON)
+ 		// <rdar://problem/15827409> CPU1 Stuck in WFIWT Because of MMU Prefetch

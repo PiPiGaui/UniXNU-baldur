@@ -474,6 +474,67 @@ static int queue_read_one(struct baldur_iris_hfi_state *st, uint32_t id,
 	return ret;
 }
 
+static bool frame_info(const uint8_t *msg,
+                       const struct hfi_hdr *h,
+                       struct baldur_hfi_frame_info *r)
+{
+	uint32_t off = (uint32_t)sizeof(*h);
+	unsigned raw = 0U;
+	unsigned bs = 0U;
+	unsigned pictures = 0U;
+
+	memset(r, 0, sizeof(*r));
+
+	for (uint32_t k = 0U; k < h->num_packets; ++k) {
+		struct hfi_pkt p;
+		if (sizeof(p) > h->size - off)
+			return false;
+		memcpy(&p, msg + off, sizeof(p));
+		if (p.size < sizeof(p) || (p.size & 3U) != 0U || p.size > h->size - off)
+			return false;
+
+		const uint8_t *v = msg + off + sizeof(p);
+		const uint32_t n = p.size - (uint32_t)sizeof(p);
+
+		if (p.type == BALDUR_HFI_PROP_PICTURE_TYPE) {
+			if (n < 4U || ++pictures > 1U)
+				return false;
+			memcpy(&r->picture, v, 4U);
+		} else if (p.type == BALDUR_HFI_PROP_NO_OUTPUT) {
+			r->no_output = true;
+		} else if (p.type == BALDUR_HFI_INFO_DATA_CORRUPT) {
+			r->corrupt = true;
+		} else if (p.type == BALDUR_HFI_INFO_BUFFER_OVERFLOW) {
+			r->overflow = true;
+		} else if (p.type == BALDUR_HFI_CMD_BUFFER) {
+			struct baldur_iris_hfi_buffer b;
+			if (n < sizeof(b))
+				return false;
+			memcpy(&b, v, sizeof(b));
+			raw += (b.type == BALDUR_HFI_BUF_RAW) ? 1U : 0U;
+			bs  += (b.type == BALDUR_HFI_BUF_BITSTREAM) ? 1U : 0U;
+		}
+
+		off += p.size;
+	}
+
+	return off == h->size &&
+	       !(raw > 1U && (pictures || r->corrupt || r->overflow)) &&
+	       !(bs > 1U && r->no_output);
+}
+
+static bool pkt_is_first_pass(uint32_t type, uint32_t flags)
+{
+	if ((flags & BALDUR_HFI_FW_FLAGS_SYSTEM_ERR) != 0U ||
+	    (type > BALDUR_HFI_SYS_ERR_BEGIN && type < BALDUR_HFI_SYS_ERR_END)) {
+		return true;
+	}
+	if (type == BALDUR_HFI_CMD_INIT || type == BALDUR_HFI_CMD_BUFFER) {
+		return true;
+	}
+	return type > BALDUR_HFI_PROP_BEGIN && type < BALDUR_HFI_PROP_END;
+}
+
 uint32_t baldur_iris_hfi_drain_msgq(struct baldur_iris_hfi_state *st)
 {
 	if (!st || !st->uc_va) return 0U;
@@ -494,36 +555,49 @@ uint32_t baldur_iris_hfi_drain_msgq(struct baldur_iris_hfi_state *st)
 			st->sys_error = true;
 			break;
 		}
-		uint32_t off = (uint32_t)sizeof(hdr);
-		for (uint32_t i = 0U; i < hdr.num_packets && off + sizeof(struct hfi_pkt) <= hdr.size; ++i) {
-			struct hfi_pkt p;
-			memcpy(&p, msg + off, sizeof(p));
-			if (p.size < sizeof(p) || (p.size & 3U) != 0U || off + p.size > hdr.size) break;
-			const uint32_t plen = p.size - (uint32_t)sizeof(p);
-			const uint8_t *payload = msg + off + sizeof(p);
-			if ((p.flags & BALDUR_HFI_FW_FLAGS_SYSTEM_ERR) != 0U ||
-			    (p.type > BALDUR_HFI_SYS_ERR_BEGIN && p.type < BALDUR_HFI_SYS_ERR_END)) {
-				st->sys_error = true;
-				st->last_error = p.type;
-			} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_PROP_IMAGE_VERSION && plen > 0U) {
-				const uint32_t cap = (uint32_t)sizeof(st->fw_version) - 1U;
-				const uint32_t copy = plen < cap ? plen : cap;
-				for (uint32_t k = 0U; k < copy; ++k) {
-					uint8_t c = payload[k];
-					st->fw_version[k] = (c >= 0x20U && c <= 0x7EU) ? (char)c : ' ';
+		struct baldur_hfi_frame_info info;
+		if (!frame_info(msg, &hdr, &info)) {
+			st->sys_error = true;
+			break;
+		}
+		/* Two-pass delivery inside each validated message: properties and buffers
+		 * first (so PSC sees every accompanying property and buffers precede DRAIN_LAST),
+		 * then commands/info packets. Message-scoped `info` is passed to all callbacks. */
+		for (unsigned pass = 0U; pass < 2U; ++pass) {
+			uint32_t off = (uint32_t)sizeof(hdr);
+			for (uint32_t i = 0U; i < hdr.num_packets && off + sizeof(struct hfi_pkt) <= hdr.size; ++i) {
+				struct hfi_pkt p;
+				memcpy(&p, msg + off, sizeof(p));
+				if (p.size < sizeof(p) || (p.size & 3U) != 0U || off + p.size > hdr.size) break;
+				const bool first = pkt_is_first_pass(p.type, p.flags);
+				if ((pass == 0U) == first) {
+					const uint32_t plen = p.size - (uint32_t)sizeof(p);
+					const uint8_t *payload = msg + off + sizeof(p);
+					if ((p.flags & BALDUR_HFI_FW_FLAGS_SYSTEM_ERR) != 0U ||
+					    (p.type > BALDUR_HFI_SYS_ERR_BEGIN && p.type < BALDUR_HFI_SYS_ERR_END)) {
+						st->sys_error = true;
+						st->last_error = p.type;
+					} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_PROP_IMAGE_VERSION && plen > 0U) {
+						const uint32_t cap = (uint32_t)sizeof(st->fw_version) - 1U;
+						const uint32_t copy = plen < cap ? plen : cap;
+						for (uint32_t k = 0U; k < copy; ++k) {
+							uint8_t c = payload[k];
+							st->fw_version[k] = (c >= 0x20U && c <= 0x7EU) ? (char)c : ' ';
+						}
+						uint32_t end = copy;
+						while (end > 0U && st->fw_version[end - 1U] == ' ') --end;
+						st->fw_version[end] = '\0';
+					} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_CMD_INIT) {
+						if ((p.flags & BALDUR_HFI_FW_FLAGS_SUCCESS) != 0U) st->init_done = true;
+						else st->init_failed = true;
+					} else if (st->session_cb != NULL &&
+					           (hdr.session_id != 0U || p.type == BALDUR_HFI_CMD_OPEN)) {
+						st->session_cb(st->session_cb_ctx, hdr.session_id, p.type, p.flags,
+						               p.port, p.payload_info, payload, plen, &info);
+					}
 				}
-				uint32_t end = copy;
-				while (end > 0U && st->fw_version[end - 1U] == ' ') --end;
-				st->fw_version[end] = '\0';
-			} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_CMD_INIT) {
-				if ((p.flags & BALDUR_HFI_FW_FLAGS_SUCCESS) != 0U) st->init_done = true;
-				else st->init_failed = true;
-			} else if (st->session_cb != NULL &&
-			           (hdr.session_id != 0U || p.type == BALDUR_HFI_CMD_OPEN)) {
-				st->session_cb(st->session_cb_ctx, hdr.session_id, p.type, p.flags,
-				               p.port, p.payload_info, payload, plen);
+				off += p.size;
 			}
-			off += p.size;
 		}
 	}
 	return count;

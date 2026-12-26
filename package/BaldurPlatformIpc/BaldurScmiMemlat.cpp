@@ -1,0 +1,298 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Qualcomm CPUCP SCMI Vendor Protocol 0x80 MEMLAT (LLCC + DDR + DDR_QOS_MOBILE)
+ * over CPUCP TX mailbox 0x18830000 and TX SRAM 0x1D838000.
+ */
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <string.h>
+
+#include "BaldurPlatformIpc.h"
+#include "BaldurScmiMemlatProto.h"
+
+namespace {
+
+struct Window {
+	IOMemoryDescriptor *d;
+	IOMemoryMap *map;
+	volatile uint32_t *p;
+};
+
+static Window tx, ram;
+static Ml state;
+static IOLock *lockML;
+static thread_call_t taskML;
+
+/* 0 pending, 1 disabled, 2 running, 3 failed */
+static int phase;
+static int initRC, lastRC;
+
+static bool mapML(Window &w, uint64_t pa,
+                  uint32_t len)
+{
+	w.d = IOMemoryDescriptor::withPhysicalAddress(
+		(IOPhysicalAddress)pa,
+		len,
+		kIODirectionInOut
+	);
+
+	if (!w.d) return false;
+
+	w.map = w.d->map(kIOMapInhibitCache);
+
+	if (!w.map) return false;
+
+	w.p = reinterpret_cast<volatile uint32_t *>(
+		w.map->getVirtualAddress()
+	);
+
+	return w.p != nullptr;
+}
+
+static void drop(Window &w)
+{
+	if (w.map) w.map->release();
+	if (w.d) w.d->release();
+	w = {};
+}
+
+static inline void barrierML()
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int waitML(volatile uint32_t *s,
+                  unsigned ms, int timeout)
+{
+	uint64_t until = 0;
+
+	clock_interval_to_deadline(
+		ms, NSEC_PER_MSEC, &until
+	);
+
+	for (;;) {
+		uint32_t st = s[1];
+
+		if (st & 2U) return -4;
+
+		if (st & 1U) {
+			barrierML();
+			return 0;
+		}
+
+		if (mach_absolute_time() >= until)
+			return timeout;
+
+		IODelay(2);
+	}
+}
+
+static int xferML(void *, uint32_t seq,
+                  uint32_t h,
+                  const uint32_t *w,
+                  uint32_t n,
+                  uint32_t *r,
+                  uint32_t *nr)
+{
+	volatile uint32_t *s = ram.p;
+
+	if (!s || !tx.p || !nr || !r ||
+	    n > 17 || (n && !w))
+		return -1;
+
+	*nr = 0;
+
+	int e = waitML(s, 10, -2);
+	if (e) return e;
+
+	s[1] = 0;
+	barrierML();
+
+	s[4] = 0;
+	s[5] = 4U + 4U * n;
+	s[6] = h;
+
+	for (unsigned i = 0; i < n; i++)
+		s[7 + i] = w[i];
+
+	barrierML();
+
+	tx.p[0x104U / 4U] = seq;
+
+	barrierML();
+
+	e = waitML(s, 30, -3);
+
+	return e ? e : ml_reply(s, h, r, nr);
+}
+
+static void initML(thread_call_param_t,
+                   thread_call_param_t)
+{
+	lockML = IOLockAlloc();
+
+	if (!lockML ||
+	    !mapML(tx, 0x18830000ULL, 0x8000) ||
+	    !mapML(ram, 0x1d838000ULL, 0x400)) {
+
+		initRC = -100;
+
+	} else {
+		state.xfer = xferML;
+		initRC = ml_start(&state);
+	}
+
+	if (initRC) {
+		drop(ram);
+		drop(tx);
+
+		if (lockML) {
+			IOLockFree(lockML);
+			lockML = nullptr;
+		}
+	}
+
+	baldur_boot_log(
+		"BALDUR MEMLAT rc=%d p=%u st=%d seq=%u\n",
+		initRC, state.param, state.status, state.serial
+	);
+
+	__atomic_store_n(
+		&phase, initRC ? 3 : 2, __ATOMIC_RELEASE
+	);
+}
+
+} /* namespace */
+
+extern "C" void baldur_memlat_schedule_start(void)
+{
+	uint32_t enable = 1;
+
+	PE_parse_boot_argn(
+		"baldur-memlat", &enable, sizeof(enable)
+	);
+
+	if (enable != 1) {
+		__atomic_store_n(&phase, 1, __ATOMIC_RELEASE);
+		return;
+	}
+
+	taskML = thread_call_allocate(initML, nullptr);
+
+	if (!taskML) {
+		initRC = -101;
+		__atomic_store_n(&phase, 3, __ATOMIC_RELEASE);
+		return;
+	}
+
+	uint64_t at = 0;
+
+	clock_interval_to_deadline(
+		1200, NSEC_PER_MSEC, &at
+	);
+
+	thread_call_enter_delayed(taskML, at);
+}
+
+static int memlat_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+
+	char b[384] = {};
+
+	/* Size-only queries must not issue mailbox traffic. */
+	if (!req->oldptr)
+		return SYSCTL_OUT(req, b, sizeof(b));
+
+	int ph = __atomic_load_n(
+		&phase, __ATOMIC_ACQUIRE
+	);
+
+	if (ph != 2) {
+		snprintf(
+			b, sizeof(b),
+			"phase=%d init_rc=%d p=%u st=%d",
+			ph,
+			ph == 3 ? initRC : 0,
+			ph == 3 ? state.param : 0U,
+			ph == 3 ? state.status : 0
+		);
+	} else {
+		MlVotes v = {};
+
+		IOLockLock(lockML);
+
+		int rc = ml_read(&state, &v);
+
+		snprintf(
+			b, sizeof(b),
+			"phase=2 floor=%d floor_rc=%d "
+			"rollback=%d get_rc=%d st=%d "
+			"valid=0x%x bad=0x%x "
+			"ddr_khz=%u llcc_khz=%u qos=%u seq=%u",
+			state.mode, lastRC, state.rollback,
+			rc, state.status, v.valid, v.bad,
+			v.max[0], v.max[1], v.max[2], state.serial
+		);
+
+		IOLockUnlock(lockML);
+	}
+
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+
+static int memlat_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+
+	if (__atomic_load_n(
+	        &phase, __ATOMIC_ACQUIRE) != 2)
+		return ENXIO;
+
+	IOLockLock(lockML);
+	int mode = state.mode;
+	IOLockUnlock(lockML);
+
+	if (req->newptr &&
+	    req->newlen != sizeof(mode))
+		return EINVAL;
+
+	int e = sysctl_handle_int(oidp, &mode, 0, req);
+
+	if (e || !req->newptr) return e;
+	if ((unsigned)mode > 1) return EINVAL;
+
+	IOLockLock(lockML);
+
+	lastRC = ml_floor(&state, mode);
+	e = lastRC ? EIO : 0;
+
+	IOLockUnlock(lockML);
+
+	return e;
+}
+
+SYSCTL_PROC(
+	_hw, OID_AUTO, baldur_memlat,
+	CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+	NULL, 0, memlat_read, "A",
+	"On-demand CPUCP memory votes"
+);
+
+SYSCTL_PROC(
+	_hw, OID_AUTO, baldur_memlat_floor,
+	CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+	NULL, 0, memlat_ctl, "I",
+	"0 adaptive, 1 max test, -1 unknown"
+);
