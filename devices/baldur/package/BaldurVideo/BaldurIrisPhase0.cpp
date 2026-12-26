@@ -63,6 +63,14 @@ extern volatile uint32_t vt_host_sessions;
 extern volatile uint32_t vt_host_live_sessions;
 extern volatile uint32_t vt_host_dcop_miss;
 extern char vt_host_last_dcop[48];
+extern volatile uint32_t vt_host_dcap;
+extern volatile uint32_t vt_host_dcap_hevc;
+extern volatile uint32_t vt_host_dcap_vp9;
+extern volatile uint32_t vt_host_dcap_av1;
+extern volatile uint32_t vt_host_dcap_ok;
+extern volatile uint32_t vt_host_dcap_fail;
+extern volatile uint32_t vt_host_unknown;
+extern volatile uint32_t vt_host_last_unknown;
 extern volatile uint32_t vt_host_frames_in;
 extern volatile uint32_t vt_host_frames_out;
 extern volatile uint32_t vt_host_errors;
@@ -1583,7 +1591,7 @@ baldur_video_format_status(char *dst, size_t cap)
 	const uint32_t liveSe  = v ? (v->hfi.sys_error ? 1U : 0U) : 0U;
 	const uint32_t liveFsr = (v && v->smmuArmed && v->cbVa) ? rd32(v->cbVa, 0x58U) : 0U;
 	int n = snprintf(dst, cap,
-	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/de='%s'",
+	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/dcap%u(ok%u:f%u:h%u:v%u:a%u)/unk%u(0x%x)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/de='%s'",
 	                 gStatusSnap,
 	                 (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE),
 	                 (unsigned)vt_host_sessions,
@@ -1595,6 +1603,14 @@ baldur_video_format_status(char *dst, size_t cap)
 	                 (int)vt_host_error_value,
 	                 (unsigned)__atomic_load_n(&vt_host_dcop_miss, __ATOMIC_RELAXED),
 	                 vt_host_last_dcop,
+	                 (unsigned)__atomic_load_n(&vt_host_dcap, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_host_dcap_ok, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_host_dcap_fail, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_host_dcap_hevc, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_host_dcap_vp9, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_host_dcap_av1, __ATOMIC_RELAXED),
+	                 (unsigned)vt_host_unknown,
+	                 (unsigned)vt_host_last_unknown,
 	                 (unsigned)iris_media_stats[0],
 	                 (unsigned)iris_media_stats[2],
 	                 (unsigned)iris_media_stats[9],

@@ -1307,6 +1307,339 @@ int main(void)
 """
 
 
+MEMLAT_TEST = r"""
+#include <stdint.h>
+#include <assert.h>
+#include <stdio.h>
+
+#include "BaldurScmiMemlatProto.h"
+#include "BaldurScmiCpufreqProto.h"
+
+static uint32_t digest;
+static uint32_t calls;
+static uint32_t count;
+static uint32_t fail;
+static uint32_t fail2;
+static uint32_t writes[24];
+static uint32_t monitor[24];
+
+static int trace;
+static int partial;
+
+static void word(uint32_t v)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        digest = (digest ^ (v & 255U)) * 16777619U;
+        v >>= 8;
+    }
+    count++;
+}
+
+static int mock(void *ctx,
+                uint32_t seq,
+                uint32_t h,
+                const uint32_t *w,
+                uint32_t n,
+                uint32_t *rx,
+                uint32_t *nr)
+{
+    (void)ctx;
+
+    unsigned cmd = h & 255U;
+
+    assert(h == (((seq & 1023U) << 18) | 0x20000U | cmd));
+
+    *nr = 1;
+    rx[0] = 0;
+
+    if (!cmd) {
+        assert(n == 0);
+        *nr = 2;
+        rx[1] = 0x10000;
+        return 0;
+    }
+
+    assert(n >= 4 && n <= 17);
+    assert(!w[0]);
+    assert(w[1] == 0x4d4c4154U);
+    assert(w[2] == 0x4d45U);
+
+    calls++;
+
+    if (trace) {
+        word(cmd);
+        word(n);
+
+        for (unsigned i = 0; i < n; i++)
+            word(w[i]);
+
+        if (calls == 13) {
+            assert(w[3] == 32);
+            assert(n == 17);
+            assert(w[6] == 8);
+            assert(w[7] == 0x02230266U);
+            assert(w[14] == 0x14d51059U);
+            assert(!w[15] && !w[16]);
+        }
+    } else if (cmd == 0x11) {
+        assert(n == 7);
+        assert(w[3] == 35);
+        assert(w[6] == 0);
+
+        if (partial && calls == 2) {
+            rx[0] = (uint32_t)-3;
+            return 0;
+        }
+
+        *nr = 2;
+        rx[1] = w[4] == 0 ?
+            (w[5] == 1 ? 5333000U : 547000U) :
+            w[4] == 1 ? 1350000U :
+            (partial ? 2U : w[5] & 1U);
+
+    } else if (cmd == 0x13) {
+        assert(n == 4 && w[3] == 37);
+
+    } else {
+        assert(cmd == 0x10);
+        assert(n == 7);
+        assert(w[3] == 33);
+        assert(calls <= 24);
+
+        writes[calls - 1] = w[6];
+        monitor[calls - 1] = 10 * w[4] + w[5];
+    }
+
+    if (calls == fail) return -3;
+
+    if (calls == fail2)
+        rx[0] = (uint32_t)-2;
+
+    return 0;
+}
+
+static int deny(void *ctx,
+                uint32_t h,
+                const uint32_t *tx,
+                uint32_t n,
+                uint32_t *rx,
+                uint32_t cap,
+                uint32_t *nr)
+{
+    (void)ctx;
+
+    assert((h & 255) == 6);
+    assert(!tx[0]);
+    assert(n == 1 && cap >= 1);
+
+    rx[0] = (uint32_t)-3;
+    *nr = 1;
+
+    return 0;
+}
+
+int main(void)
+{
+    uint32_t s[128] = {0};
+    uint32_t rx[4], n;
+    uint32_t h = 0x60011U;
+
+    s[1] = 1;
+    s[5] = 12;
+    s[6] = h;
+    s[7] = 0;
+    s[8] = 5333000;
+
+    assert(!ml_reply(s, h, rx, &n));
+    assert(n == 2 && rx[1] == 5333000);
+
+    assert(ml_reply(s, h ^ (1U << 18), rx, &n) == -5);
+
+    s[1] = 3;
+    assert(ml_reply(s, h, rx, &n) == -4);
+
+    s[1] = 0;
+    assert(ml_reply(s, h, rx, &n) == -4);
+
+    s[1] = 1;
+
+    const uint32_t bad[] = {
+        0, 4, 9, 24, 0x1ec, UINT32_MAX
+    };
+
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        s[5] = bad[i];
+        assert(ml_reply(s, h, rx, &n) == -5);
+        assert(n == 0);
+    }
+
+    s[5] = 8;
+    s[7] = (uint32_t)-2;
+
+    assert(!ml_reply(s, h, rx, &n));
+    assert(n == 1 && (int32_t)rx[0] == -2);
+
+    unsigned rows = 0;
+
+    for (unsigned i = 0; i < 11; i++) {
+        assert(!ml_validate(&ml_mon[i]));
+        rows += ml_mon[i].n;
+    }
+
+    assert(rows == 41);
+
+    MlMon a = ml_mon[1];
+
+    a.n = 11;
+    assert(ml_validate(&a));
+
+    a.n = 0;
+    assert(ml_validate(&a));
+
+    a = ml_mon[1];
+    a.group = 3;
+    assert(ml_validate(&a));
+
+    a = ml_mon[1];
+    a.idx = 4;
+    assert(ml_validate(&a));
+
+    a = ml_mon[1];
+    a.mask = 256;
+    assert(ml_validate(&a));
+
+    a = ml_mon[1];
+    a.row[1].cpu = a.row[0].cpu;
+    assert(ml_validate(&a));
+
+    a = ml_mon[7];
+    a.row[1].mem = 2;
+    assert(ml_validate(&a));
+
+    assert(ml_clamp(0, 0) == 547000);
+    assert(ml_clamp(0, UINT32_MAX) == 5333000);
+
+    assert(ml_clamp(1, 0) == 282000);
+    assert(ml_clamp(1, UINT32_MAX) == 1350000);
+
+    assert(ml_clamp(2, 0) == 0);
+    assert(ml_clamp(2, 2) == 1);
+
+    Ml m = {.xfer = mock};
+
+    trace = 1;
+    digest = 2166136261U;
+
+    assert(!ml_start(&m));
+    assert(m.running);
+    assert(m.serial == 77);
+
+    assert(calls == 76);
+    assert(count == 887);
+    assert(digest == 0x3a4a3eadU);
+
+    trace = 0;
+    calls = 0;
+
+    assert(ml_floor(&m, -1));
+    assert(ml_floor(&m, 2));
+    assert(!ml_floor(&m, 0));
+    assert(!calls);
+
+    assert(!ml_floor(&m, 1));
+    assert(calls == 11 && m.mode == 1);
+    assert(writes[0] == 5333000);
+    assert(writes[4] == 1350000);
+    assert(writes[10] == 1);
+
+    calls = 0;
+
+    assert(!ml_floor(&m, 0));
+    assert(calls == 11 && !m.mode);
+    assert(writes[0] == 547000);
+    assert(writes[4] == 282000);
+    assert(writes[10] == 0);
+
+    /* Timed-out fifth write, then complete rollback. */
+    calls = 0;
+    fail = 5;
+
+    assert(ml_floor(&m, 1) == -3);
+    assert(!m.mode && !m.rollback);
+    assert(calls == 10);
+
+    for (unsigned i = 0; i < 5; i++)
+        assert(monitor[i] == monitor[9 - i]);
+
+    assert(writes[5] == 282000);
+    assert(writes[9] == 547000);
+
+    /* Second failure during restoration. */
+    calls = 0;
+    fail2 = 6;
+
+    assert(ml_floor(&m, 1) == -3);
+    assert(m.mode == -1);
+    assert(m.rollback == -6);
+    assert(ml_floor(&m, 1) == -8);
+
+    fail = fail2 = calls = 0;
+
+    assert(!ml_floor(&m, 0));
+    assert(!m.mode && calls == 11);
+
+    MlVotes v;
+
+    calls = 0;
+    m.serial = 1023;
+
+    assert(!ml_read(&m, &v));
+    assert(calls == 11);
+    assert(v.valid == 0x7ff);
+    assert(!v.bad);
+    assert(v.max[0] == 5333000);
+    assert(v.max[1] == 1350000);
+    assert(v.max[2] == 1);
+
+    partial = 1;
+    calls = 0;
+
+    assert(ml_read(&m, &v) == -6);
+    assert(v.valid == 0x7d);
+    assert(v.bad == 0x780);
+    assert(v.max[0] == 547000);
+    assert(m.status == -3);
+
+    assert(!ml_stop(&m));
+    assert(!m.running);
+    assert(ml_floor(&m, 1));
+
+    Ml broken = {.xfer = mock};
+
+    trace = 1;
+    calls = 0;
+    fail2 = 5;
+
+    assert(ml_start(&broken) == -6);
+    assert(!broken.running);
+    assert(calls == 5);
+    assert(broken.status == -2);
+    assert(broken.param == 23);
+
+    struct wuji_scmi_transport tr = {NULL, deny};
+    struct wuji_limits z;
+
+    assert(wuji_limits_capture(&tr, 0, 0, 0, 0, &z) == -3);
+
+    assert(!z.io && z.st == -3);
+
+    puts("PASS R167 MEMLAT wire, maps, votes, rollback and PDP status");
+
+    return 0;
+}
+"""
+
+
 def gpuss_source() -> str:
     core = (ROOT / "package/BaldurA840/BaldurA840Core.c").read_text(encoding="utf-8")
     a = core.index("#define GPUSS_ALL 0x7ffu")
@@ -1339,6 +1672,20 @@ def main():
             [str(ROOT / "package/BaldurPlatformIpc/BaldurScmiCpufreqProto.c"), str(main_c)],
             [*san, "-I", str(ROOT / "package/BaldurPlatformIpc")],
         )
+
+    # 1b. R167 CPUCP SCMI MEMLAT (11 monitors / 41 pairs / FNV-1a 0x3A4A3EAD / rollback) + PDP limits status
+    ipc = ROOT / "package/BaldurPlatformIpc"
+    run_test(
+        "memlat",
+        "cc",
+        "-std=gnu11",
+        [
+            str(ipc / "BaldurScmiMemlatProto.c"),
+            str(ipc / "BaldurScmiCpufreqProto.c"),
+        ],
+        [*san, "-I", str(ipc)],
+        stdin_src=MEMLAT_TEST,
+    )
 
     # 2. Battery PD protocol
     run_test(

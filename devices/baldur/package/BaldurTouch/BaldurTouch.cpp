@@ -93,6 +93,11 @@ struct RegWin {
     volatile uint8_t *va;
 };
 
+struct TouchBurst {
+    uint32_t hz, peakHz, edgeHz, moveHz;
+    uint64_t avgUs, maxUs;
+};
+
 struct TouchStatusSnap {
     uint32_t mode;
     uint32_t bus; /* 0=gpio, 1=fifo, 2=dma */
@@ -104,6 +109,7 @@ struct TouchStatusSnap {
     uint32_t intSts;
     uint32_t contacts;
     uint32_t pen;
+    TouchBurst last;
     uint32_t liveHz;
     uint32_t edgeHz;
     uint32_t moveHz;
@@ -207,6 +213,7 @@ struct BaldurTouchState {
     struct nvt_rate hidRate;
     struct nvt_rate edgeRate;
     struct nvt_rate moveRate;
+    TouchBurst last;
     TouchStatusSnap snap;
 };
 
@@ -340,6 +347,7 @@ void touchPublishSnapshot(BaldurTouchState *st, uint64_t nowUs)
     s.readErrors     = st->readErrors;
     s.hidErrors      = st->hidErrors;
     s.wdtCount       = st->wdtCount;
+    s.last           = st->last;
     s.liveHz         = nvt_rate_get(&st->hidRate, nowUs, &s.avgDtUs, &s.maxDtUs);
     uint64_t dummyA = 0ULL, dummyM = 0ULL;
     s.edgeHz         = nvt_rate_get(&st->edgeRate, nowUs, &dummyA, &dummyM);
@@ -961,6 +969,24 @@ void touchWorker(void *, wait_result_t)
                             st->fastUntilUs = nowUs + kTouchTailUs;
                         }
                     }
+                    const auto &r = st->hidRate;
+                    if (frame.count > 0u && r.n >= 2u) {
+                        auto &h = st->last;
+                        if (r.n == 2u) h = {};
+                        h.hz = nvt_rate_get(&r, nowUs, &h.avgUs, &h.maxUs);
+                        const uint32_t edge = nvt_rate_get(&st->edgeRate, nowUs, nullptr, nullptr);
+                        const uint32_t move = nvt_rate_get(&st->moveRate, nowUs, nullptr, nullptr);
+                        if (edge) h.edgeHz = edge;
+                        if (move) h.moveHz = move;
+                        if (r.n >= 17u) {
+                            const uint64_t tOld = r.t[(r.head + 64u - 17u) & 63u];
+                            if (nowUs > tOld) {
+                                const uint64_t dt = nowUs - tOld;
+                                const uint32_t hz = (uint32_t)((16000000ULL + dt / 2u) / dt);
+                                if (hz > h.peakHz) h.peakHz = hz;
+                            }
+                        }
+                    }
                 } else if (frame.count > 0u) {
                     st->dupFrames++;
                 }
@@ -1441,6 +1467,8 @@ size_t baldur_touch_format_status(char *buf, size_t cap)
         "mode=%u bus=%s clk=%u->%uHz(rc=%d) irq=%llu edge_cnt=%llu edge_low=%llu fallback_cnt=%llu "
         "reads=%llu frames=%llu hid=%llu unique=%llu dup=%llu "
         "live_hz=%u edge_hz=%u move_hz=%u avg_dt_us=%llu max_dt_us=%llu "
+        "last_hz=%u peak_hz=%u last_edge_hz=%u last_move_hz=%u "
+        "last_avg_dt_us=%llu last_max_dt_us=%llu "
         "spi_us=%llu spi_max_us=%llu read_us=%llu hid_us=%llu hid_max_us=%llu "
         "wake_late_us=%llu wake_late_max_us=%llu "
         "int_cfg=0x%08x orig_cfg=0x%08x int_sts=0x%x contacts=%u pen=%u "
@@ -1458,6 +1486,8 @@ size_t baldur_touch_format_status(char *buf, size_t cap)
         s.liveHz, s.edgeHz, s.moveHz,
         (unsigned long long)s.avgDtUs,
         (unsigned long long)s.maxDtUs,
+        s.last.hz, s.last.peakHz, s.last.edgeHz, s.last.moveHz,
+        (unsigned long long)s.last.avgUs, (unsigned long long)s.last.maxUs,
         (unsigned long long)s.spiUs,
         (unsigned long long)s.spiMaxUs,
         (unsigned long long)s.readUs,

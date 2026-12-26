@@ -19,8 +19,46 @@
 extern "C" {
 #endif
 
-#define BALDUR_IRIS_MAX_OUT_BUFS 24U
-#define BALDUR_IRIS_INT_BUF_CNT  5U /* PERSIST, BIN, LINE, COMV, NON_COMV */
+/* Max simultaneous non-DPB internal buffers per codec (H264/HEVC=5, VP9=3, AV1=5). */
+#define BALDUR_IRIS_INT_BUF_CNT  5U
+
+struct baldur_iris_int_desc {
+	uint32_t type;
+	uint32_t port;
+	uint32_t bytes;
+};
+
+struct baldur_iris_int_list {
+	uint32_t count;
+	struct baldur_iris_int_desc d[BALDUR_IRIS_INT_BUF_CNT];
+};
+
+struct baldur_av1_scan {
+	uint32_t td;
+	bool     known;
+	bool     reduced;
+	bool     seq;
+	bool     frame;
+	bool     shown;
+	bool     key;
+	bool     sync;
+};
+
+bool baldur_iris_list(const struct baldur_iris_dec_buf_plan *p,
+                      struct baldur_iris_int_list *list);
+
+bool baldur_av1_scan_obus(const uint8_t *p,
+                          uint32_t n,
+                          bool known,
+                          bool reduced,
+                          bool config,
+                          struct baldur_av1_scan *out);
+
+bool baldur_vp9_scan(const uint8_t *p,
+                     uint32_t n,
+                     unsigned profile,
+                     bool *sync,
+                     bool *hidden);
 
 struct baldur_iris_buf_mem {
 	uint8_t *va;

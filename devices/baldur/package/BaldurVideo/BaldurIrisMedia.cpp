@@ -19,6 +19,7 @@
 #include "BaldurIrisBufVpu4x.h"
 #include "BaldurIrisDevice.h"
 #include "BaldurIrisHfiGen2.h"
+#include "BaldurIrisSession.h"
 #include "IrisMedia.h"
 
 extern "C" {
@@ -119,14 +120,6 @@ constexpr uint32_t MinHeight   = 96U;
 constexpr uint32_t MaxWidth    = 8192U;
 constexpr uint32_t MaxHeight   = 4352U;
 
-enum {
-	INT_PERSIST  = 0,
-	INT_BIN      = 1,
-	INT_LINE     = 2,
-	INT_COMV     = 3,
-	INT_NON_COMV = 4,
-};
-
 struct UserSlot {
 	IOMemoryDescriptor *memory;
 	uint32_t            iova;
@@ -182,6 +175,8 @@ struct MediaSession {
 	struct baldur_iris_dec_buf_plan plan;
 
 	/* Internal & DPB kernel buffers */
+	struct baldur_iris_int_list activeList;
+	struct baldur_iris_int_list oldList;
 	struct baldur_iris_buf_mem intBufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem oldIntBufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem dpbBufs[BALDUR_IRIS_MAX_OUT_BUFS];
@@ -323,16 +318,32 @@ bool queueInternalBufLocked(struct baldur_iris_hfi_state *hfi,
 	return baldur_iris_hfi_enqueue_buffer(hfi, sid, port, &b, release);
 }
 
+bool queueIntListLocked(struct baldur_iris_hfi_state *hfi,
+                        MediaSession *m,
+                        const struct baldur_iris_int_list &list,
+                        const struct baldur_iris_buf_mem *mem,
+                        uint32_t comvCount,
+                        bool skipPersist) {
+	for (uint32_t i = 0U; i < list.count; ++i) {
+		const auto &d = list.d[i];
+		if (skipPersist && d.type == BALDUR_HFI_BUF_PERSIST) continue;
+		if (!mem[i].iova || !mem[i].size) return false;
+		if (d.type == BALDUR_HFI_BUF_COMV) {
+			if (!comvCount ||
+			    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
+			        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, comvCount)) {
+				return false;
+			}
+		}
+		if (!queueInternalBufLocked(hfi, m->hfiSid, d.type, d.port, &mem[i], false)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void sendReleaseKernelBufsLocked(MediaSession *m) {
 	struct baldur_iris_hfi_state *hfi = baldur_iris_dev_hfi();
-	static const uint32_t kIntTypes[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_BUF_PERSIST, BALDUR_HFI_BUF_BIN, BALDUR_HFI_BUF_LINE,
-		BALDUR_HFI_BUF_COMV, BALDUR_HFI_BUF_NON_COMV,
-	};
-	static const uint32_t kIntPorts[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_PORT_NONE, BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM,
-		BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM,
-	};
 	if (!hfi || !m->opened) return;
 	for (uint32_t i = 0U; i < m->dpbCount; ++i) {
 		if (!m->dpbBufs[i].iova) continue;
@@ -344,8 +355,9 @@ void sendReleaseKernelBufsLocked(MediaSession *m) {
 		db.buffer_size  = m->dpbBufs[i].size;
 		(void)baldur_iris_hfi_enqueue_buffer(hfi, m->hfiSid, BALDUR_HFI_PORT_RAW, &db, true);
 	}
-	for (uint32_t i = 0U; i < BALDUR_IRIS_INT_BUF_CNT; ++i) {
-		(void)queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[i], kIntPorts[i], &m->intBufs[i], true);
+	for (uint32_t i = 0U; i < m->activeList.count; ++i) {
+		(void)queueInternalBufLocked(hfi, m->hfiSid, m->activeList.d[i].type,
+		                             m->activeList.d[i].port, &m->intBufs[i], true);
 	}
 }
 
@@ -358,10 +370,13 @@ void freeKernelBufsLocked(MediaSession *m) {
 		if (m->intBufs[i].handle || m->intBufs[i].iova) baldur_iris_dev_free_buf(&m->intBufs[i]);
 		if (m->oldIntBufs[i].handle || m->oldIntBufs[i].iova) baldur_iris_dev_free_buf(&m->oldIntBufs[i]);
 	}
+	m->activeList.count = 0U;
+	m->oldList.count = 0U;
 }
 
 void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
-                       uint32_t port, uint32_t, const uint8_t *payload, uint32_t payloadBytes) {
+                       uint32_t port, uint32_t, const uint8_t *payload, uint32_t payloadBytes,
+                       const struct baldur_hfi_frame_info *info) {
 	IOLock *l = baldur_iris_dev_lock();
 	MediaSession *m = findByHfiSidLocked(sid);
 	if (!m) return;
@@ -380,18 +395,20 @@ void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
 
 	if ((flags & BALDUR_HFI_FW_FLAGS_SESSION_ERR) != 0U ||
 	    (type > BALDUR_HFI_SESS_ERR_BEGIN && type < BALDUR_HFI_SESS_ERR_END)) {
-		/* VPU 4.0 quirk: ignore stale error bit on input bitstream releases. */
+		/* VPU 4.0 quirk: ignore stale error bit on input bitstream releases (never internal buffers). */
 		if (type == BALDUR_HFI_CMD_BUFFER && port == BALDUR_HFI_PORT_BITSTREAM &&
 		    payload && payloadBytes >= sizeof(struct baldur_iris_hfi_buffer)) {
 			struct baldur_iris_hfi_buffer b;
 			memcpy(&b, payload, sizeof(b));
-			if (b.index < m->inCount) {
-				UserSlot &slot = m->in[b.index];
-				slot.queued = false;
-				slot.submitted = false;
-				pushBufferLocked(l, m, TypeOutputMplane, b.index, slot, 0U, 0U, 0U, b.timestamp);
+			if (b.type == BALDUR_HFI_BUF_BITSTREAM) {
+				if (b.index < m->inCount) {
+					UserSlot &slot = m->in[b.index];
+					slot.queued = false;
+					slot.submitted = false;
+					pushBufferLocked(l, m, TypeOutputMplane, b.index, slot, 0U, 0U, 0U, b.timestamp);
+				}
+				return;
 			}
-			return;
 		}
 		m->failed = true;
 		iris_media_stats[4] = iris_media_stats[4] + 1U;
@@ -449,7 +466,12 @@ void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
 	case BALDUR_HFI_PROP_BUF_FW_MIN_OUT:
 		if (payload && payloadBytes >= 4U) {
 			const uint32_t cnt = readLe32(payload);
-			if (cnt >= 1U && cnt <= MaxCaptures) m->subMinOut = cnt;
+			if (!cnt || cnt > MaxCaptures) {
+				m->failed = true;
+				pushEventLocked(l, m, EvtError, 0U);
+				return;
+			}
+			m->subMinOut = cnt;
 		}
 		break;
 	case BALDUR_HFI_PROP_PIC_ORDER_CNT:
@@ -489,15 +511,15 @@ void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
 				pushEventLocked(l, m, EvtError, 0U);
 				break;
 			}
-			uint32_t minOut = m->subMinOut ? m->subMinOut : 4U;
-			if (minOut < 4U) minOut = 4U;
-			if (minOut > MaxCaptures) minOut = MaxCaptures;
-			if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, m->fwWidth, m->fwHeight, minOut, ten, &m->plan)) {
+			const uint32_t minOut = m->subMinOut ? m->subMinOut : 4U;
+			struct baldur_iris_dec_buf_plan next = {};
+			if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, m->fwWidth, m->fwHeight, minOut, ten, &next)) {
 				iris_media_stats[3] = iris_media_stats[3] + 1U;
 				m->failed = true;
 				pushEventLocked(l, m, EvtError, 0U);
 				break;
 			}
+			m->plan          = next;
 			m->tenBit        = ten;
 			m->haveInfo      = true;
 			m->needPscReconf = true;
@@ -527,13 +549,23 @@ void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
 					UserSlot &slot = m->out[b.index];
 					slot.queued    = false;
 					slot.submitted = false;
-					if (b.data_size > 0U && slot.memory) {
-						baldur_iris_dev_sync_desc(slot.memory, slot.length);
-					}
-					uint32_t bf = 0U;
+					const bool bad = info && (info->corrupt || info->overflow);
+					const bool hidden = info && ((info->picture & BALDUR_HFI_PICTURE_NOSHOW) != 0U) && !bad;
 					const bool isLast = (b.flags & BALDUR_HFI_BUF_FW_FLAG_LAST) != 0U;
+					uint32_t bf = 0U;
+					if (bad) bf |= BufFlagError;
 					if (isLast) bf |= BufFlagLast;
-					if (b.data_size > 0U) iris_media_stats[11] = iris_media_stats[11] + 1U;
+					uint32_t used   = hidden ? 0U : b.data_size;
+					uint32_t offset = hidden ? 0U : b.data_offset;
+					if (offset > slot.length || used > slot.length - offset) {
+						bf |= BufFlagError;
+						used = 0U;
+						offset = 0U;
+					}
+					if (used > 0U && !(bf & BufFlagError)) {
+						if (slot.memory) baldur_iris_dev_sync_desc(slot.memory, slot.length);
+						iris_media_stats[11] = iris_media_stats[11] + 1U;
+					}
 					bool emitEos = false;
 					if (isLast && m->draining) {
 						m->draining     = false;
@@ -541,8 +573,18 @@ void onHfiPacketLocked(void *, uint32_t sid, uint32_t type, uint32_t flags,
 						emitEos         = true;
 					}
 					pushBufferLocked(l, m, TypeCaptureMplane, b.index, slot,
-					                 b.data_size, b.data_offset, bf, b.timestamp);
+					                 used, offset, bf, b.timestamp);
 					if (emitEos) pushEventLocked(l, m, EvtEvent, EventEos);
+				}
+			} else if (b.type != BALDUR_HFI_BUF_DPB &&
+			           (b.flags & BALDUR_HFI_BUF_FW_FLAG_RELEASE_DONE) != 0U) {
+				for (uint32_t i = 0U; i < m->oldList.count; ++i) {
+					if (m->oldList.d[i].type == b.type &&
+					    m->oldIntBufs[i].iova != 0U &&
+					    m->oldIntBufs[i].iova == static_cast<uint32_t>(b.base_address)) {
+						baldur_iris_dev_free_buf(&m->oldIntBufs[i]);
+						break;
+					}
 				}
 			}
 		}
@@ -686,10 +728,20 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 	if (!hfi || !baldur_iris_dev_ready()) return Enodev;
 	baldur_iris_hfi_set_session_cb(hfi, onHfiPacketLocked, nullptr);
 
+	const bool vpx = (m->codec == BALDUR_IRIS_CODEC_VP9 || m->codec == BALDUR_IRIS_CODEC_AV1);
+	const uint32_t hintDepth = vpx ? (f->planes[0].reserved[1] ? f->planes[0].reserved[1] : 8U) : 8U;
+	const uint32_t hintProfile = vpx ? f->planes[0].reserved[0] : 0U;
+	if (vpx && hintDepth != 8U && hintDepth != 10U) return Einval;
+	if (m->codec == BALDUR_IRIS_CODEC_VP9 &&
+	    !((hintProfile == 0U && hintDepth == 8U) || (hintProfile == 2U && hintDepth == 10U))) {
+		return Einval;
+	}
+	if (m->codec == BALDUR_IRIS_CODEC_AV1 && hintProfile != 0U) return Einval;
+
 	const uint32_t codecAlign = (m->codec == BALDUR_IRIS_CODEC_H264) ? 16U : 32U;
 	const uint32_t codedW     = alignUp(f->width, codecAlign);
 	const uint32_t codedH     = alignUp(f->height, codecAlign);
-	if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, codedW, codedH, 4U, false, &m->plan)) return Einval;
+	if (!baldur_iris_vpu4x_plan_decode_ex(m->codec, codedW, codedH, 4U, hintDepth == 10U, &m->plan)) return Einval;
 	m->codecSet = true;
 	m->width    = codedW;
 	m->height   = codedH;
@@ -702,7 +754,7 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 	m->subRes         = (codedW << 16) | (codedH & 0xFFFFU);
 	m->subCrop[0]     = 0U;
 	m->subCrop[1]     = ((codedW - f->width) << 16) | ((codedH - f->height) & 0xFFFFU);
-	m->subBitDepth    = 0x00080008U;
+	m->subBitDepth    = (hintDepth == 10U) ? 0x000A000AU : 0x00080008U;
 	m->subCodedFrames = 1U;
 	m->subMinOut      = 4U;
 	m->subPoc         = 0U;
@@ -717,7 +769,7 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 		m->subLevel   = 11U;
 		m->subTier    = 1U;
 	} else if (m->codec == BALDUR_IRIS_CODEC_VP9) {
-		m->subProfile = 2U;
+		m->subProfile = hintProfile;
 		m->subLevel   = 11U;
 		m->subTier    = 0U;
 	} else {
@@ -765,7 +817,9 @@ int ioctlSetFormatLocked(IOLock *l, MediaSession *m, V4l2Format *f) {
 		cfgOk = baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		            BALDUR_HFI_PROP_AV1_FILM_GRAIN, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subFilmGrain) &&
 		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
-		            BALDUR_HFI_PROP_AV1_SUPER_BLOCK, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subSuperBlock);
+		            BALDUR_HFI_PROP_AV1_SUPER_BLOCK, BALDUR_HFI_PAYLOAD_U32_ENUM, m->subSuperBlock) &&
+		        baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
+		            BALDUR_HFI_PROP_AV1_DRAP_CONFIG, BALDUR_HFI_PAYLOAD_U32, 0U);
 	}
 	if (cfgOk && m->codec != BALDUR_IRIS_CODEC_VP9) {
 		cfgOk = baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
@@ -902,24 +956,15 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 	}
 	static const uint32_t kInSubProps[]  = { BALDUR_HFI_PROP_NO_OUTPUT };
 	static const uint32_t kOutSubProps[] = { BALDUR_HFI_PROP_PICTURE_TYPE, BALDUR_HFI_PROP_CABAC_SESSION };
-	static const uint32_t kIntTypes[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_BUF_PERSIST, BALDUR_HFI_BUF_BIN, BALDUR_HFI_BUF_LINE,
-		BALDUR_HFI_BUF_COMV, BALDUR_HFI_BUF_NON_COMV,
-	};
-	static const uint32_t kIntPorts[BALDUR_IRIS_INT_BUF_CNT] = {
-		BALDUR_HFI_PORT_NONE, BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM,
-		BALDUR_HFI_PORT_BITSTREAM, BALDUR_HFI_PORT_BITSTREAM,
-	};
 
 	if (type == TypeOutputMplane) {
 		if (m->startedIn) return 0;
-		const uint32_t sizes[BALDUR_IRIS_INT_BUF_CNT] = {
-			m->plan.persist_bytes, m->plan.bin_bytes, m->plan.line_bytes,
-			m->plan.comv_bytes, m->plan.non_comv_bytes,
-		};
-		for (uint32_t i = 0U; i < BALDUR_IRIS_INT_BUF_CNT; ++i) {
+		struct baldur_iris_int_list initList = {};
+		if (!baldur_iris_list(&m->plan, &initList)) return Einval;
+		m->activeList = initList;
+		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
 			if (!m->intBufs[i].iova) {
-				if (!baldur_iris_dev_alloc_buf(sizes[i], &m->intBufs[i])) return Enomem;
+				if (!baldur_iris_dev_alloc_buf(m->activeList.d[i].bytes, &m->intBufs[i])) return Enomem;
 				memset(m->intBufs[i].va, 0, m->intBufs[i].size);
 				baldur_iris_dev_sync_kva(m->intBufs[i].va, m->intBufs[i].size, false);
 			}
@@ -930,13 +975,7 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 				return Eio;
 			}
 		}
-		if (!queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_PERSIST], kIntPorts[INT_PERSIST], &m->intBufs[INT_PERSIST], false) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_BIN], kIntPorts[INT_BIN], &m->intBufs[INT_BIN], false) ||
-		    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
-		        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, m->plan.min_output_count) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_COMV], kIntPorts[INT_COMV], &m->intBufs[INT_COMV], false) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_NON_COMV], kIntPorts[INT_NON_COMV], &m->intBufs[INT_NON_COMV], false) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_LINE], kIntPorts[INT_LINE], &m->intBufs[INT_LINE], false) ||
+		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, false) ||
 		    !baldur_iris_hfi_enqueue_subscribe_mode(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		        BALDUR_HFI_MODE_PSC, pscList, pscCnt) ||
 		    !baldur_iris_hfi_enqueue_subscribe_mode(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
@@ -956,9 +995,8 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 	for (uint32_t i = 0U; i < m->dpbCount; ++i) {
 		if (m->dpbBufs[i].handle || m->dpbBufs[i].iova) baldur_iris_dev_free_buf(&m->dpbBufs[i]);
 	}
-	m->dpbCount = m->subMinOut ? m->subMinOut : 4U;
-	if (m->dpbCount < 4U) m->dpbCount = 4U;
-	if (m->dpbCount > BALDUR_IRIS_MAX_OUT_BUFS) m->dpbCount = BALDUR_IRIS_MAX_OUT_BUFS;
+	m->dpbCount = m->plan.dpb_count;
+	if (!m->dpbCount || m->dpbCount > BALDUR_IRIS_MAX_OUT_BUFS) return Einval;
 	for (uint32_t i = 0U; i < m->dpbCount; ++i) {
 		if (!baldur_iris_dev_alloc_buf(m->plan.dpb_bytes, &m->dpbBufs[i])) return Enomem;
 		memset(m->dpbBufs[i].va, 0, m->dpbBufs[i].size);
@@ -983,31 +1021,51 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 	}
 
 	if (m->needPscReconf) {
-		const uint32_t newSizes[BALDUR_IRIS_INT_BUF_CNT] = {
-			m->plan.persist_bytes, m->plan.bin_bytes, m->plan.line_bytes,
-			m->plan.comv_bytes, m->plan.non_comv_bytes,
-		};
-		static const uint32_t kOrder[4] = { INT_BIN, INT_COMV, INT_NON_COMV, INT_LINE };
-		for (uint32_t k = 0U; k < 4U; ++k) {
-			const uint32_t idx = kOrder[k];
-			if (m->oldIntBufs[idx].handle || m->oldIntBufs[idx].iova) {
-				baldur_iris_dev_free_buf(&m->oldIntBufs[idx]);
+		struct baldur_iris_int_list nextList = {};
+		if (!baldur_iris_list(&m->plan, &nextList)) return Einval;
+		for (uint32_t i = 0U; i < BALDUR_IRIS_INT_BUF_CNT; ++i) {
+			if (m->oldIntBufs[i].handle || m->oldIntBufs[i].iova) {
+				baldur_iris_dev_free_buf(&m->oldIntBufs[i]);
 			}
-			m->oldIntBufs[idx] = m->intBufs[idx];
-			memset(&m->intBufs[idx], 0, sizeof(m->intBufs[idx]));
-			if (!queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[idx], kIntPorts[idx], &m->oldIntBufs[idx], true)) {
-				return Eio;
-			}
-			if (!baldur_iris_dev_alloc_buf(newSizes[idx], &m->intBufs[idx])) return Enomem;
-			memset(m->intBufs[idx].va, 0, m->intBufs[idx].size);
-			baldur_iris_dev_sync_kva(m->intBufs[idx].va, m->intBufs[idx].size, false);
 		}
-		if (!queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_BIN], kIntPorts[INT_BIN], &m->intBufs[INT_BIN], false) ||
-		    !baldur_iris_hfi_enqueue_session_prop_u32(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
-		        BALDUR_HFI_PROP_COMV_BUF_COUNT, BALDUR_HFI_PAYLOAD_U32, m->dpbCount) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_COMV], kIntPorts[INT_COMV], &m->intBufs[INT_COMV], false) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_NON_COMV], kIntPorts[INT_NON_COMV], &m->intBufs[INT_NON_COMV], false) ||
-		    !queueInternalBufLocked(hfi, m->hfiSid, kIntTypes[INT_LINE], kIntPorts[INT_LINE], &m->intBufs[INT_LINE], false)) {
+		m->oldList = {};
+		struct baldur_iris_buf_mem persistMem = {};
+		bool keepPersist = false;
+		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
+			const auto &d = m->activeList.d[i];
+			if (d.type == BALDUR_HFI_BUF_PERSIST &&
+			    nextList.count > 0U &&
+			    nextList.d[0].type == BALDUR_HFI_BUF_PERSIST &&
+			    m->intBufs[i].iova != 0U &&
+			    m->intBufs[i].size >= nextList.d[0].bytes) {
+				persistMem = m->intBufs[i];
+				memset(&m->intBufs[i], 0, sizeof(m->intBufs[i]));
+				keepPersist = true;
+				continue;
+			}
+			const uint32_t oi = m->oldList.count;
+			if (oi < BALDUR_IRIS_INT_BUF_CNT) {
+				m->oldList.d[oi] = d;
+				m->oldIntBufs[oi] = m->intBufs[i];
+				m->oldList.count++;
+				memset(&m->intBufs[i], 0, sizeof(m->intBufs[i]));
+				if (!queueInternalBufLocked(hfi, m->hfiSid, d.type, d.port, &m->oldIntBufs[oi], true)) {
+					return Eio;
+				}
+			}
+		}
+		m->activeList = nextList;
+		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
+			const auto &d = m->activeList.d[i];
+			if (d.type == BALDUR_HFI_BUF_PERSIST && keepPersist) {
+				m->intBufs[i] = persistMem;
+				continue;
+			}
+			if (!baldur_iris_dev_alloc_buf(d.bytes, &m->intBufs[i])) return Enomem;
+			memset(m->intBufs[i].va, 0, m->intBufs[i].size);
+			baldur_iris_dev_sync_kva(m->intBufs[i].va, m->intBufs[i].size, false);
+		}
+		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, keepPersist)) {
 			return Eio;
 		}
 	}

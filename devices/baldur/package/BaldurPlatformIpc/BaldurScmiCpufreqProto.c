@@ -66,10 +66,11 @@ wuji_scmi_perf_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
 	uint32_t rx_n = 0U;
 	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LEVEL_GET, WUJI_SCMI_PROTO_PERF, 0x10U);
 	int rc = tr->xfer(tr->ctx, hdr, tx, 1U, rx, 4U, &rx_n);
-	if (rc != 0 || rx_n < 2U) return -2;
+	if (rc != 0 || rx_n < 1U) return -2;
 	int32_t st = (int32_t)rx[0];
 	if (scmi_status_out) *scmi_status_out = st;
 	if (st != 0) return -3;
+	if (rx_n < 2U) return -2;
 	*perf_out = rx[1];
 	return 0;
 }
@@ -91,40 +92,83 @@ wuji_scmi_perf_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
 }
 
 int
-wuji_scmi_perf_limits_get(const struct wuji_scmi_transport *tr, uint32_t domain_id,
-                          uint32_t *range_max_out, uint32_t *range_min_out,
-                          int32_t *scmi_status_out)
+wuji_limits_capture(const struct wuji_scmi_transport *tr,
+                    uint32_t d,
+                    int set,
+                    uint32_t hi,
+                    uint32_t lo,
+                    struct wuji_limits *z)
 {
-	if (!tr || !tr->xfer) return -1;
-	uint32_t tx[1] = { domain_id };
-	uint32_t rx[4] = { 0, 0, 0, 0 };
-	uint32_t rx_n = 0U;
-	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LIMITS_GET, WUJI_SCMI_PROTO_PERF, 0x12U);
-	int rc = tr->xfer(tr->ctx, hdr, tx, 1U, rx, 4U, &rx_n);
-	if (rc != 0 || rx_n < 3U) return -2;
-	int32_t st = (int32_t)rx[0];
-	if (scmi_status_out) *scmi_status_out = st;
-	if (st != 0) return -3;
-	if (range_max_out) *range_max_out = rx[1];
-	if (range_min_out) *range_min_out = rx[2];
+	if (!z) return -1;
+
+	*z = (struct wuji_limits){
+		INT32_MIN, -1, INT32_MIN, hi, lo
+	};
+
+	if (!tr || !tr->xfer)
+		return -1;
+
+	uint32_t tx[3] = { d, hi, lo };
+	uint32_t rx[26] = { 0 };
+	uint32_t n = 0;
+
+	uint32_t h = wuji_scmi_make_header(
+		set ? WUJI_SCMI_MSG_LIMITS_SET : WUJI_SCMI_MSG_LIMITS_GET,
+		WUJI_SCMI_PROTO_PERF,
+		set ? 0x13U : 0x12U
+	);
+
+	z->io = tr->xfer(
+		tr->ctx, h, tx, set ? 3U : 1U,
+		rx, 26U, &n
+	);
+
+	if (z->io || !n)
+		return (z->rc = -2);
+
+	z->st = (int32_t)rx[0];
+
+	if (z->st)
+		return (z->rc = -3);
+
+	if (n != (set ? 1U : 3U))
+		return (z->rc = -2);
+
+	if (!set) {
+		z->max = rx[1];
+		z->min = rx[2];
+	}
+
+	z->rc = 0;
 	return 0;
 }
 
 int
-wuji_scmi_perf_limits_set(const struct wuji_scmi_transport *tr, uint32_t domain_id,
-                          uint32_t range_max, uint32_t range_min,
-                          int32_t *scmi_status_out)
+wuji_scmi_perf_limits_get(const struct wuji_scmi_transport *tr, uint32_t d,
+                          uint32_t *hi, uint32_t *lo, int32_t *st)
 {
-	if (!tr || !tr->xfer) return -1;
-	uint32_t tx[3] = { domain_id, range_max, range_min };
-	uint32_t rx[4] = { 0, 0, 0, 0 };
-	uint32_t rx_n = 0U;
-	uint32_t hdr = wuji_scmi_make_header(WUJI_SCMI_MSG_LIMITS_SET, WUJI_SCMI_PROTO_PERF, 0x13U);
-	int rc = tr->xfer(tr->ctx, hdr, tx, 3U, rx, 4U, &rx_n);
-	if (rc != 0 || rx_n < 1U) return -2;
-	int32_t st = (int32_t)rx[0];
-	if (scmi_status_out) *scmi_status_out = st;
-	return (st == 0) ? 0 : -3;
+	struct wuji_limits z;
+
+	int r = wuji_limits_capture(tr, d, 0, 0, 0, &z);
+
+	if (st) *st = z.st;
+	if (!r && hi) *hi = z.max;
+	if (!r && lo) *lo = z.min;
+
+	return r;
+}
+
+int
+wuji_scmi_perf_limits_set(const struct wuji_scmi_transport *tr, uint32_t d,
+                          uint32_t hi, uint32_t lo, int32_t *st)
+{
+	struct wuji_limits z;
+
+	int r = wuji_limits_capture(tr, d, 1, hi, lo, &z);
+
+	if (st) *st = z.st;
+
+	return r;
 }
 
 int
@@ -246,9 +290,11 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 				}
 				if (dom->opp_count > 0U && dom->opp_perf[dom->opp_count - 1U] == set_arg &&
 				    dom->opp_mhz[dom->opp_count - 1U] == mhz) continue;
-				dom->opp_perf[dom->opp_count] = set_arg;
-				dom->opp_lidx[dom->opp_count] = l_idx;
-				dom->opp_mhz[dom->opp_count]  = mhz;
+				dom->raw_perf[dom->opp_count]   = perf_val;
+				dom->indicative[dom->opp_count] = (stride == 5U) ? rx[2U + k * stride + 3U] : 0U;
+				dom->opp_perf[dom->opp_count]   = set_arg;
+				dom->opp_lidx[dom->opp_count]   = l_idx;
+				dom->opp_mhz[dom->opp_count]    = mhz;
 				dom->opp_count++;
 			}
 			level_idx += ret_cnt;
@@ -263,6 +309,8 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 					uint32_t tp = dom->opp_perf[a]; dom->opp_perf[a] = dom->opp_perf[b]; dom->opp_perf[b] = tp;
 					uint32_t tl = dom->opp_lidx[a]; dom->opp_lidx[a] = dom->opp_lidx[b]; dom->opp_lidx[b] = tl;
 					uint32_t tm = dom->opp_mhz[a];  dom->opp_mhz[a]  = dom->opp_mhz[b];  dom->opp_mhz[b]  = tm;
+					uint32_t trp = dom->raw_perf[a]; dom->raw_perf[a] = dom->raw_perf[b]; dom->raw_perf[b] = trp;
+					uint32_t ti = dom->indicative[a]; dom->indicative[a] = dom->indicative[b]; dom->indicative[b] = ti;
 				}
 			}
 		}
@@ -284,13 +332,15 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 		}
 
 		/* 6. PERF_LIMITS_GET (0x06): inspect boot min/max clamp (non-fatal if unsupported) */
-		uint32_t lmax = 0U, lmin = 0U;
 		int32_t opt_st = 0;
-		if (wuji_scmi_perf_limits_get(tr, d, &lmax, &lmin, &opt_st) == 0) {
-			dom->lim_init_max = lmax;
-			dom->lim_init_min = lmin;
-			dom->lim_max      = lmax;
-			dom->lim_min      = lmin;
+		dom->set = dom->after = (struct wuji_limits){
+			INT32_MIN, 1, INT32_MIN, 0U, 0U
+		};
+		dom->level_rc = 1;
+		dom->level_st = INT32_MIN;
+		if (!wuji_limits_capture(tr, d, 0, 0U, 0U, &dom->before)) {
+			dom->lim_init_max = dom->lim_max = dom->before.max;
+			dom->lim_init_min = dom->lim_min = dom->before.min;
 		}
 
 		/* 7. PERF_DESCRIBE_FASTCHANNEL (0x0B): mandatory on SM8850 PDP (ClockDxe.efi 0x4c88, 0x50a0) */

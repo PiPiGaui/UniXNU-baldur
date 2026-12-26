@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import plistlib
+import struct
 import subprocess
 import tempfile
 
@@ -170,13 +172,129 @@ static void test_iris_buf_and_bitstream(void) {
     assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_VP9, 1920U, 1080U, 8U, true, &plan));
     assert(plan.line_bytes >= 0x1D7800U && plan.raw.total_bytes == 6266880U);
     assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 1920U, 1080U, 8U, false, &plan));
-    assert(plan.persist_bytes >= 4U * 1024U * 1024U && plan.raw.total_bytes == 3133440U);
+    assert(plan.persist_bytes == 2023424U && plan.raw.total_bytes == 3133440U);
 
     assert(sizeof(baldur_iris_test_h264_128x128) == 307U);
     assert(baldur_iris_test_h264_128x128[0] == 0x00U && baldur_iris_test_h264_128x128[3] == 0x01U);
     /* Verify freestanding CRC32 against known IEEE 802.3 vector "123456789" -> 0xCBF43926 */
     const uint8_t vec[9] = { '1','2','3','4','5','6','7','8','9' };
     assert(baldur_iris_crc32_plane(vec, 9U, 9U, 1U) == 0xCBF43926U);
+}
+
+static void test_iris_r167_buffers(void) {
+    struct baldur_iris_dec_buf_plan p;
+    struct baldur_iris_int_list l;
+
+    /* H.264 & HEVC preserve original 5-buffer descriptor list with zero PARTIAL */
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_H264, 1920U, 1088U, 4U, false, &p));
+    assert(p.partial_bytes == 0U && p.dpb_count == 4U && p.comv_count == 4U);
+    assert(baldur_iris_list(&p, &l) && l.count == 5U &&
+           l.d[3].type == BALDUR_HFI_BUF_NON_COMV && l.d[4].type == BALDUR_HFI_BUF_LINE);
+
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_HEVC, 1920U, 1088U, 8U, true, &p));
+    assert(p.partial_bytes == 0U && p.dpb_count == 8U && p.comv_count == 8U);
+    assert(baldur_iris_list(&p, &l) && l.count == 5U &&
+           l.d[3].type == BALDUR_HFI_BUF_NON_COMV && l.d[4].type == BALDUR_HFI_BUF_LINE);
+
+    /* VP9 1080p 8-bit & 10-bit: exact Kaanapali VPU 4.0 geometry, 3 internal buffers */
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_VP9, 1920U, 1088U, 8U, false, &p));
+    assert(p.persist_bytes == 18190336U && p.bin_bytes == 15667200U && p.line_bytes == 1843200U);
+    assert(p.comv_bytes == 0U && p.non_comv_bytes == 0U && p.partial_bytes == 0U);
+    assert(p.comv_count == 0U && p.dpb_count == 8U);
+    assert(baldur_iris_list(&p, &l) && l.count == 3U);
+    assert(l.d[0].type == BALDUR_HFI_BUF_PERSIST && l.d[0].port == BALDUR_HFI_PORT_NONE);
+    assert(l.d[1].type == BALDUR_HFI_BUF_BIN && l.d[2].type == BALDUR_HFI_BUF_LINE);
+
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_VP9, 1920U, 1088U, 8U, true, &p));
+    assert(p.line_bytes == 2686976U && p.raw.y_stride == 3840U && p.raw.total_bytes == 6266880U);
+
+    /* AV1 1080p 8-bit, 4K 10-bit, 128x128: exact Kaanapali VPU 4.0 geometry, DRAP=0, 11 DPBs, PARTIAL_DATA */
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 1920U, 1088U, 8U, false, &p));
+    assert(p.persist_bytes == 2023424U && p.bin_bytes == 15667200U && p.line_bytes == 1765376U);
+    assert(p.comv_bytes == 6082560U && p.non_comv_bytes == 0U && p.partial_bytes == 4628480U);
+    assert(p.min_output_count == 8U && p.dpb_count == 11U && p.comv_count == 8U);
+    assert(baldur_iris_list(&p, &l) && l.count == 5U);
+    assert(l.d[0].type == BALDUR_HFI_BUF_PERSIST && l.d[1].type == BALDUR_HFI_BUF_BIN &&
+           l.d[2].type == BALDUR_HFI_BUF_COMV && l.d[3].type == BALDUR_HFI_BUF_LINE &&
+           l.d[4].type == BALDUR_HFI_BUF_PARTIAL_DATA &&
+           l.d[4].port == BALDUR_HFI_PORT_BITSTREAM && l.d[4].bytes == 4628480U);
+
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 3840U, 2176U, 8U, true, &p));
+    assert(p.line_bytes == 3657728U && p.comv_bytes == 22978560U &&
+           p.partial_bytes == 16818176U && p.dpb_count == 11U);
+
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 128U, 128U, 4U, false, &p));
+    assert(p.comv_bytes == 24576U && p.partial_bytes == 106496U);
+
+    assert(!baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 1920U, 1088U, 0U, false, &p));
+    assert(!baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 1920U, 1088U, 25U, false, &p));
+}
+
+static void test_iris_r167_av1(void) {
+    struct baldur_av1_scan r;
+#define AV1_CASE(bytes, valid, is_sync) do {                 \
+    static const uint8_t b[] = bytes;                        \
+    bool ok = baldur_av1_scan_obus(                          \
+        b, (uint32_t)sizeof(b) - 1U,                         \
+        false, false, false, &r);                            \
+    assert(ok == (valid));                                   \
+    if (ok) assert(r.sync == (is_sync));                     \
+} while (0)
+    AV1_CASE("\x0a\x01\x00\x32\x01\x10", true, true);
+    AV1_CASE("\x12\x00\x0a\x01\x00\x1a\x01\x10", true, true);
+    assert(r.td == 2U);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x30", true, false);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x00", true, false);
+    assert(!r.shown);
+    AV1_CASE("\x0a\x01\x00\x1a\x01\x88", true, false);
+    assert(r.shown);
+    AV1_CASE("\x0a\x01\x18\x32\x01\x00", true, true);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x20\x32\x01\x30", true, false);
+    assert(r.shown);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x10\x32\x01\x30", false, false);
+    AV1_CASE("\x0a\x01\x00\x32\x81\x00\x10", true, true);
+    AV1_CASE("\x0a\x01\x00\x36\x20\x01\x10", true, true);
+    AV1_CASE("\x0a\x01\x00\x30\x10", true, true);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x80", false, false);
+    AV1_CASE("\x0a\x01\x00\x32\x02\x10", false, false);
+    AV1_CASE("\x0a\x01\x00\x32\x80\x80\x80\x80\x80\x80\x80\x80\x00", false, false);
+    AV1_CASE("\x0a\x01\x00", false, false);
+    AV1_CASE("\x32\x01\x10", false, false);
+    AV1_CASE("\x0a\x01\x00\x32\x01\x10\x12\x00", false, false);
+    AV1_CASE("\x0a\x01\x08\x1a\x01\x10", false, false);
+#undef AV1_CASE
+
+    const uint8_t cfg[] = { 0x0a, 0x01, 0x00 };
+    assert(baldur_av1_scan_obus(cfg, sizeof(cfg), false, false, true, &r));
+    assert(r.known && !r.reduced && !r.frame);
+
+    const uint8_t external[] = { 0x32, 0x01, 0x10 };
+    assert(baldur_av1_scan_obus(external, sizeof(external), true, false, false, &r));
+    assert(r.key && r.shown && !r.sync);
+}
+
+static void test_iris_r167_vp9(void) {
+    bool sync = false, hidden = false;
+    const uint8_t key0[] = { 0x82, 0x49, 0x83, 0x42 };
+    const uint8_t key2[] = { 0x92, 0x49, 0x83, 0x42 };
+    const uint8_t inter[] = { 0x86, 0x00 };
+    const uint8_t altref[] = { 0x84, 0x00 };
+    const uint8_t existing[] = { 0x88 };
+    const uint8_t super[] = { 0x84, 0x00, 0x86, 0x00, 0xc1, 0x02, 0x02, 0xc1 };
+    const uint8_t broken[] = { 0x84, 0x00, 0x86, 0x00, 0xc1, 0x02, 0xff, 0xc1 };
+    /* Single frame whose last entropy byte happens to equal 0xC1 (VP9 B.2.1 header marker mismatch) */
+    const uint8_t random_c1_tail[] = { 0x86, 0x00, 0x12, 0x34, 0x56, 0xc1 };
+
+    assert(baldur_vp9_scan(key0, sizeof(key0), 0U, &sync, &hidden) && sync && !hidden);
+    assert(baldur_vp9_scan(key2, sizeof(key2), 2U, &sync, &hidden) && sync && !hidden);
+    assert(!baldur_vp9_scan(key2, sizeof(key2), 0U, &sync, &hidden));
+    assert(baldur_vp9_scan(inter, sizeof(inter), 0U, &sync, &hidden) && !sync && !hidden);
+    assert(baldur_vp9_scan(altref, sizeof(altref), 0U, &sync, &hidden) && !sync && hidden);
+    assert(baldur_vp9_scan(existing, sizeof(existing), 0U, &sync, &hidden) && !sync && !hidden);
+    assert(baldur_vp9_scan(super, sizeof(super), 0U, &sync, &hidden) && !sync && !hidden);
+    assert(!baldur_vp9_scan(broken, sizeof(broken), 0U, &sync, &hidden));
+    assert(!baldur_vp9_scan(key0, 0U, 0U, &sync, &hidden));
+    assert(baldur_vp9_scan(random_c1_tail, sizeof(random_c1_tail), 0U, &sync, &hidden) && !sync && !hidden);
 }
 
 /* ---- 2. Mock VPU Firmware responding to BaldurIrisSession over real 456B qtbl ---- */
@@ -199,13 +317,19 @@ struct mock_hfi_pkt {
     uint32_t size, type, flags, payload_info, port, packet_id, reserved[2];
 };
 
+struct mock_alloc {
+    uint32_t iova;
+    uint32_t size;
+    uint8_t *va;
+    bool live;
+};
+
 struct mock_vpu {
     struct baldur_iris_hfi_state *hfi;
     uint8_t *uc_va;
     uint32_t next_iova;
-    uint32_t raw_iova[8];
-    uint8_t *raw_va[8];
-    uint32_t raw_cnt;
+    struct mock_alloc allocs[64];
+    uint32_t alloc_cnt;
     uint32_t dpb_cnt;
     uint32_t opb_seen;
     uint32_t crop_8b_seen;
@@ -217,29 +341,48 @@ struct mock_vpu {
     uint32_t out_done;
 };
 
-static void mock_push_msg(struct mock_vpu *v, uint32_t sid, uint32_t type, uint32_t flags,
-                          uint32_t pinfo, uint32_t port, const void *pl, uint32_t pl_sz) {
+struct mock_pkt_spec {
+    uint32_t type;
+    uint32_t flags;
+    uint32_t pinfo;
+    uint32_t port;
+    const void *pl;
+    uint32_t pl_sz;
+};
+
+static void mock_push_multi(struct mock_vpu *v, uint32_t sid,
+                            const struct mock_pkt_spec *specs, uint32_t count) {
     struct mock_qtbl *qt = (struct mock_qtbl *)v->uc_va;
     struct mock_qhdr *mq = &qt->q_hdr[1];
     uint8_t *qbase = v->uc_va + BALDUR_IRIS_QTBL_BYTES + BALDUR_IRIS_IFACEQ_QUEUE_SIZE;
-    uint8_t pktbuf[256];
+    uint8_t pktbuf[512];
     struct mock_hfi_hdr hdr = {};
-    struct mock_hfi_pkt pkt = {};
-    pkt.size = (uint32_t)sizeof(pkt) + pl_sz;
-    pkt.type = type;
-    pkt.flags = flags;
-    pkt.payload_info = pinfo;
-    pkt.port = port;
-    pkt.packet_id = 1U;
-    hdr.size = (uint32_t)sizeof(hdr) + pkt.size;
+    uint32_t total = (uint32_t)sizeof(hdr);
+    for (uint32_t i = 0; i < count; ++i) total += (uint32_t)sizeof(struct mock_hfi_pkt) + specs[i].pl_sz;
+    assert(total <= sizeof(pktbuf) && (total & 3U) == 0U);
+    hdr.size = total;
     hdr.session_id = sid;
     hdr.header_id = 1U;
-    hdr.num_packets = 1U;
+    hdr.num_packets = count;
     memcpy(pktbuf, &hdr, sizeof(hdr));
-    memcpy(pktbuf + sizeof(hdr), &pkt, sizeof(pkt));
-    if (pl && pl_sz) memcpy(pktbuf + sizeof(hdr) + sizeof(pkt), pl, pl_sz);
-    uint32_t words = hdr.size / 4U;
-    uint32_t qwords = mq->q_size / 4U;
+    uint32_t off = (uint32_t)sizeof(hdr);
+    for (uint32_t i = 0; i < count; ++i) {
+        struct mock_hfi_pkt pkt = {};
+        pkt.size = (uint32_t)sizeof(pkt) + specs[i].pl_sz;
+        pkt.type = specs[i].type;
+        pkt.flags = specs[i].flags;
+        pkt.payload_info = specs[i].pinfo;
+        pkt.port = specs[i].port;
+        pkt.packet_id = i + 1U;
+        memcpy(pktbuf + off, &pkt, sizeof(pkt));
+        off += (uint32_t)sizeof(pkt);
+        if (specs[i].pl && specs[i].pl_sz) {
+            memcpy(pktbuf + off, specs[i].pl, specs[i].pl_sz);
+            off += specs[i].pl_sz;
+        }
+    }
+    uint32_t words = total / 4U;
+    uint32_t qwords = mq->q_size;
     uint32_t widx = mq->write_idx;
     for (uint32_t i = 0; i < words; ++i) {
         uint32_t w = 0;
@@ -249,11 +392,17 @@ static void mock_push_msg(struct mock_vpu *v, uint32_t sid, uint32_t type, uint3
     mq->write_idx = (widx + words) % qwords;
 }
 
+static void mock_push_msg(struct mock_vpu *v, uint32_t sid, uint32_t type, uint32_t flags,
+                          uint32_t pinfo, uint32_t port, const void *pl, uint32_t pl_sz) {
+    struct mock_pkt_spec spec = { type, flags, pinfo, port, pl, pl_sz };
+    mock_push_multi(v, sid, &spec, 1U);
+}
+
 static void mock_fw_step(struct mock_vpu *v) {
     struct mock_qtbl *qt = (struct mock_qtbl *)v->uc_va;
     struct mock_qhdr *cq = &qt->q_hdr[0];
     uint8_t *qbase = v->uc_va + BALDUR_IRIS_QTBL_BYTES;
-    uint32_t qwords = cq->q_size / 4U;
+    uint32_t qwords = cq->q_size;
     while (cq->read_idx != cq->write_idx) {
         uint32_t ridx = cq->read_idx;
         uint32_t hdr_bytes = 0;
@@ -341,13 +490,13 @@ static void mock_fw_step(struct mock_vpu *v) {
                               BALDUR_HFI_PAYLOAD_STRUCTURE, pkt.port, &hb, sizeof(hb));
                 v->in_done++;
             } else if (hb.type == BALDUR_HFI_BUF_RAW && (hb.flags & BALDUR_HFI_BUF_HOST_FLAG_RELEASE) == 0U) {
-                for (uint32_t k = 0; k < v->raw_cnt; ++k) {
-                    if (v->raw_iova[k] == (uint32_t)hb.base_address && v->raw_va[k]) {
-                        memset(v->raw_va[k], 235, 128U * 32U);
-                        memset(v->raw_va[k] + 128U * 32U, 209, 128U * 32U);
-                        memset(v->raw_va[k] + 128U * 64U, 144, 128U * 32U);
-                        memset(v->raw_va[k] + 128U * 96U, 17, 128U * 32U);
-                        memset(v->raw_va[k] + 128U * 128U, 128, 128U * 64U);
+                for (uint32_t k = 0; k < v->alloc_cnt; ++k) {
+                    if (v->allocs[k].live && v->allocs[k].iova == (uint32_t)hb.base_address && v->allocs[k].va) {
+                        memset(v->allocs[k].va, 235, 128U * 32U);
+                        memset(v->allocs[k].va + 128U * 32U, 209, 128U * 32U);
+                        memset(v->allocs[k].va + 128U * 64U, 144, 128U * 32U);
+                        memset(v->allocs[k].va + 128U * 96U, 17, 128U * 32U);
+                        memset(v->allocs[k].va + 128U * 128U, 128, 128U * 64U);
                     }
                 }
                 hb.data_size = 24576U;
@@ -373,16 +522,24 @@ static bool s_alloc_buf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *o
     out->size = aligned;
     out->handle = out->va;
     v->next_iova += aligned + 4096U;
-    if (aligned == 24576U && v->raw_cnt < 8U) {
-        v->raw_iova[v->raw_cnt] = out->iova;
-        v->raw_va[v->raw_cnt] = out->va;
-        v->raw_cnt++;
+    if (v->alloc_cnt < 64U) {
+        v->allocs[v->alloc_cnt].iova = out->iova;
+        v->allocs[v->alloc_cnt].size = aligned;
+        v->allocs[v->alloc_cnt].va = out->va;
+        v->allocs[v->alloc_cnt].live = true;
+        v->alloc_cnt++;
     }
     return true;
 }
 static void s_free_buf(void *ctx, struct baldur_iris_buf_mem *buf) {
-    (void)ctx;
-    if (buf && buf->va) { free(buf->va); buf->va = NULL; }
+    struct mock_vpu *v = (struct mock_vpu *)ctx;
+    if (buf && buf->va) {
+        for (uint32_t k = 0; k < v->alloc_cnt; ++k) {
+            if (v->allocs[k].va == buf->va) v->allocs[k].live = false;
+        }
+        free(buf->va);
+        buf->va = NULL;
+    }
 }
 static void s_sync(void *ctx, const void *va, size_t bytes) { (void)ctx; (void)va; (void)bytes; }
 static void s_raise_irq(void *ctx) { mock_fw_step((struct mock_vpu *)ctx); }
@@ -421,12 +578,155 @@ static void test_iris_session_decode(void) {
     free(uc);
 }
 
+struct hfi_capture {
+    uint32_t raw_cnt;
+    uint32_t raw_pic[8];
+    bool     raw_corrupt[8];
+    uint32_t psc_cnt;
+    uint32_t psc_seen_res;
+    uint32_t psc_seen_mino;
+    uint32_t last_res;
+    uint32_t last_mino;
+    uint32_t total_cbs;
+};
+
+static void hfi_cap_cb(void *ctx, uint32_t sid, uint32_t type, uint32_t flags,
+                       uint32_t port, uint32_t payload_info,
+                       const uint8_t *payload, uint32_t payload_bytes,
+                       const struct baldur_hfi_frame_info *frame) {
+    (void)sid; (void)flags; (void)port; (void)payload_info;
+    struct hfi_capture *c = (struct hfi_capture *)ctx;
+    c->total_cbs++;
+    if (type == BALDUR_HFI_CMD_BUFFER && payload && payload_bytes >= sizeof(struct baldur_iris_hfi_buffer)) {
+        struct baldur_iris_hfi_buffer b;
+        memcpy(&b, payload, sizeof(b));
+        if (b.type == BALDUR_HFI_BUF_RAW && c->raw_cnt < 8U) {
+            c->raw_pic[c->raw_cnt] = frame ? frame->picture : 0U;
+            c->raw_corrupt[c->raw_cnt] = frame ? frame->corrupt : false;
+            c->raw_cnt++;
+        }
+    } else if (type == BALDUR_HFI_PROP_BITSTREAM_RES && payload && payload_bytes >= 4U) {
+        memcpy(&c->last_res, payload, 4U);
+    } else if (type == BALDUR_HFI_PROP_BUF_FW_MIN_OUT && payload && payload_bytes >= 4U) {
+        memcpy(&c->last_mino, payload, 4U);
+    } else if (type == BALDUR_HFI_CMD_SETTINGS_CHANGE) {
+        c->psc_cnt++;
+        c->psc_seen_res = c->last_res;
+        c->psc_seen_mino = c->last_mino;
+    }
+}
+
+static void test_iris_r167_multipkt_hfi(void) {
+    uint8_t *uc = (uint8_t *)calloc(1U, BALDUR_IRIS_UC_MAP_BYTES);
+    assert(uc != NULL);
+    struct baldur_iris_hfi_state hfi;
+    assert(baldur_iris_hfi_init_region(&hfi, uc, BALDUR_IRIS_UC_MAP_BYTES, 0x25800000U));
+    struct mock_vpu vpu = {};
+    vpu.hfi = &hfi;
+    vpu.uc_va = uc;
+    struct hfi_capture cap = {};
+    hfi.session_cb = hfi_cap_cb;
+    hfi.session_cb_ctx = &cap;
+
+    struct baldur_iris_hfi_buffer raw = {};
+    raw.type = BALDUR_HFI_BUF_RAW;
+    raw.index = 0U;
+    raw.data_size = 4096U;
+    raw.flags = BALDUR_HFI_BUF_FW_FLAG_RELEASE_DONE;
+    uint32_t noshow = BALDUR_HFI_PICTURE_NOSHOW;
+
+    /* H1: PICTURE_TYPE NOSHOW then RAW */
+    struct mock_pkt_spec h1[2] = {
+        { BALDUR_HFI_PROP_PICTURE_TYPE, 0U, BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_RAW, &noshow, 4U },
+        { BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS, BALDUR_HFI_PAYLOAD_STRUCTURE, BALDUR_HFI_PORT_RAW, &raw, sizeof(raw) },
+    };
+    mock_push_multi(&vpu, 7U, h1, 2U);
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.raw_cnt == 1U && cap.raw_pic[0] == BALDUR_HFI_PICTURE_NOSHOW && !cap.raw_corrupt[0]);
+
+    /* H2: RAW then PICTURE_TYPE NOSHOW (order-independent pre-scan!) */
+    struct mock_pkt_spec h2[2] = {
+        { BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS, BALDUR_HFI_PAYLOAD_STRUCTURE, BALDUR_HFI_PORT_RAW, &raw, sizeof(raw) },
+        { BALDUR_HFI_PROP_PICTURE_TYPE, 0U, BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_RAW, &noshow, 4U },
+    };
+    mock_push_multi(&vpu, 7U, h2, 2U);
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.raw_cnt == 2U && cap.raw_pic[1] == BALDUR_HFI_PICTURE_NOSHOW && !cap.raw_corrupt[1]);
+
+    /* H3: Visible RAW after H1/H2 has zero leaked NOSHOW */
+    mock_push_msg(&vpu, 7U, BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                  BALDUR_HFI_PAYLOAD_STRUCTURE, BALDUR_HFI_PORT_RAW, &raw, sizeof(raw));
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.raw_cnt == 3U && cap.raw_pic[2] == 0U && !cap.raw_corrupt[2]);
+
+    /* H5: NOSHOW + INFO_DATA_CORRUPT preserves corruption bit in message-scoped frame_info */
+    struct mock_pkt_spec h5[3] = {
+        { BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS, BALDUR_HFI_PAYLOAD_STRUCTURE, BALDUR_HFI_PORT_RAW, &raw, sizeof(raw) },
+        { BALDUR_HFI_PROP_PICTURE_TYPE, 0U, BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_RAW, &noshow, 4U },
+        { BALDUR_HFI_INFO_DATA_CORRUPT, BALDUR_HFI_FW_FLAGS_INFO, BALDUR_HFI_PAYLOAD_NONE, BALDUR_HFI_PORT_RAW, NULL, 0U },
+    };
+    mock_push_multi(&vpu, 7U, h5, 3U);
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.raw_cnt == 4U && cap.raw_pic[3] == BALDUR_HFI_PICTURE_NOSHOW && cap.raw_corrupt[3]);
+
+    /* H14: PSC command BEFORE BITSTREAM_RES & MIN_OUT in same message delivers props first */
+    uint32_t res = (1920U << 16) | 1088U;
+    uint32_t mino = 8U;
+    struct mock_pkt_spec h14[3] = {
+        { BALDUR_HFI_CMD_SETTINGS_CHANGE, BALDUR_HFI_FW_FLAGS_SUCCESS, BALDUR_HFI_PAYLOAD_NONE, BALDUR_HFI_PORT_BITSTREAM, NULL, 0U },
+        { BALDUR_HFI_PROP_BITSTREAM_RES, 0U, BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_BITSTREAM, &res, 4U },
+        { BALDUR_HFI_PROP_BUF_FW_MIN_OUT, 0U, BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_BITSTREAM, &mino, 4U },
+    };
+    mock_push_multi(&vpu, 7U, h14, 3U);
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.psc_cnt == 1U && cap.psc_seen_res == res && cap.psc_seen_mino == 8U);
+
+    /* H12: Multi-packet response crossing ring wrap boundary */
+    struct mock_qtbl *qt = (struct mock_qtbl *)uc;
+    struct mock_qhdr *mq = &qt->q_hdr[1];
+    mq->read_idx = mq->q_size - 10U;
+    mq->write_idx = mq->q_size - 10U;
+    mock_push_multi(&vpu, 7U, h2, 2U);
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.raw_cnt == 5U && cap.raw_pic[4] == BALDUR_HFI_PICTURE_NOSHOW);
+
+    /* H13: Truncated second packet produces ZERO callback side effects */
+    uint32_t before_cbs = cap.total_cbs;
+    uint32_t widx = mq->write_idx;
+    uint32_t qwords = mq->q_size;
+    uint8_t *qbase = uc + BALDUR_IRIS_QTBL_BYTES + BALDUR_IRIS_IFACEQ_QUEUE_SIZE;
+    uint8_t badmsg[96] = {};
+    struct mock_hfi_hdr bh = {};
+    struct mock_hfi_pkt bp1 = {};
+    struct mock_hfi_pkt bp2 = {};
+    bh.size = 96U; bh.session_id = 7U; bh.header_id = 9U; bh.num_packets = 2U;
+    bp1.size = 32U; bp1.type = BALDUR_HFI_CMD_SETTINGS_CHANGE; bp1.port = BALDUR_HFI_PORT_BITSTREAM;
+    bp2.size = 64U; bp2.type = BALDUR_HFI_PROP_PICTURE_TYPE; /* overflows 96B message! */
+    memcpy(badmsg, &bh, sizeof(bh));
+    memcpy(badmsg + 32U, &bp1, sizeof(bp1));
+    memcpy(badmsg + 64U, &bp2, sizeof(bp2));
+    for (uint32_t i = 0; i < 24U; ++i) {
+        uint32_t w = 0;
+        memcpy(&w, badmsg + i * 4U, 4U);
+        memcpy(qbase + ((widx + i) % qwords) * 4U, &w, 4U);
+    }
+    mq->write_idx = (widx + 24U) % qwords;
+    assert(baldur_iris_hfi_drain_msgq(&hfi) == 1U);
+    assert(cap.total_cbs == before_cbs);
+
+    free(uc);
+}
+
 int main(void) {
     assert(sizeof(struct baldur_iris_hfi_buffer) == 64U);
     test_iris_mmu();
     test_iris_buf_and_bitstream();
+    test_iris_r167_buffers();
+    test_iris_r167_av1();
+    test_iris_r167_vp9();
+    test_iris_r167_multipkt_hfi();
     test_iris_session_decode();
-    puts("  [2/4] Iris VPU 4.0 MMU + VPU4x bufs + HFI Gen2 + Session decode PASS");
+    puts("  [2/5] Iris VPU 4.0 MMU + VPU4x bufs + R167 AV1/VP9/HFI + Session decode PASS");
     return 0;
 }
 """
@@ -595,7 +895,52 @@ int main(void) {
     /* Ensure external DSC_2/3 NEVER overlap internal DSI DSC_0 */
     assert(BALDUR_DPU_DSC2_COMMON != BALDUR_DPU_DSC0_COMMON);
     assert(BALDUR_DPU_DSC3_COMMON != BALDUR_DPU_DSC0_COMMON);
-    puts("  [4/4] DP 1.4a DSC 1.2 PPS + SDP packing & isolation tests PASS");
+    puts("  [4/5] DP 1.4a DSC 1.2 PPS + SDP packing & isolation tests PASS");
+    return 0;
+}
+"""
+
+VT_CAPS_TEST_SRC = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "BaldurVtCaps.h"
+
+static void emit(uint32_t codec, uint64_t reqId) {
+    uint8_t uuid[16] = {
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+        0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f
+    };
+    vtwire::Plist plist;
+    int top = baldur_vt_caps::irisCapabilityDictionary(plist, codec, true, true);
+    assert(top >= 0 && plist.ok());
+    uint8_t msg[4096];
+    vtwire::Writer w(msg, sizeof(msg));
+    w.header(vtwire::cc("dcap"), vtwire::FlagReply, uuid, reqId);
+    w.plist(vtwire::cc(",dca"), plist, top);
+    w.u32(vtwire::cc(",ver"), 6);
+    assert(w.ok());
+
+    /* Undersized buffer check: Writer::ok() must go false */
+    uint8_t tiny[64];
+    vtwire::Writer wtiny(tiny, sizeof(tiny));
+    wtiny.header(vtwire::cc("dcap"), vtwire::FlagReply, uuid, reqId);
+    wtiny.plist(vtwire::cc(",dca"), plist, top);
+    wtiny.u32(vtwire::cc(",ver"), 6);
+    assert(!wtiny.ok());
+
+    uint32_t n = w.size();
+    assert(fwrite(&n, sizeof(n), 1, stdout) == 1);
+    assert(fwrite(msg, 1, n, stdout) == n);
+}
+
+int main() {
+    emit(vtwire::cc("hvc1"), 0x1111222233334444ULL);
+    emit(vtwire::cc("vp09"), 0x5555666677778888ULL);
+    emit(vtwire::cc("av01"), 0x9999aaaabbbbccccULL);
+    vtwire::Plist bad;
+    assert(baldur_vt_caps::irisCapabilityDictionary(bad, vtwire::cc("zzzz"), true, true) < 0);
     return 0;
 }
 """
@@ -648,9 +993,88 @@ def compile_and_run(cc: str, td: Path, name: str, src: str, extra_c: list[Path],
     subprocess.run([str(exe)], check=True)
 
 
+def parse_vtpv_message(raw: bytes) -> tuple[bytes, int, bytes, int, dict[bytes, tuple[bytes, bytes]]]:
+    assert len(raw) >= 48
+    hsize, hmagic, mtype, flags = struct.unpack(">I4s4sI", raw[:16])
+    assert hsize == 48 and hmagic == b"vtpv"
+    uuid = raw[16:32]
+    req_id = struct.unpack(">Q", raw[32:40])[0]
+    params: dict[bytes, tuple[bytes, bytes]] = {}
+    off = 48
+    while off < len(raw):
+        asize, atype = struct.unpack(">I4s", raw[off:off + 8])
+        assert asize >= 16 and off + asize <= len(raw) and atype == b"para"
+        key = raw[off + 8:off + 12]
+        ptype = raw[off + 12:off + 16]
+        val = raw[off + 16:off + asize]
+        params[key] = (ptype, val)
+        off += asize
+    assert off == len(raw)
+    return mtype, flags, uuid, req_id, params
+
+
+def compile_and_run_vt_caps(cxx: str, td: Path, no_san: bool) -> None:
+    cpp_file = td / "test_vt_caps.cpp"
+    exe = td / "test_vt_caps"
+    cpp_file.write_text(VT_CAPS_TEST_SRC, encoding="utf-8")
+    cmd = [cxx, "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+    if not no_san:
+        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+    cmd += ["-I", str(ROOT / "package/BaldurVideo"), str(cpp_file), "-o", str(exe)]
+    subprocess.run(cmd, check=True)
+    out = subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE).stdout
+
+    expected_uuid = bytes([0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                           0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f])
+    msgs = []
+    pos = 0
+    while pos < len(out):
+        mlen = struct.unpack("<I", out[pos:pos + 4])[0]
+        pos += 4
+        msgs.append(out[pos:pos + mlen])
+        pos += mlen
+    assert len(msgs) == 3
+
+    # 1. HEVC (hvc1)
+    mtype, flags, uuid, req, params = parse_vtpv_message(msgs[0])
+    assert mtype == b"dcap" and flags == 4 and uuid == expected_uuid and req == 0x1111222233334444
+    assert b",err" not in params
+    assert params[b",ver"][0] == b"=u32" and struct.unpack(">I", params[b",ver"][1])[0] == 6
+    assert params[b",dca"][0] == b"=pls"
+    hevc = plistlib.loads(params[b",dca"][1])
+    assert hevc["VTSupportedProfiles"] == [1, 2]
+    for pkey in ("1", "2"):
+        ent = hevc["VTPerProfileSupport"][pkey]
+        assert ent["VTIsHardwareAccelerated"] is True
+        assert ent["VTMaxDecodeLevel"] == 153 and ent["VTMaxPlaybackLevel"] == 153
+
+    # 2. VP9 (vp09)
+    mtype, flags, uuid, req, params = parse_vtpv_message(msgs[1])
+    assert mtype == b"dcap" and flags == 4 and req == 0x5555666677778888
+    vp9 = plistlib.loads(params[b",dca"][1])
+    assert vp9["VTSupportedProfiles"] == [0, 2]
+    for pkey in ("0", "2"):
+        ent = vp9["VTPerProfileSupport"][pkey]
+        assert ent["VTIsHardwareAccelerated"] is True
+        assert ent["VTMaxDecodeLevel"] == 51 and ent["VTMaxPlaybackLevel"] == 51
+
+    # 3. AV1 (av01)
+    mtype, flags, uuid, req, params = parse_vtpv_message(msgs[2])
+    assert mtype == b"dcap" and flags == 4 and req == 0x9999aaaabbbbcccc
+    av1 = plistlib.loads(params[b",dca"][1])
+    assert av1["VTSupportedProfiles"] == [0]
+    m0 = av1["VTPerProfileSupport"]["0"]
+    assert m0["VTIsHardwareAccelerated"] is True
+    assert m0["VTMaxDecodeLevel"] == 13 and m0["VTMaxPlaybackLevel"] == 13
+    assert m0["VTChromaSubsampling"] == ["110"]
+    assert m0["VTColorDepth"] == ["08", "10"]
+    print("  [5/5] VideoToolbox dcap/,dca v6 bplist00 wire (HEVC/VP9/AV1) PASS")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default="clang")
+    parser.add_argument("--cxx", default="clang++")
     parser.add_argument("--no-sanitizers", action="store_true")
     args = parser.parse_args()
 
@@ -681,7 +1105,8 @@ def main() -> None:
             args.cc, td, "test_dp_dsc", DP_DSC_TEST_SRC,
             [], [ROOT / "package/BaldurUsbDp", ROOT / "package"], args.no_sanitizers,
         )
-    print("check-baldur-r159: ALL R159 ASan+UBSan checks PASS")
+        compile_and_run_vt_caps(args.cxx, td, args.no_sanitizers)
+    print("check-baldur-r159: ALL R159/R167 ASan+UBSan checks PASS")
 
 
 if __name__ == "__main__":

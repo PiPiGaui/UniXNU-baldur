@@ -95,6 +95,7 @@ HOST_HARNESS_CPP = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -230,6 +231,8 @@ __attribute__((weak)) int native_ufs_part_find_ab(const char *, uint32_t *, uint
 __attribute__((weak)) char native_ufs_active_slot_suffix(void) { return 'a'; }
 __attribute__((weak)) int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) { return 0; }
 void baldur_cpufreq_schedule_start(void) {}
+void baldur_c4_prepare(void) {}
+void baldur_memlat_schedule_start(void) {}
 int qcom_cmd_db_find(const uint8_t *, size_t, const char *, QcomRpmhResource *) { return QcomRpmhMissing; }
 int qcom_rpmh_level_index(const QcomRpmhResource *, uint32_t, uint32_t *) { return QcomRpmhNoLevel; }
 int baldur_gcc_52008_mmio_rmw(volatile uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t *, uint32_t *) { return 0; }

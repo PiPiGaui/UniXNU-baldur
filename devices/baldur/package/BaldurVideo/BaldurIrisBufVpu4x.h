@@ -20,6 +20,7 @@ extern "C" {
 #define BALDUR_IRIS_NV12_STRIDE_ALIGN  128U
 #define BALDUR_IRIS_NV12_SCAN_ALIGN    32U
 #define BALDUR_IRIS_DMA_ALIGN          256U
+#define BALDUR_IRIS_MAX_OUT_BUFS       24U
 
 enum baldur_iris_codec {
 	BALDUR_IRIS_CODEC_H264 = 1,
@@ -48,7 +49,10 @@ struct baldur_iris_dec_buf_plan {
 	uint32_t line_bytes;
 	uint32_t comv_bytes;
 	uint32_t non_comv_bytes;
+	uint32_t partial_bytes;
 	uint32_t dpb_bytes;
+	uint32_t dpb_count;
+	uint32_t comv_count;
 	uint32_t min_output_count;
 };
 

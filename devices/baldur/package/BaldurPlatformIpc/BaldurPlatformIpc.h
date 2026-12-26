@@ -164,6 +164,15 @@ void   baldur_cpufreq_wake_now(void);
 void   baldur_cpufreq_set_mode(uint32_t mode);
 size_t baldur_cpufreq_format_diag(char *buf, size_t cap);
 
+/* ---- SM8850P CPUCP SCMI MEMLAT & Opt-In Per-Core PSCI C4 Retention ---- */
+void     baldur_memlat_schedule_start(void);
+void     baldur_c4_prepare(void);
+int      baldur_c4_get(void);
+int      baldur_c4_set(int mode);
+uint32_t baldur_c4_mask_get(void);
+int      baldur_c4_mask_set(uint32_t mask);
+size_t   baldur_c4_stats(char *buf, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

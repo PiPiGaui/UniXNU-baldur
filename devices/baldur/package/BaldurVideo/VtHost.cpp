@@ -48,6 +48,8 @@
 #include <kern/thread.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "BaldurIrisSession.h"
+#include "BaldurVtCaps.h"
 #include "IrisMedia.h"
 #include <pexpert/pexpert.h>
 
@@ -68,6 +70,8 @@ volatile uint32_t vt_host_frames_skipped;   // of those, never given to the devi
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+volatile uint32_t vt_host_dcap, vt_host_dcap_hevc, vt_host_dcap_vp9, vt_host_dcap_av1;
+volatile uint32_t vt_host_dcap_ok, vt_host_dcap_fail, vt_host_last_dcap;
 uint32_t vt_host_active_sessions(void);
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 #ifdef QCOM_IRIS_HEAP_TABLES
@@ -417,7 +421,11 @@ struct Session {
     // The frames sent and not yet given to the device. MaxInputs, not 128: the lock screen's video player sends 100-200 frames at
     // once when a session starts; refused at 128 (-12911), VideoToolbox opened another session without invalidating the first, every
     // few seconds, and each kept a 4K hardware decoder and its buffers on the host (500 MB apiece) until the host ran out of memory.
-    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; } inputs[MaxInputs];
+    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; bool hiddenOnly; } inputs[MaxInputs];
+    struct Submitted { int64_t frame; bool hiddenOnly; } submitted[OutputBuffers] = {};
+    uint8_t codecProfile = 0;
+    bool av1SequenceKnown = false;
+    bool av1ReducedStill = false;
     // The presentation times (microseconds, -1 unknown) of the frames given to the device, by frame % FrameTimes; and that of the
     // last frame handed over with pixels (INT64_MIN: none yet).
     struct FrameTime { int64_t frame = -1, ptsUs = -1; } frameTimes[FrameTimes];
@@ -464,7 +472,7 @@ struct Session {
     uint32_t startSize = 0;
     // The frames given to the device since the last sync sample (Annex B, no parameter sets), while MaxReplay and MaxReplayBytes
     // hold them all (replayable): a session let go with these behind it starts again from them, at any frame (queueFrame).
-    struct Saved { int64_t frame; uint8_t *bytes; uint32_t size; int64_t ptsUs; uint8_t tid; } replay[MaxReplay];
+    struct Saved { int64_t frame; uint8_t *bytes; uint32_t size; int64_t ptsUs; uint8_t tid; bool hiddenOnly; } replay[MaxReplay];
     unsigned replayCount = 0;
     uint32_t replaySize = 0;
     bool replayable = false;
@@ -647,6 +655,9 @@ int queueBuffer(Session *s, V4l2Buffer &b, const Mapped &m) {
 bool parameterSets(Session *s, const ImageDescription &d) {
     s->tenBit = false;
     s->temporalLayers = 0;
+    s->codecProfile = 0;
+    s->av1SequenceKnown = false;
+    s->av1ReducedStill = false;
     Atom ext;
     const uint8_t start[4] = {0, 0, 0, 1};
     s->parameterSetsSize = 0;
@@ -708,16 +719,32 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     }
     if (find(d.extensions, d.extensionsSize, cc("vpcC"), ext)) {
         if (ext.size < 12 || ext.body[0] != 1) return false;
+        const uint8_t profile = ext.body[4];
+        const uint8_t depth = uint8_t(ext.body[6] >> 4);
+        const uint8_t chroma = uint8_t((ext.body[6] >> 1) & 7u);
+        const uint16_t initSize = be16(ext.body + 10);
+        if (initSize > ext.size - 12u || chroma > 1u) return false;
+        if (!((profile == 0u && depth == 8u) || (profile == 2u && depth == 10u))) return false;
         s->nalLength = 0;   // raw VP9 frame or superframe passthrough (no Annex-B start codes)
         s->parameterSetsSize = 0;
-        s->tenBit = ((ext.body[6] >> 4) & 0x0f) == 10;
+        s->codecProfile = profile;
+        s->tenBit = (depth == 10u);
         return true;
     }
     if (find(d.extensions, d.extensionsSize, cc("av1C"), ext)) {
-        if (ext.size < 4 || (ext.body[0] & 0x80) == 0) return false;
+        const uint8_t *a = ext.body;
+        if (ext.size < 4u || a[0] != 0x81u || (a[1] >> 5) != 0u ||
+            (a[2] & 0x30u) != 0u || (a[2] & 0x0cu) != 0x0cu)
+            return false;
         s->nalLength = 0;   // raw AV1 OBU passthrough (no Annex-B start codes)
-        s->tenBit = ((ext.body[2] >> 6) & 1) != 0;
-        const uint32_t obuLen = ext.size - 4;
+        s->codecProfile = 0;
+        s->tenBit = (a[2] & 0x40u) != 0u;
+        struct baldur_av1_scan cfg = {};
+        if (!baldur_av1_scan_obus(a + 4, ext.size - 4u, false, false, true, &cfg))
+            return false;
+        s->av1SequenceKnown = cfg.known;
+        s->av1ReducedStill = cfg.reduced;
+        const uint32_t obuLen = ext.size - 4u;
         if (obuLen) {
             if (obuLen > OutputBytes) return false;
             if (obuLen > s->parameterSetsCapacity) {
@@ -727,7 +754,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
                 s->parameterSets = bytes;
                 s->parameterSetsCapacity = obuLen;
             }
-            memcpy(s->parameterSets, ext.body + 4, obuLen);
+            memcpy(s->parameterSets, a + 4, obuLen);
             s->parameterSetsSize = obuLen;
         }
         return true;
@@ -1341,9 +1368,30 @@ bool feedInput(Session *s) {
     const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
     s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs};
     s->output[index].queued = true;
+    s->submitted[index] = {input.frame, input.hiddenOnly};
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
-    const uint32_t size = input.size < out.length ? input.size : uint32_t(out.length);
+    if (input.size > out.length) {
+        IOFree(input.bytes, input.capacity);
+        failed(8, -12909);
+        IOLockLock(s->lock);
+        s->output[index].queued = false;
+        s->submitted[index] = {};
+        bool wasOut = false;
+        for (unsigned i = 0; i < s->outstandingCount; ++i) {
+            if (s->outstanding[i] == input.frame) {
+                s->outstanding[i] = s->outstanding[--s->outstandingCount];
+                wasOut = true;
+                break;
+            }
+        }
+        if (s->pendingFrames) --s->pendingFrames;
+        IOLockUnlock(s->lock);
+        if (wasOut) handOverDropped(s, input.frame, false);
+        IOLockLock(s->lock);
+        return true;
+    }
+    const uint32_t size = input.size;
     memcpy(out.bytes, input.bytes, size);
     IOFree(input.bytes, input.capacity);
     V4l2Buffer b = {};
@@ -1355,6 +1403,7 @@ bool feedInput(Session *s) {
     if (r) {
         failed(8, r);
         out.queued = false;
+        s->submitted[index] = {};
         if (s->pendingFrames) --s->pendingFrames;
     }
     return true;
@@ -1410,24 +1459,27 @@ void endDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
-    // What the drain did not bring out never will: handed over dropped now (not left for VideoToolbox to wait on); the frames
-    // given since, still waiting to be fed, are what is pending.
-    int64_t gone[64];
-    unsigned goneCount = 0;
-    if (draining) {
-        for (unsigned i = 0; i < s->outstandingCount;) {
-            bool waiting = false;
-            for (unsigned at = s->inputTail; at != s->inputHead && !waiting; ++at)
-                waiting = s->inputs[at % MaxInputs].frame == s->outstanding[i];
-            if (waiting || goneCount == 64) { ++i; continue; }
-            gone[goneCount++] = s->outstanding[i];
-            s->outstanding[i] = s->outstanding[--s->outstandingCount];
-        }
-        s->pendingFrames = s->inputHead - s->inputTail;
-    }
     IOLockUnlock(s->lock);
-    for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i]);
+    // What the drain did not bring out never will: retire all consumed outstanding tokens in bounded batches.
     if (draining) {
+        for (;;) {
+            int64_t gone[64];
+            unsigned goneCount = 0;
+            IOLockLock(s->lock);
+            for (unsigned i = 0; i < s->outstandingCount;) {
+                bool waiting = false;
+                for (unsigned at = s->inputTail; at != s->inputHead && !waiting; ++at)
+                    waiting = s->inputs[at % MaxInputs].frame == s->outstanding[i];
+                if (waiting) { ++i; continue; }
+                if (goneCount == 64) break;
+                gone[goneCount++] = s->outstanding[i];
+                s->outstanding[i] = s->outstanding[--s->outstandingCount];
+            }
+            if (!goneCount) s->pendingFrames = s->inputHead - s->inputTail;
+            IOLockUnlock(s->lock);
+            if (!goneCount) break;
+            for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i]);
+        }
         const int r = decoderCommand(s, DecCmdStart);
         if (r) failed(56, r);
     }
@@ -1551,9 +1603,25 @@ void workerMain(void *argument, wait_result_t) {
         if (e.kind == MediaEvtEvent && e.type == EventSourceChange) {
             if (!s->captureStreaming) setUpCapture(s);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeOutputMplane && e.index < OutputBuffers) {
+            bool dropHidden = false;
+            int64_t hiddenFrame = 0;
             IOLockLock(s->lock);
+            const Session::Submitted sub = s->submitted[e.index];
+            s->submitted[e.index] = {};
             s->output[e.index].queued = false;
+            if (sub.hiddenOnly) {
+                for (unsigned i = 0; i < s->outstandingCount; ++i) {
+                    if (s->outstanding[i] == sub.frame) {
+                        s->outstanding[i] = s->outstanding[--s->outstandingCount];
+                        if (s->pendingFrames) --s->pendingFrames;
+                        dropHidden = true;
+                        hiddenFrame = sub.frame;
+                        break;
+                    }
+                }
+            }
             IOLockUnlock(s->lock);
+            if (dropHidden) handOverDropped(s, hiddenFrame, false);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             bool handedOver = false;
@@ -1727,11 +1795,74 @@ bool av1Offered() {
     return offered != 0;
 }
 
+void decoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
+    __atomic_fetch_add(&vt_host_dcap, 1U, __ATOMIC_RELAXED);
+    int32_t version = 0;
+    int32_t rawCodec = 0;
+    if (!paramS32(m, n, cc(",ver"), version) ||
+        !paramS32(m, n, cc(",cod"), rawCodec) ||
+        version != 6) {
+        __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        replyStatus(c, h, -12902);
+        return;
+    }
+    const uint32_t codec = uint32_t(rawCodec);
+    __atomic_store_n(&vt_host_last_dcap, codec, __ATOMIC_RELAXED);
+    if (codec == cc("hvc1") || codec == cc("hev1")) __atomic_fetch_add(&vt_host_dcap_hevc, 1U, __ATOMIC_RELAXED);
+    else if (codec == cc("vp09")) __atomic_fetch_add(&vt_host_dcap_vp9, 1U, __ATOMIC_RELAXED);
+    else if (codec == cc("av01")) __atomic_fetch_add(&vt_host_dcap_av1, 1U, __ATOMIC_RELAXED);
+
+    const bool enabled =
+        ((codec == cc("hvc1") || codec == cc("hev1")) && hevcOffered()) ||
+        (codec == cc("vp09") && vp9Offered()) ||
+        (codec == cc("av01") && av1Offered());
+    if (!enabled || decoderDevice() == ~0u) {
+        __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        replyStatus(c, h, -12906);
+        return;
+    }
+
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (!p || !buffer) {
+        delete p;
+        if (buffer) IOFree(buffer, 4096);
+        __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        replyStatus(c, h, -12904);
+        return;
+    }
+
+    const int root = baldur_vt_caps::irisCapabilityDictionary(*p, codec, true, true);
+    if (root < 0 || !p->ok()) {
+        delete p;
+        IOFree(buffer, 4096);
+        __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        replyStatus(c, h, -12904);
+        return;
+    }
+
+    Writer w(buffer, 4096);
+    w.header(h.type, FlagReply, h.uuid, h.request);
+    w.plist(cc(",dca"), *p, root);
+    w.u32(cc(",ver"), 6);
+    if (w.ok()) {
+        const bool sent = sendToGuest(c, w, buffer);
+        if (sent) __atomic_fetch_add(&vt_host_dcap_ok, 1U, __ATOMIC_RELAXED);
+        else __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        trace("dcap pid=%d codec=%08x size=%u sent=%d", c->pid, codec, w.size(), int(sent));
+    } else {
+        __atomic_fetch_add(&vt_host_dcap_fail, 1U, __ATOMIC_RELAXED);
+        replyStatus(c, h, -12904);
+    }
+    delete p;
+    IOFree(buffer, 4096);
+}
+
 void decoderList(Client *c, const Header &h) {
     Plist *p = new Plist();
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
     if (p && buffer) {
-        // H.264, HEVC, VP9, and AV1: what the SM8550 iris media decoder supports.
+        // H.264, HEVC, VP9, and AV1: what the SM8850P Iris VPU 4.0 decoder supports.
         static const char *const codecs[4][3] = {
             {"avc1", "com.unixnu.videodecoder.iris.avc", "UniXNU Video Decoder - AVC (iris)"},
             {"hvc1", "com.unixnu.videodecoder.iris.hevc", "UniXNU Video Decoder - HEVC (iris)"},
@@ -1861,8 +1992,12 @@ bool decodableFormat(const ImageDescription &d) {
     }
     if (find(d.extensions, d.extensionsSize, cc("vpcC"), record)) {
         if (record.size < 12 || record.body[0] != 1) return false;
-        const uint8_t profile = record.body[4], bitDepth = (record.body[6] >> 4) & 0x0f;
-        return (profile == 0 || profile == 2) && (bitDepth == 8 || bitDepth == 10);
+        const uint8_t profile = record.body[4];
+        const uint8_t depth = uint8_t(record.body[6] >> 4);
+        const uint8_t chroma = uint8_t((record.body[6] >> 1) & 7u);
+        const uint16_t initSize = be16(record.body + 10);
+        if (initSize > record.size - 12u || chroma > 1u) return false;
+        return (profile == 0u && depth == 8u) || (profile == 2u && depth == 10u);
     }
     if (find(d.extensions, d.extensionsSize, cc("av1C"), record)) {
         if (record.size < 4 || (record.body[0] & 0x80) == 0) return false;
@@ -1893,18 +2028,63 @@ void clearReplay(Session *s) {
     s->replayable = false;
 }
 
+// Assemble one AV1 access unit (original or replayed): leading TD, optional av1C config OBUs when
+// absent in-band and not yet sent, then remaining OBUs. Never silently truncates.
+uint8_t *assembleAv1Au(const Session *s, const uint8_t *src, uint32_t srcSize,
+                       const struct baldur_av1_scan &av, bool injectCfg,
+                       uint32_t *outSize, uint32_t *outCap) {
+    const bool insertCfg = injectCfg && s->parameterSetsSize > 0u && !av.seq;
+    const uint32_t total = srcSize + (insertCfg ? s->parameterSetsSize : 0u);
+    if (!total || total > OutputBytes) return nullptr;
+    uint8_t *buf = static_cast<uint8_t *>(IOMalloc(total));
+    if (!buf) return nullptr;
+    uint32_t at = 0u;
+    if (insertCfg) {
+        if (av.td && av.td <= srcSize) {
+            memcpy(buf, src, av.td);
+            at = av.td;
+        }
+        memcpy(buf + at, s->parameterSets, s->parameterSetsSize);
+        at += s->parameterSetsSize;
+        const uint32_t rem = srcSize - av.td;
+        if (rem) {
+            memcpy(buf + at, src + av.td, rem);
+            at += rem;
+        }
+    } else {
+        memcpy(buf, src, srcSize);
+        at = srcSize;
+    }
+    *outSize = at;
+    *outCap = total;
+    return buf;
+}
+
 // The saved frames given to the device again ahead of the next (the lock held, the device session just started again): decoded
 // for the frames after them to refer to, none handed over (not outstanding, emitFrame and feedInput pass them by).
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
-        const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
-        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
-        if (!bytes) return;
-        memcpy(bytes, s->parameterSets, prefix);
-        memcpy(bytes + prefix, saved.bytes, saved.size);
-        s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        uint8_t *bytes = nullptr;
+        uint32_t total = 0, cap = 0;
+        if (s->codec == cc("av01")) {
+            struct baldur_av1_scan av = {};
+            if (!baldur_av1_scan_obus(saved.bytes, saved.size, s->av1SequenceKnown, s->av1ReducedStill, false, &av))
+                return;
+            bytes = assembleAv1Au(s, saved.bytes, saved.size, av, !s->parametersSent, &total, &cap);
+            if (!bytes) return;
+            s->parametersSent = true;
+        } else {
+            const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+            total = prefix + saved.size;
+            cap = total;
+            bytes = static_cast<uint8_t *>(IOMalloc(cap));
+            if (!bytes) return;
+            if (prefix) memcpy(bytes, s->parameterSets, prefix);
+            memcpy(bytes + prefix, saved.bytes, saved.size);
+            s->parametersSent = true;
+        }
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, total, cap, saved.ptsUs, saved.tid, saved.hiddenOnly};
     }
 }
 
@@ -2050,6 +2230,10 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     f.pixelformat = v4l2Codec;   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC', _VP9 'VP90', _AV1 'AV01' (little endian)
     f.num_planes = 1;
     f.planes[0].sizeimage = OutputBytes;
+    if (d.codec == cc("vp09") || d.codec == cc("av01")) {
+        f.planes[0].reserved[0] = uint16_t(s->codecProfile);
+        f.planes[0].reserved[1] = uint16_t(s->tenBit ? 10u : 8u);
+    }
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(3, r); return refuse(-12911); }
     // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
@@ -2101,68 +2285,10 @@ int64_t presentationUs(const Atom &sbuf) {
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
 }
 
-// Return true if an AV1 low-overhead OBU sample already carries an OBU_SEQUENCE_HEADER (type 1).
-bool av1HasSequenceHeader(const uint8_t *p, uint32_t size) {
-    uint32_t off = 0;
-    for (unsigned n = 0; n < 8 && off < size; ++n) {
-        const uint8_t hdr = p[off++];
-        if (hdr & 0x80u) return false;   // obu_forbidden_bit must be 0
-        const uint8_t obuType = (hdr >> 3) & 0x0fu;
-        const bool hasExt = (hdr & 0x04u) != 0;
-        const bool hasSize = (hdr & 0x02u) != 0;
-        if (hasExt) {
-            if (off >= size) return false;
-            ++off;
-        }
-        if (obuType == 1u) return true;   // OBU_SEQUENCE_HEADER
-        if (obuType == 3u || obuType == 6u) return false;   // frame header / frame precedes no seq header
-        if (!hasSize) return false;
-        uint64_t obuSize = 0;
-        bool done = false;
-        for (unsigned k = 0; k < 5 && off < size; ++k) {
-            const uint8_t b = p[off++];
-            obuSize |= uint64_t(b & 0x7fu) << (7u * k);
-            if ((b & 0x80u) == 0) { done = true; break; }
-        }
-        if (!done || obuSize > uint64_t(size - off)) return false;
-        off += uint32_t(obuSize);
-    }
-    return false;
-}
-
-// If an AV1 sample begins with an OBU_TEMPORAL_DELIMITER (type 2), return its byte length so
-// av1C configOBU can be inserted immediately after it (preserving canonical TU ordering).
-uint32_t av1LeadingTdLength(const uint8_t *p, uint32_t size) {
-    if (size < 2u || (p[0] & 0x80u) || ((p[0] >> 3) & 0x0fu) != 2u) return 0;
-    uint32_t off = 1u;
-    if (p[0] & 0x04u) {
-        if (off >= size) return 0;
-        ++off;
-    }
-    if ((p[0] & 0x02u) == 0u) return 0;
-    uint64_t obuSize = 0;
-    bool done = false;
-    for (unsigned k = 0; k < 5 && off < size; ++k) {
-        const uint8_t b = p[off++];
-        obuSize |= uint64_t(b & 0x7fu) << (7u * k);
-        if ((b & 0x80u) == 0u) { done = true; break; }
-    }
-    if (!done || obuSize > uint64_t(size - off)) return 0;
-    return off + uint32_t(obuSize);
-}
-
 // Whether a sample is a sync sample: its first VCL NAL unit an HEVC IRAP picture (types 16-23) or an H.264 IDR one (5).
 bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
     if (s->nalLength == 0) {
-        if (s->codec == cc("vp09")) {
-            if (p >= end || (p[0] >> 6) != 2u) return false;
-            const uint32_t profile = ((p[0] >> 5) & 1u) | (((p[0] >> 4) & 1u) << 1);
-            const uint32_t showExisting = (profile == 3u) ? ((p[0] >> 2) & 1u) : ((p[0] >> 3) & 1u);
-            if (showExisting) return false;
-            const uint32_t frameType = (profile == 3u) ? ((p[0] >> 1) & 1u) : ((p[0] >> 2) & 1u);
-            return frameType == 0;
-        }
-        return true;   // AV1 OBU: let sequence/keyframe OBUs pass conservatively
+        return false;
     }
     while (uint32_t(end - p) > s->nalLength) {
         uint32_t length = 0;
@@ -2222,7 +2348,20 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
-    const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    struct baldur_av1_scan av = {};
+    bool sync = false;
+    bool hiddenOnly = false;
+    if (s->codec == cc("av01")) {
+        if (!baldur_av1_scan_obus(sdat.body, sdat.size, s->av1SequenceKnown, s->av1ReducedStill, false, &av))
+            return -12909;
+        sync = av.sync;
+        hiddenOnly = !av.shown;
+    } else if (s->codec == cc("vp09")) {
+        if (!baldur_vp9_scan(sdat.body, sdat.size, s->codecProfile, &sync, &hiddenOnly))
+            return -12909;
+    } else {
+        sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    }
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -2255,51 +2394,48 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         s->resync = false;
     }
     if (!s->outputStreaming) return -12902;
-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
-    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
-    if (!bytes) return -12904;
+    uint32_t capacity = 0;
+    uint8_t *bytes = nullptr;
     uint32_t at = 0;
-    const uint8_t start[4] = {0, 0, 0, 1};
-    uint32_t bodyOff = 0;
-    if (!s->parametersSent) {
-        const bool isAv1 = s->codec == cc("av01");
-        const bool skipDupSeq = isAv1 && s->parameterSetsSize &&
-                                av1HasSequenceHeader(sdat.body, sdat.size);
-        if (s->parameterSetsSize && !skipDupSeq) {
-            const uint32_t tdLen = isAv1 ? av1LeadingTdLength(sdat.body, sdat.size) : 0;
-            if (tdLen && tdLen <= capacity) {
-                memcpy(bytes, sdat.body, tdLen);
-                at = tdLen;
-                bodyOff = tdLen;
-            }
-            if (at + s->parameterSetsSize <= capacity) {
-                memcpy(bytes + at, s->parameterSets, s->parameterSetsSize);
-                at += s->parameterSetsSize;
-            }
-        }
-        s->parametersSent = true;
-    }
-    const uint32_t prefix = at;
-    const uint8_t *p = sdat.body + bodyOff, *end = sdat.body + sdat.size;
+    uint32_t prefix = 0;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
     bool vcl = !hevcSession(s);
-    if (s->nalLength == 0) {
-        const uint32_t rem = sdat.size - bodyOff;
-        if (at + rem <= capacity) {
-            memcpy(bytes + at, sdat.body + bodyOff, rem);
-            at += rem;
-        } else failed(7, int32_t(rem));
-    } else while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
-        if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
-        memcpy(bytes + at, start, 4);
-        memcpy(bytes + at + 4, p, length);
-        at += 4 + length;
-        p += length;
+    const bool isAv1 = s->codec == cc("av01");
+    const bool wasParamsSent = s->parametersSent;
+    if (isAv1) {
+        bytes = assembleAv1Au(s, sdat.body, sdat.size, av, !wasParamsSent, &at, &capacity);
+        if (!bytes) return (sdat.size > OutputBytes) ? -12909 : -12904;
+    } else {
+        capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (wasParamsSent ? 0 : s->parameterSetsSize) + 64;
+        bytes = static_cast<uint8_t *>(IOMalloc(capacity));
+        if (!bytes) return -12904;
+        const uint8_t start[4] = {0, 0, 0, 1};
+        if (!wasParamsSent && s->parameterSetsSize && s->parameterSetsSize <= capacity) {
+            memcpy(bytes, s->parameterSets, s->parameterSetsSize);
+            at = s->parameterSetsSize;
+        }
+        prefix = at;
+        const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+        if (s->nalLength == 0) {
+            if (at + sdat.size > capacity || at + sdat.size > OutputBytes) {
+                IOFree(bytes, capacity);
+                failed(7, int32_t(sdat.size));
+                return -12909;
+            }
+            memcpy(bytes + at, sdat.body, sdat.size);
+            at += sdat.size;
+        } else while (uint32_t(end - p) > s->nalLength) {
+            uint32_t length = 0;
+            for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
+            p += s->nalLength;
+            if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
+            if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
+            memcpy(bytes + at, start, 4);
+            memcpy(bytes + at + 4, p, length);
+            at += 4 + length;
+            p += length;
+        }
     }
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
@@ -2340,17 +2476,24 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     // Kept for a start again: from a sync sample on, while all fit.
     if (sync) { clearReplay(s); s->replayable = true; }
     if (s->replayable) {
+        const uint8_t *saveSrc = isAv1 ? sdat.body : (bytes + prefix);
+        const uint32_t saveLen = isAv1 ? sdat.size : (at - prefix);
         uint8_t *copy = nullptr;
-        if (s->replayCount < MaxReplay && s->replaySize + (at - prefix) <= MaxReplayBytes &&
-            (copy = static_cast<uint8_t *>(IOMalloc(at - prefix)))) {
-            memcpy(copy, bytes + prefix, at - prefix);
-            s->replay[s->replayCount++] = {frame, copy, at - prefix, ptsUs, tid};
-            s->replaySize += at - prefix;
+        if (saveLen && s->replayCount < MaxReplay && s->replaySize + saveLen <= MaxReplayBytes &&
+            (copy = static_cast<uint8_t *>(IOMalloc(saveLen)))) {
+            memcpy(copy, saveSrc, saveLen);
+            s->replay[s->replayCount++] = {frame, copy, saveLen, ptsUs, tid, hiddenOnly};
+            s->replaySize += saveLen;
         } else {
             clearReplay(s);
         }
     }
-    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
+    s->parametersSent = true;
+    if (isAv1) {
+        s->av1SequenceKnown = av.known;
+        s->av1ReducedStill = av.reduced;
+    }
+    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid, hiddenOnly};
     ++s->pendingFrames;
     ++s->statIn;
     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;
@@ -2514,6 +2657,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     Session *s = findSession(c, h.uuid);
     switch (h.type) {
     case cc("decs"): decoderList(c, h); break;
+    case cc("dcap"): decoderCapabilities(c, h, m, n); break;
     case cc("encs"): encoderList(c, h); break;
     case cc("+enc"): replyStatus(c, h, -12906); break;
     case cc("+dec"): createDecoder(c, h, m, n); break;

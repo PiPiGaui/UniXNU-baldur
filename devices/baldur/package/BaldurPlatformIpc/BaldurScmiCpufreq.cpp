@@ -325,14 +325,27 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 			}
 			if (mode != 0U && dom->opp_count > 0U) {
 				uint32_t top = dom->opp_count - 1U;
-				int32_t lst = 0;
-				(void)wuji_scmi_perf_limits_set(&tr, d, dom->opp_perf[top], dom->opp_perf[0], &lst);
-				if (applyDomainPerf(d, wuji_scmi_domain_set_arg(dom, top), &tr, &lst) == 0) {
+				uint32_t hi  = wuji_scmi_domain_set_arg(dom, top);
+				uint32_t lo  = wuji_scmi_domain_set_arg(dom, 0U);
+				if (dom->domain_attrs & (1U << 31)) {
+					(void)wuji_limits_capture(&tr, d, 1, hi, lo, &dom->set);
+				}
+				if (!wuji_limits_capture(&tr, d, 0, 0U, 0U, &dom->after)) {
+					dom->lim_max = dom->after.max;
+					dom->lim_min = dom->after.min;
+				}
+				int32_t lst = INT32_MIN;
+				if (applyDomainPerf(d, hi, &tr, &lst) == 0) {
 					gCf.gov.cur_idx[d] = top;
 					dom->cur_idx = top;
 					dom->cur_mhz = dom->opp_mhz[top];
 					gCf.haveVote[d] = true;
 				} else gCf.gov.set_err++;
+				dom->level_rc = wuji_scmi_perf_get(&tr, d, &dom->level_read, &dom->level_st);
+				if (dom->fc_get.valid && gCf.fcGetVal[d].va32) {
+					dom->fc_read = *gCf.fcGetVal[d].va32;
+					dom->fc_present = 1U;
+				}
 			}
 		}
 		gCf.gov.touch_hold_until_ms = nowMs() + 8000ULL;
@@ -814,16 +827,86 @@ baldur_cpu_util_snapshot(uint64_t *at, uint64_t *total_us,
 	return true;
 }
 
+static size_t
+appendLimitsDiag(char *buf, size_t cap, size_t n, const char *s, const struct wuji_limits &v)
+{
+	if (!buf || n >= cap) return cap ? cap - 1U : 0U;
+	int k = snprintf(buf + n, cap - n,
+	                 " %s(io,rc,st,max,min)=%d,%d,%d,%u,%u",
+	                 s, v.io, v.rc, v.st, v.max, v.min);
+	if (k < 0) return n;
+	if ((size_t)k >= cap - n) return cap - 1U;
+	return n + (size_t)k;
+}
+
 extern "C" size_t
 baldur_cpufreq_format_diag(char *buf, size_t cap)
 {
-	if (!buf || cap < 32U) return 0U;
-	int n = snprintf(buf, cap, "BALDUR-CPUFREQ: ready=%u d0=%uMHz d1=%uMHz t=%d/%ddC tier=%u",
-	                 (unsigned)__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE),
-	                 gCf.domains[0].cur_mhz,
-	                 gCf.numDomains > 1U ? gCf.domains[1].cur_mhz : 0U,
-	                 (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (unsigned)gCf.gov.therm_tier);
-	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+	if (!buf || !cap) return 0U;
+
+	size_t n = 0U;
+
+#define DIAG_APPEND(...) do { \
+	int k_ = snprintf(buf + n, cap - n, __VA_ARGS__); \
+	if (k_ < 0) return n; \
+	if ((size_t)k_ >= cap - n) return cap - 1U; \
+	n += (size_t)k_; \
+} while (0)
+
+	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE)) {
+		DIAG_APPEND("ready=0");
+		return n;
+	}
+
+	const uint64_t live = __atomic_load_n(&gCpuFreqMHz, __ATOMIC_ACQUIRE);
+
+	DIAG_APPEND("ready=1 proto=0x%x mode=%u",
+	            gCf.protoVer, baldur_cpufreq_get_mode());
+
+	for (unsigned d = 0U; d < gCf.numDomains; d++) {
+		const struct wuji_scmi_domain &a = gCf.domains[d];
+
+		DIAG_APPEND(
+			" d%u attrs=0x%x "
+			"sustained_freq_khz=%u "
+			"sustained_perf=%u "
+			"indexed=%u count=%u "
+			"req_mhz=%u fc_mhz=%u",
+			d, a.domain_attrs,
+			a.sustained_freq_khz,
+			a.sustained_perf,
+			a.level_indexing,
+			a.opp_count,
+			(unsigned)(live >> (16U * d)) & 65535U,
+			(unsigned)(live >> (32U + 16U * d)) & 65535U
+		);
+
+		n = appendLimitsDiag(buf, cap, n, "before", a.before);
+		n = appendLimitsDiag(buf, cap, n, "set", a.set);
+		n = appendLimitsDiag(buf, cap, n, "after", a.after);
+
+		DIAG_APPEND(
+			" boot_level(rc,st,raw)=%d,%d,%u "
+			"boot_fc(valid,raw)=%u,%u",
+			a.level_rc, a.level_st, a.level_read,
+			a.fc_present, a.fc_read
+		);
+
+		for (unsigned j = 0U; j < 3U && j < a.opp_count; j++) {
+			unsigned i = a.opp_count - 1U - j;
+
+			DIAG_APPEND(
+				" opp%u(mhz,perf,lidx,ind_raw,wire)=%u,%u,%u,%u,%u",
+				i, a.opp_mhz[i], a.raw_perf[i],
+				a.opp_lidx[i], a.indicative[i],
+				wuji_scmi_domain_set_arg(&a, i)
+			);
+		}
+	}
+
+#undef DIAG_APPEND
+
+	return n;
 }
 
 extern "C" size_t

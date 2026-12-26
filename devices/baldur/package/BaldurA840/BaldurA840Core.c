@@ -4469,7 +4469,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			const bool ws = ahead && ahead <= GPU_HIST && head->seq == before + 1u &&
 			    (unsigned)head->client < gpu_client_limit && gpu_clients[head->client].used &&
 			    !strcmp(gpu_clients[head->client].name, "WindowServer");
-			gpu_drag_last = (struct gpu_drag_job){ posted, seq, ws ? 2u : (ahead ? 1u : 0u),
+			gpu_drag_last = (struct gpu_drag_job){ posted, seq, ws ? (ahead == 1u ? 2u : 3u) : (ahead ? 1u : 0u),
 			    __atomic_load_n(&gpu_drag_vote, __ATOMIC_ACQUIRE) };
 		}
 		if (writers) {

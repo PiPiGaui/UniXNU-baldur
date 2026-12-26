@@ -35,6 +35,7 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include "ArmCpuSleep.h"
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 
@@ -791,11 +792,188 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
   register uint64_t x2 __asm__ ("x2") = b;
   register uint64_t x3 __asm__ ("x3") = c;
   if (hvc) {
-    __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+    __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
   } else {
-    __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+    __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
   }
   return static_cast<int64_t> (x0);
+}
+
+extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));
+
+static uint32_t c4Ready;
+static uint32_t c4On;
+static uint32_t c4Mask = 0x80U; // Default CPU7-only safest mask; override via baldur-psci-c4-mask or hw.baldur_psci_c4_mask
+
+static bool c4Hvc;
+
+static int32_t c4Feat = -1;
+static int32_t c4Last;
+
+static uint64_t c4Min[2];
+static uint64_t c4Calls[8];
+static uint64_t c4Returns[8];
+static uint64_t c4Errors;
+
+static int c4Wait (unsigned cpu)
+{
+  const uint32_t mask = __atomic_load_n (&c4Mask, __ATOMIC_ACQUIRE);
+  if (!__atomic_load_n (&c4On, __ATOMIC_ACQUIRE) ||
+      cpu >= 8 ||
+      !(mask & (1U << cpu)) ||
+      ml_is_quiescing ()) {
+    return 0;
+  }
+
+  uint64_t ctl, at, daif, group, pmr, pending;
+  __asm__ volatile (
+    "isb\n\t"
+    "mrs %0, cntv_ctl_el0\n\t"
+    "mrs %1, cntv_cval_el0\n\t"
+    "mrs %2, daif\n\t"
+    "mrs %3, icc_igrpen1_el1\n\t"
+    "mrs %4, icc_pmr_el1\n\t"
+    "mrs %5, icc_hppir1_el1"
+    : "=r" (ctl), "=r" (at), "=r" (daif), "=r" (group), "=r" (pmr), "=r" (pending)
+    :
+    : "memory"
+  );
+
+  /*
+   * ENABLE=1, IMASK=0, ISTATUS=0.
+   * IRQ masked at the normal XNU idle site.
+   * Group 1 and SGI/PPI priorities admitted, no pending IRQ.
+   */
+  if ((ctl & 7U) != 1 ||
+      !(daif & 0x80U) ||
+      !(group & 1U) ||
+      (pmr & 255U) <= 0x80U ||
+      (pending & 0xffffffU) != 1023) {
+    return 0;
+  }
+
+  uint64_t now = counter ();
+  if (at <= now ||
+      at == UINT64_MAX ||
+      at - now < c4Min[cpu >= 6] ||
+      !__atomic_load_n (&c4On, __ATOMIC_ACQUIRE)) {
+    return 0;
+  }
+
+  __atomic_fetch_add (&c4Calls[cpu], 1ULL, __ATOMIC_RELAXED);
+  __asm__ volatile ("dsb sy" ::: "memory");
+
+  int32_t rc = static_cast<int32_t> (psciCall (c4Hvc, 0xc4000001ULL, 4ULL, 0, 0));
+  __asm__ volatile ("isb" ::: "memory");
+
+  if (rc) {
+    __atomic_store_n (&c4Last, rc, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&c4Errors, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n (&c4On, 0U, __ATOMIC_RELEASE);
+  } else {
+    __atomic_fetch_add (&c4Returns[cpu], 1ULL, __ATOMIC_RELAXED);
+  }
+
+  /*
+   * Even on a rejected PSCI call, exit this idle attempt.
+   * Subsequent entries fall back to WFI.
+   */
+  return 1;
+}
+
+extern "C" void baldur_c4_prepare (void)
+{
+  if (&baldur_c4_wait == nullptr ||
+      !__atomic_load_n (&gBootRegistered, __ATOMIC_ACQUIRE) ||
+      !armcpu_gic_ready ||
+      gSpiIpi ||
+      gIpiSgi != 1 ||
+      !gCounterHz ||
+      !psciConduit (&c4Hvc)) {
+    return;
+  }
+
+  int32_t ver = static_cast<int32_t> (psciCall (c4Hvc, 0x84000000U, 0, 0, 0));
+  if (ver < 0x10000) { return; }
+
+  c4Feat = static_cast<int32_t> (psciCall (c4Hvc, 0x8400000aU, 0xc4000001U, 0, 0));
+  if (c4Feat < 0) { return; }
+
+  uint32_t boot = 0;
+  uint32_t mask = 0x80U;
+  PE_parse_boot_argn ("baldur-psci-c4", &boot, sizeof (boot));
+  PE_parse_boot_argn ("baldur-psci-c4-mask", &mask, sizeof (mask));
+  if (!mask || (mask & ~0xffU)) { return; }
+
+  c4Min[0] = (gCounterHz * 560ULL + 999999ULL) / 1000000ULL;
+  c4Min[1] = (gCounterHz * 686ULL + 999999ULL) / 1000000ULL;
+
+  __atomic_store_n (&c4Mask, mask, __ATOMIC_RELEASE);
+  __atomic_store_n (&baldur_c4_wait, &c4Wait, __ATOMIC_RELEASE);
+  __atomic_store_n (&c4On, boot == 1 ? 1U : 0U, __ATOMIC_RELEASE);
+  __atomic_store_n (&c4Ready, 1U, __ATOMIC_RELEASE);
+}
+
+extern "C" int baldur_c4_get (void)
+{
+  return static_cast<int> (__atomic_load_n (&c4On, __ATOMIC_ACQUIRE));
+}
+
+extern "C" int baldur_c4_set (int mode)
+{
+  if (static_cast<unsigned> (mode) > 1U) { return EINVAL; }
+  if (!__atomic_load_n (&c4Ready, __ATOMIC_ACQUIRE)) { return mode ? ENOTSUP : 0; }
+  __atomic_store_n (&c4On, static_cast<uint32_t> (mode), __ATOMIC_RELEASE);
+  return 0;
+}
+
+extern "C" uint32_t baldur_c4_mask_get (void)
+{
+  return __atomic_load_n (&c4Mask, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int baldur_c4_mask_set (uint32_t mask)
+{
+  if (!mask || (mask & ~0xffU)) { return EINVAL; }
+  if (__atomic_load_n (&c4On, __ATOMIC_ACQUIRE) != 0U) { return EBUSY; }
+  __atomic_store_n (&c4Mask, mask, __ATOMIC_RELEASE);
+  return 0;
+}
+
+extern "C" size_t baldur_c4_stats (char *b, size_t cap)
+{
+  if (!b || !cap) { return 0; }
+
+  uint32_t ready = __atomic_load_n (&c4Ready, __ATOMIC_ACQUIRE);
+  uint32_t mask = __atomic_load_n (&c4Mask, __ATOMIC_ACQUIRE);
+
+  int k = snprintf (
+    b, cap,
+    " c4_ready=%u c4=%d mask=0x%x feat=%d errors=%llu last=%d",
+    ready,
+    baldur_c4_get (),
+    ready ? mask : 0U,
+    ready ? c4Feat : -1,
+    static_cast<unsigned long long> (__atomic_load_n (&c4Errors, __ATOMIC_RELAXED)),
+    __atomic_load_n (&c4Last, __ATOMIC_RELAXED)
+  );
+
+  if (k < 0) { return 0; }
+  size_t n = static_cast<size_t> (k);
+
+  for (unsigned c = 0; c < 8 && n < cap; c++) {
+    k = snprintf (
+      b + n, cap - n,
+      " c%u=%llu/%llu",
+      c,
+      static_cast<unsigned long long> (__atomic_load_n (&c4Calls[c], __ATOMIC_RELAXED)),
+      static_cast<unsigned long long> (__atomic_load_n (&c4Returns[c], __ATOMIC_RELAXED))
+    );
+    if (k < 0) { break; }
+    n += static_cast<size_t> (k);
+  }
+
+  return n < cap ? n : cap - 1;
 }
 
 // halt_all_cpus() spins if the platform returns. The firmware call belongs
