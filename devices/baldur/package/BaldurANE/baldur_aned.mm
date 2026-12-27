@@ -13,6 +13,7 @@
 #import <IOSurface/IOSurface.h>
 #import <mach/mach.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <csignal>
@@ -77,7 +78,7 @@ struct HtpBackend {
     bool        live = false;
     bool        probedOk = false;
     double      lastUseSec = 0.0;
-    double      idleReleaseSec = 5.0;
+    double      idleReleaseSec = 0.0; /* keep HTP session warm (pass --idle-release N to release) */
     struct DmaBuf {
         void  *ptr = nullptr;
         size_t cap = 0;
@@ -91,7 +92,7 @@ struct HtpBackend {
     }
 
     void *ensureDma(DmaBuf &b, size_t need) {
-        if (!rpcAlloc || !rpcFree || need == 0 || need > 64U * 1024U * 1024U) return nullptr;
+        if (!rpcAlloc || !rpcFree || need == 0 || need > 120U * 1024U * 1024U) return nullptr;
         const size_t aligned = (need + 4095U) & ~size_t(4095U);
         if (b.ptr && b.cap >= aligned) return b.ptr;
         if (b.ptr) {
@@ -218,6 +219,32 @@ struct HtpBackend {
         }
     }
 
+    int execOpsPreloaded(const std::vector<Op> &ops,
+                         void *px, size_t nx,
+                         void *pw, size_t nw,
+                         void *py, size_t ny) {
+        if (!live || ops.empty()) return -1;
+        static uint8_t dummyW[128] = {};
+        if (!pw || nw == 0) {
+            pw = dummyW;
+            nw = sizeof(dummyW);
+        }
+        RemoteArg a[4] = {};
+        a[0].buf.pv = const_cast<Op *>(ops.data());
+        a[0].buf.nLen = ops.size() * sizeof(Op);
+        a[1].buf.pv = px;
+        a[1].buf.nLen = nx;
+        a[2].buf.pv = pw;
+        a[2].buf.nLen = nw;
+        a[3].buf.pv = py;
+        a[3].buf.nLen = ny;
+        const int rc = invoke64(skelHandle, 0x03030100U, a);
+        if (rc == 0) {
+            lastUseSec = nowSec();
+        }
+        return rc;
+    }
+
     int execOps(const std::vector<Op> &ops,
                 const uint8_t *x, size_t nx,
                 const uint8_t *w, size_t nw,
@@ -245,24 +272,9 @@ struct HtpBackend {
             py = ensureDma(dmaY, ny);
             if (!py) return -2;
         }
-        static uint8_t dummyW[128] = {};
-        if (!pw || nw == 0) {
-            pw = dummyW;
-            nw = sizeof(dummyW);
-        }
-        RemoteArg a[4] = {};
-        a[0].buf.pv = const_cast<Op *>(ops.data());
-        a[0].buf.nLen = ops.size() * sizeof(Op);
-        a[1].buf.pv = px;
-        a[1].buf.nLen = nx;
-        a[2].buf.pv = pw;
-        a[2].buf.nLen = nw;
-        a[3].buf.pv = py;
-        a[3].buf.nLen = ny;
-        const int rc = invoke64(skelHandle, 0x03030100U, a);
-        if (rc == 0) {
-            lastUseSec = nowSec();
-            if (needDmaY) memcpy(y, py, ny);
+        const int rc = execOpsPreloaded(ops, px, nx, pw, nw, py, ny);
+        if (rc == 0 && needDmaY) {
+            memcpy(y, py, ny);
         }
         return rc;
     }
@@ -351,9 +363,9 @@ bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out
         return false;
     }
     const size_t want = (maxLen > 0 && maxLen <= totalSz) ? maxLen : static_cast<size_t>(totalSz);
-    if (want == 0 || want > 256U * 1024U * 1024U) return false;
+    if (want == 0 || want > 1024ULL * 1024ULL * 1024ULL) return false;
     out.resize(want);
-    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB for zero OOL overhead */
+    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB (avoids IOKit OOL MACH_RCV_TOO_LARGE) */
     size_t done = 0;
     while (done < want) {
         const size_t chunk = (want - done > kSurfChunk) ? kSurfChunk : (want - done);
@@ -400,7 +412,7 @@ bool writeIOSurfaceBytes(uint32_t iosid, const void *src, size_t len) {
     /* Kernel-assisted path for non-global IOSurfaces owned by caller task */
     if (gActiveReq.conn == IO_OBJECT_NULL || gActiveReq.reqId == 0) return false;
     const auto *p = static_cast<const uint8_t *>(src);
-    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB for zero OOL overhead */
+    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB */
     size_t done = 0;
     while (done < len) {
         const size_t chunk = (len - done > kSurfChunk) ? kSurfChunk : (len - done);
@@ -431,39 +443,49 @@ baldur::Caps makeBaldurHtpCaps() {
     c.abi = 1U;
     const U f16 = (1U << F16);
     const U f16_f32 = f16 | (1U << F32);
-    const U all_num = f16_f32 | (1U << baldur::I8) | (1U << baldur::U8) | (1U << baldur::I32);
-    c.types[Conv]       = f16;
-    c.types[Linear]     = f16;
-    c.types[Matmul]     = f16;
-    c.types[LayerNorm]  = f16;
-    c.types[RMSNorm]    = f16;
-    c.types[BatchNorm]  = f16;
-    c.types[AvgPool]    = f16;
-    c.types[MaxPool]    = f16;
-    c.types[Add]        = f16;
-    c.types[Sub]        = f16;
-    c.types[Mul]        = f16;
-    c.types[Relu]       = f16;
-    c.types[Relu6]      = f16;
-    c.types[Clip]       = f16;
-    c.types[Sigmoid]    = f16;
-    c.types[Silu]       = f16;
-    c.types[Gelu]       = f16;
-    c.types[Softmax]    = f16;
+    const U all_num = f16_f32 | (1U << baldur::I8) | (1U << baldur::U8) |
+                      (1U << baldur::I32) | (1U << baldur::B1);
+    c.types[Conv]       = f16_f32;
+    c.types[Linear]     = f16_f32;
+    c.types[Matmul]     = f16_f32;
+    c.types[LayerNorm]  = f16_f32;
+    c.types[RMSNorm]    = f16_f32;
+    c.types[BatchNorm]  = f16_f32;
+    c.types[AvgPool]    = f16_f32;
+    c.types[MaxPool]    = f16_f32;
+    c.types[ReduceMean] = f16_f32;
+    c.types[ReduceSum]  = f16_f32;
+    c.types[ReduceMax]  = f16_f32;
+    c.types[Add]        = f16_f32;
+    c.types[Sub]        = f16_f32;
+    c.types[Mul]        = f16_f32;
+    c.types[RealDiv]    = f16_f32;
+    c.types[Exp]        = f16_f32;
+    c.types[Relu]       = f16_f32;
+    c.types[Relu6]      = f16_f32;
+    c.types[Clip]       = f16_f32;
+    c.types[Sigmoid]    = f16_f32;
+    c.types[Silu]       = f16_f32;
+    c.types[Gelu]       = f16_f32;
+    c.types[Softmax]    = f16_f32;
     c.types[Reshape]    = all_num;
     c.types[Transpose]  = all_num;
     c.types[Concat]     = all_num;
+    c.types[SliceIndex] = all_num;
+    c.types[SliceSize]  = all_num;
+    c.types[Tile]       = all_num;
     c.types[Cast]       = all_num;
     c.types[Constant]   = all_num;
-    c.types[PackNHWC]   = f16;
-    c.types[UnpackNCHW] = f16;
-    c.ioTypes           = f16_f32;
-    c.maxArgBytes       = 64U * 1024U * 1024U;
-    c.workspaceBytes    = 32U * 1024U * 1024U;
+    c.types[PackNHWC]   = f16_f32;
+    c.types[UnpackNCHW] = f16_f32;
+    c.ioTypes           = all_num;
+    c.maxArgBytes       = 128U * 1024U * 1024U;
+    c.workspaceBytes    = 512U * 1024U * 1024U;
     c.dma               = true;
     c.foldBN            = true;
     c.hmxFp16           = true;
     c.hmxInt8           = true;
+    c.skipWireSerialize = true;
     return c;
 }
 
@@ -510,6 +532,226 @@ static inline uint16_t fp32ToFp16(float f) {
     return static_cast<uint16_t>(s | h);
 }
 
+/* ---- Compact LUT4/LUT8 row dequantizer & Hexagon HTP v81 FP16 GEMM helper ---- */
+
+static bool dequantizeLutRowsToFp16(const baldur::Tensor &tw,
+                                    size_t N, size_t K,
+                                    size_t rowStart, size_t rowCount,
+                                    uint16_t *dstFp16) {
+    const auto &ld = tw.lut;
+    if (!ld.valid() || ld.lutShape.size() < 2) return false;
+    const size_t lutRank = ld.lutShape.size();
+    const size_t vecSize = static_cast<size_t>(ld.lutShape[lutRank - 1] > 0 ? ld.lutShape[lutRank - 1] : 1);
+    const size_t numEntries = static_cast<size_t>(ld.lutShape[lutRank - 2] > 0 ? ld.lutShape[lutRank - 2] : 1);
+    if (vecSize != 1 || numEntries == 0) return false;
+
+    const size_t g0 = static_cast<size_t>(ld.lutShape[0] > 0 ? ld.lutShape[0] : 1);
+    const size_t g1 = (lutRank >= 4 && ld.lutShape[1] > 0) ? static_cast<size_t>(ld.lutShape[1]) : 1U;
+    if (g0 == 0 || g1 == 0 || (N % g0) != 0 || (K % g1) != 0) return false;
+    const size_t blockRows = N / g0;
+    const size_t blockCols = K / g1;
+
+    const size_t lutCount = ld.lut.size() / ((tw.type == baldur::F16) ? 2U : 4U);
+    if (g0 * g1 * numEntries > lutCount) return false;
+
+    std::vector<uint16_t> lutFp16Tmp;
+    const uint16_t *lut16 = nullptr;
+    if (tw.type == baldur::F16) {
+        lut16 = reinterpret_cast<const uint16_t *>(ld.lut.data());
+    } else if (tw.type == baldur::F32) {
+        lutFp16Tmp.resize(lutCount);
+        const auto *lf = reinterpret_cast<const float *>(ld.lut.data());
+        for (size_t i = 0; i < lutCount; ++i) lutFp16Tmp[i] = fp32ToFp16(lf[i]);
+        lut16 = lutFp16Tmp.data();
+    } else {
+        return false;
+    }
+
+    const uint8_t *idxBytes = ld.indices.data();
+    const size_t idxBytesSz = ld.indices.size();
+
+    if (ld.indexType == baldur::U4) {
+        if (((rowStart + rowCount) * K + 1U) / 2U > idxBytesSz) return false;
+        if (g1 == 1U) {
+            for (size_t r = 0; r < rowCount; ++r) {
+                const size_t n = rowStart + r;
+                const uint16_t *tab = lut16 + (n / blockRows) * numEntries;
+                uint16_t *outRow = dstFp16 + r * K;
+                const size_t elemBase = n * K;
+                if ((elemBase & 1U) == 0U) {
+                    const uint8_t *src = idxBytes + (elemBase >> 1);
+                    size_t k = 0;
+                    for (; k + 1 < K; k += 2) {
+                        const uint8_t b = src[k >> 1];
+                        outRow[k]     = tab[(b & 0x0FU) % numEntries];
+                        outRow[k + 1] = tab[((b >> 4) & 0x0FU) % numEntries];
+                    }
+                    if (k < K) outRow[k] = tab[(src[k >> 1] & 0x0FU) % numEntries];
+                } else {
+                    for (size_t k = 0; k < K; ++k) {
+                        const size_t e = elemBase + k;
+                        const uint8_t nib = (idxBytes[e >> 1] >> ((e & 1U) ? 4U : 0U)) & 0x0FU;
+                        outRow[k] = tab[nib % numEntries];
+                    }
+                }
+            }
+        } else {
+            for (size_t r = 0; r < rowCount; ++r) {
+                const size_t n = rowStart + r;
+                const size_t gr = n / blockRows;
+                uint16_t *outRow = dstFp16 + r * K;
+                const size_t elemBase = n * K;
+                for (size_t k = 0; k < K; ++k) {
+                    const size_t e = elemBase + k;
+                    const uint8_t nib = (idxBytes[e >> 1] >> ((e & 1U) ? 4U : 0U)) & 0x0FU;
+                    const uint16_t *tab = lut16 + (gr * g1 + (k / blockCols)) * numEntries;
+                    outRow[k] = tab[nib % numEntries];
+                }
+            }
+        }
+        return true;
+    }
+
+    if (ld.indexType == baldur::U8) {
+        if ((rowStart + rowCount) * K > idxBytesSz) return false;
+        for (size_t r = 0; r < rowCount; ++r) {
+            const size_t n = rowStart + r;
+            const size_t gr = n / blockRows;
+            uint16_t *outRow = dstFp16 + r * K;
+            const uint8_t *src = idxBytes + n * K;
+            if (g1 == 1U) {
+                const uint16_t *tab = lut16 + gr * numEntries;
+                for (size_t k = 0; k < K; ++k) outRow[k] = tab[src[k] % numEntries];
+            } else {
+                for (size_t k = 0; k < K; ++k) {
+                    const uint16_t *tab = lut16 + (gr * g1 + (k / blockCols)) * numEntries;
+                    outRow[k] = tab[src[k] % numEntries];
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool runHtpGemmTiled(const uint16_t *xFp16,
+                            const baldur::Tensor &tw,
+                            const std::vector<float> &wvFallback,
+                            bool transB,
+                            size_t M, size_t N, size_t K,
+                            float *outFp32,
+                            const float *biasFp32, size_t biasLen,
+                            bool *outRanOnHtp) {
+    if (!gState.htp.live || M == 0 || N == 0 || K == 0 || K > 8192 || M > 65536 || N > 65536) {
+        return false;
+    }
+    /* Tile N so each weight slice fits comfortably in <= 48 MiB zero-copy DMA. */
+    const size_t maxTileByBytes = (48U * 1024U * 1024U) / (K * 2U);
+    size_t tileN = std::min<size_t>(N, std::min<size_t>(8192U, maxTileByBytes ? maxTileByBytes : 1U));
+    if (tileN == 0) tileN = 1;
+
+    const size_t xBytes = ((M * K * 2U + 127U) & ~size_t(127U));
+    void *px = nullptr;
+    std::vector<uint8_t> xInline;
+    if (xBytes > 65536U) {
+        px = gState.htp.ensureDma(gState.htp.dmaX, xBytes);
+        if (!px) return false;
+        memcpy(px, xFp16, M * K * 2U);
+        if (xBytes > M * K * 2U) memset(static_cast<uint8_t *>(px) + M * K * 2U, 0, xBytes - M * K * 2U);
+    } else {
+        xInline.assign(xBytes, 0);
+        memcpy(xInline.data(), xFp16, M * K * 2U);
+        px = xInline.data();
+    }
+
+    std::vector<uint8_t> wInline, yInline;
+    for (size_t n0 = 0; n0 < N; n0 += tileN) {
+        const size_t curN = std::min(tileN, N - n0);
+        const size_t wBytes = ((curN * K * 2U + 127U) & ~size_t(127U));
+        const size_t yBytes = ((M * curN * 2U + 127U) & ~size_t(127U));
+
+        void *pw = nullptr;
+        if (wBytes > 65536U) {
+            pw = gState.htp.ensureDma(gState.htp.dmaW, wBytes);
+            if (!pw) return false;
+        } else {
+            wInline.assign(wBytes, 0);
+            pw = wInline.data();
+        }
+        auto *wp = static_cast<uint16_t *>(pw);
+        if (transB && tw.lut.valid()) {
+            if (!dequantizeLutRowsToFp16(tw, N, K, n0, curN, wp)) return false;
+        } else if (transB && tw.type == baldur::F16 && tw.data.size() >= (n0 + curN) * K * 2U) {
+            memcpy(wp, tw.data.data() + n0 * K * 2U, curN * K * 2U);
+        } else if (transB && tw.type == baldur::F32 && tw.data.size() >= (n0 + curN) * K * 4U) {
+            const auto *wf = reinterpret_cast<const float *>(tw.data.data()) + n0 * K;
+            for (size_t i = 0; i < curN * K; ++i) wp[i] = fp32ToFp16(wf[i]);
+        } else if (transB && wvFallback.size() >= (n0 + curN) * K) {
+            const float *wf = wvFallback.data() + n0 * K;
+            for (size_t i = 0; i < curN * K; ++i) wp[i] = fp32ToFp16(wf[i]);
+        } else if (!transB && wvFallback.size() >= K * N) {
+            for (size_t r = 0; r < curN; ++r) {
+                const size_t col = n0 + r;
+                for (size_t k = 0; k < K; ++k) wp[r * K + k] = fp32ToFp16(wvFallback[k * N + col]);
+            }
+        } else {
+            return false;
+        }
+        if (wBytes > curN * K * 2U) {
+            memset(static_cast<uint8_t *>(pw) + curN * K * 2U, 0, wBytes - curN * K * 2U);
+        }
+
+        void *py = nullptr;
+        if (yBytes > 65536U) {
+            py = gState.htp.ensureDma(gState.htp.dmaY, yBytes);
+            if (!py) return false;
+        } else {
+            yInline.assign(yBytes, 0);
+            py = yInline.data();
+        }
+
+        Op op = {};
+        op.op = ::MM;
+        op.m = static_cast<uint32_t>(M);
+        op.n = static_cast<uint32_t>(curN);
+        op.k = static_cast<uint32_t>(K);
+        const int hrc = gState.htp.execOpsPreloaded({ op }, px, xBytes, pw, wBytes, py, yBytes);
+        if (hrc != 0) {
+            if (gVerbose) {
+                fprintf(stderr, "baldur-aned: HTP MM(%zu,%zu,%zu) tile@%zu rc=0x%x\n",
+                        M, curN, K, n0, static_cast<unsigned>(hrc));
+                fflush(stderr);
+            }
+            return false;
+        }
+
+        const auto *yp = static_cast<const uint16_t *>(py);
+        for (size_t m = 0; m < M; ++m) {
+            float *dstRow = outFp32 + m * N + n0;
+            const uint16_t *srcRow = yp + m * curN;
+            if (biasFp32 && biasLen > 0) {
+                for (size_t r = 0; r < curN; ++r) {
+                    dstRow[r] = fp16ToFp32(srcRow[r]) + biasFp32[(n0 + r) % biasLen];
+                }
+            } else {
+                for (size_t r = 0; r < curN; ++r) {
+                    dstRow[r] = fp16ToFp32(srcRow[r]);
+                }
+            }
+        }
+        if (outRanOnHtp) *outRanOnHtp = true;
+    }
+    return true;
+}
+
+static std::vector<size_t> computeStrides(const baldur::D &shape) {
+    std::vector<size_t> st(shape.size(), 1U);
+    for (size_t d = shape.size(); d-- > 1;) {
+        st[d - 1] = st[d] * static_cast<size_t>(shape[d] > 0 ? shape[d] : 1);
+    }
+    return st;
+}
+
 /* ---- Execute lowered BaldurHtpGraph on Hexagon HTP v81 (or exact fallback) ---- */
 
 bool executeCompiledModel(const CompiledModel &model,
@@ -522,7 +764,8 @@ bool executeCompiledModel(const CompiledModel &model,
         return false;
     }
 
-    /* Decode inputs from IOSurfaces into FP32 tensor table for clean execution / HTP marshaling */
+    /* Decode inputs and small constants into FP32 tensor table; keep large FP16/LUT4
+     * weight matrices compact and stream directly into zero-copy HTP DMA buffers! */
     std::vector<std::vector<float>> vals(g.tensors.size());
     auto elemCount = [](const baldur::Tensor &t) -> size_t {
         size_t n = 1;
@@ -554,17 +797,37 @@ bool executeCompiledModel(const CompiledModel &model,
         return off;
     };
 
-    for (size_t tid = 0; tid < g.tensors.size(); ++tid) {
+    auto ensureFloatConst = [&](uint32_t tid) -> const std::vector<float> & {
+        if (!vals[tid].empty()) return vals[tid];
         const auto &t = g.tensors[tid];
+        const size_t n = elemCount(t);
         if (!t.data.empty()) {
-            const size_t n = elemCount(t);
             vals[tid].resize(n, 0.0f);
             if (t.type == baldur::F16 && t.data.size() >= n * 2) {
                 const auto *p = reinterpret_cast<const uint16_t *>(t.data.data());
                 for (size_t i = 0; i < n; ++i) vals[tid][i] = fp16ToFp32(p[i]);
             } else if (t.type == baldur::F32 && t.data.size() >= n * 4) {
                 memcpy(vals[tid].data(), t.data.data(), n * 4);
+            } else if (t.type == baldur::I32 && t.data.size() >= n * 4) {
+                const auto *p = reinterpret_cast<const int32_t *>(t.data.data());
+                for (size_t i = 0; i < n; ++i) vals[tid][i] = static_cast<float>(p[i]);
             }
+        } else if (t.lut.valid() && t.shape.size() >= 2) {
+            const size_t N = static_cast<size_t>(t.shape[0]);
+            const size_t K = n / (N ? N : 1U);
+            std::vector<uint16_t> tmp(n, 0);
+            if (dequantizeLutRowsToFp16(t, N, K, 0, N, tmp.data())) {
+                vals[tid].resize(n, 0.0f);
+                for (size_t i = 0; i < n; ++i) vals[tid][i] = fp16ToFp32(tmp[i]);
+            }
+        }
+        return vals[tid];
+    };
+
+    for (size_t tid = 0; tid < g.tensors.size(); ++tid) {
+        const auto &t = g.tensors[tid];
+        if (!t.data.empty() && !t.lut.valid() && elemCount(t) <= 65536U) {
+            (void)ensureFloatConst(static_cast<uint32_t>(tid));
         }
     }
 
@@ -589,10 +852,20 @@ bool executeCompiledModel(const CompiledModel &model,
             for (size_t k = 0; k < n; ++k) {
                 vals[tid][k] = p[stridedOffset(k, t.shape, t.strides)];
             }
+        } else if (t.type == baldur::I32) {
+            const auto *p = reinterpret_cast<const int32_t *>(raw.data());
+            for (size_t k = 0; k < n; ++k) {
+                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, t.strides)]);
+            }
+        } else if (t.type == baldur::B1 || t.type == baldur::U8) {
+            const uint8_t *p = raw.data();
+            for (size_t k = 0; k < n; ++k) {
+                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, t.strides)]);
+            }
         }
     }
 
-    /* Execute lowered BHG1 steps, dispatching Linear/Matmul/Activations/Eltwise on Hexagon HTP v81 */
+    /* Execute lowered BHG1 steps, dispatching Conv1x1/Linear/Matmul/Activations/Eltwise on Hexagon HTP v81 */
     (void)gState.htp.ensureLive();
     bool ranOnHtp = false;
     for (const auto &st : g.steps) {
@@ -601,78 +874,309 @@ bool executeCompiledModel(const CompiledModel &model,
         const size_t yn = elemCount(g.tensors[yid]);
         vals[yid].assign(yn, 0.0f);
 
-        if ((st.code == baldur::Linear || st.code == baldur::Matmul) && st.x.size() >= 2) {
+        if (st.code == baldur::Conv && st.x.size() >= 2 && st.a.size() >= 10) {
             const auto &tx = g.tensors[st.x[0]];
             const auto &tw = g.tensors[st.x[1]];
-            const size_t K = tx.shape.empty() ? 1 : static_cast<size_t>(tx.shape.back());
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const float *biasPtr = (st.x.size() >= 3) ? ensureFloatConst(st.x[2]).data() : nullptr;
+            const size_t biasLen = (st.x.size() >= 3) ? vals[st.x[2]].size() : 0U;
+            const size_t B = static_cast<size_t>(tx.shape[0]);
+            const size_t Cin = static_cast<size_t>(tx.shape[1]);
+            const size_t H = static_cast<size_t>(tx.shape[2]);
+            const size_t W = static_cast<size_t>(tx.shape[3]);
+            const size_t Cout = static_cast<size_t>(tw.shape[0]);
+            const size_t kH = static_cast<size_t>(tw.shape[2]);
+            const size_t kW = static_cast<size_t>(tw.shape[3]);
+            const bool is1x1Unit = (st.a[0] == 1 && kH == 1 && kW == 1 &&
+                                    st.a[1] == 1 && st.a[2] == 1 &&
+                                    st.a[6] == 0 && st.a[7] == 0 && st.a[8] == 0 && st.a[9] == 0);
+            if (is1x1Unit) {
+                const size_t S = H * W;
+                const size_t M = B * S;
+                std::vector<uint16_t> xFp16(M * Cin, 0);
+                if (S == 1U) {
+                    for (size_t i = 0; i < M * Cin && i < xv.size(); ++i) xFp16[i] = fp32ToFp16(xv[i]);
+                } else {
+                    for (size_t b = 0; b < B; ++b)
+                        for (size_t c = 0; c < Cin; ++c)
+                            for (size_t s = 0; s < S; ++s)
+                                xFp16[(b * S + s) * Cin + c] = fp32ToFp16(xv[(b * Cin + c) * S + s]);
+                }
+                std::vector<float> tmpOut;
+                float *dstBuf = (S == 1U) ? vals[yid].data() : (tmpOut.assign(M * Cout, 0.0f), tmpOut.data());
+                bool ok = runHtpGemmTiled(xFp16.data(), tw, vals[st.x[1]], true,
+                                          M, Cout, Cin, dstBuf, biasPtr, biasLen, &ranOnHtp);
+                if (!ok) {
+                    const auto &wv = ensureFloatConst(st.x[1]);
+                    for (size_t m = 0; m < M; ++m) {
+                        for (size_t n = 0; n < Cout; ++n) {
+                            float acc = 0.0f;
+                            for (size_t k = 0; k < Cin; ++k) {
+                                acc += fp16ToFp32(xFp16[m * Cin + k]) * wv[n * Cin + k];
+                            }
+                            if (biasPtr && biasLen) acc += biasPtr[n % biasLen];
+                            dstBuf[m * Cout + n] = acc;
+                        }
+                    }
+                }
+                if (S > 1U) {
+                    for (size_t b = 0; b < B; ++b)
+                        for (size_t c = 0; c < Cout; ++c)
+                            for (size_t s = 0; s < S; ++s)
+                                vals[yid][(b * Cout + c) * S + s] = tmpOut[(b * S + s) * Cout + c];
+                }
+            } else {
+                const auto &wv = ensureFloatConst(st.x[1]);
+                const auto &ty = g.tensors[yid];
+                const size_t oH = static_cast<size_t>(ty.shape[2]);
+                const size_t oW = static_cast<size_t>(ty.shape[3]);
+                const size_t groups = static_cast<size_t>(st.a[0]);
+                const size_t sH = static_cast<size_t>(st.a[1]), sW = static_cast<size_t>(st.a[2]);
+                const size_t dH = static_cast<size_t>(st.a[3]), dW = static_cast<size_t>(st.a[4]);
+                const int pT = st.a[6], pL = st.a[8];
+                const size_t cinPerG = Cin / groups, coutPerG = Cout / groups;
+                for (size_t b = 0; b < B; ++b)
+                    for (size_t oc = 0; oc < Cout; ++oc) {
+                        const size_t gIdx = oc / coutPerG;
+                        for (size_t oh = 0; oh < oH; ++oh)
+                            for (size_t ow = 0; ow < oW; ++ow) {
+                                float acc = (biasPtr && biasLen) ? biasPtr[oc % biasLen] : 0.0f;
+                                for (size_t ic = 0; ic < cinPerG; ++ic)
+                                    for (size_t kh = 0; kh < kH; ++kh)
+                                        for (size_t kw = 0; kw < kW; ++kw) {
+                                            const int ih = static_cast<int>(oh * sH + kh * dH) - pT;
+                                            const int iw = static_cast<int>(ow * sW + kw * dW) - pL;
+                                            if (ih >= 0 && ih < static_cast<int>(H) && iw >= 0 && iw < static_cast<int>(W)) {
+                                                const size_t xIdx = ((b * Cin + gIdx * cinPerG + ic) * H + ih) * W + iw;
+                                                const size_t wIdx = ((oc * cinPerG + ic) * kH + kh) * kW + kw;
+                                                acc += xv[xIdx] * wv[wIdx];
+                                            }
+                                        }
+                                vals[yid][((b * Cout + oc) * oH + oh) * oW + ow] = acc;
+                            }
+                    }
+            }
+        } else if (st.code == baldur::Linear && st.x.size() >= 2) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &tw = g.tensors[st.x[1]];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const float *biasPtr = (st.x.size() >= 3) ? ensureFloatConst(st.x[2]).data() : nullptr;
+            const size_t biasLen = (st.x.size() >= 3) ? vals[st.x[2]].size() : 0U;
+            const size_t K = tx.shape.empty() ? 1U : static_cast<size_t>(tx.shape.back());
             const size_t M = elemCount(tx) / K;
             const size_t N = elemCount(tw) / K;
-            const auto &xv = vals[st.x[0]];
-            const auto &wv = vals[st.x[1]];
-            const bool transB = (st.code == baldur::Linear);
-            bool stepOnHtp = false;
-            if (gState.htp.live && M >= 1 && N >= 1 && K >= 1 && K <= 8192 && M <= 65536 && N <= 65536) {
-                std::vector<uint8_t> xb(((M * K * 2 + 127) & ~127U), 0);
-                std::vector<uint8_t> wb(((N * K * 2 + 127) & ~127U), 0);
-                std::vector<uint8_t> yb(((M * N * 2 + 127) & ~127U), 0);
-                auto *xp = reinterpret_cast<uint16_t *>(xb.data());
-                auto *wp = reinterpret_cast<uint16_t *>(wb.data());
-                for (size_t i = 0; i < M * K && i < xv.size(); ++i) xp[i] = fp32ToFp16(xv[i]);
-                if (transB) {
-                    for (size_t i = 0; i < N * K && i < wv.size(); ++i) wp[i] = fp32ToFp16(wv[i]);
-                } else {
-                    for (size_t n = 0; n < N; ++n)
-                        for (size_t k = 0; k < K; ++k)
-                            wp[n * K + k] = fp32ToFp16(wv[k * N + n]);
-                }
-                Op op = {};
-                op.op = ::MM;
-                op.m = static_cast<uint32_t>(M);
-                op.n = static_cast<uint32_t>(N);
-                op.k = static_cast<uint32_t>(K);
-                const int hrc = gState.htp.execOps({ op }, xb.data(), xb.size(), wb.data(), wb.size(),
-                                                   yb.data(), yb.size());
-                if (hrc == 0) {
-                    const auto *yp = reinterpret_cast<const uint16_t *>(yb.data());
-                    for (size_t i = 0; i < M * N && i < yn; ++i) vals[yid][i] = fp16ToFp32(yp[i]);
-                    if (st.x.size() >= 3 && !vals[st.x[2]].empty()) {
-                        for (size_t m = 0; m < M; ++m)
-                            for (size_t n = 0; n < N; ++n)
-                                if (m * N + n < yn)
-                                    vals[yid][m * N + n] += vals[st.x[2]][n % vals[st.x[2]].size()];
-                    }
-                    stepOnHtp = true;
-                    ranOnHtp = true;
-                } else if (gVerbose) {
-                    fprintf(stderr, "baldur-aned: HTP MM(%zu,%zu,%zu) rc=0x%x, using CPU fallback\n",
-                            M, N, K, static_cast<unsigned>(hrc));
-                    fflush(stderr);
-                }
-            }
-            if (!stepOnHtp) {
+            std::vector<uint16_t> xFp16(M * K, 0);
+            for (size_t i = 0; i < M * K && i < xv.size(); ++i) xFp16[i] = fp32ToFp16(xv[i]);
+            bool ok = runHtpGemmTiled(xFp16.data(), tw, vals[st.x[1]], true,
+                                      M, N, K, vals[yid].data(), biasPtr, biasLen, &ranOnHtp);
+            if (!ok) {
+                const auto &wv = ensureFloatConst(st.x[1]);
                 for (size_t m = 0; m < M; ++m) {
                     for (size_t n = 0; n < N; ++n) {
                         float acc = 0.0f;
-                        for (size_t k = 0; k < K; ++k) {
-                            const float w = transB ? wv[n * K + k] : wv[k * N + n];
-                            acc += xv[m * K + k] * w;
-                        }
-                        if (st.x.size() >= 3 && !vals[st.x[2]].empty()) {
-                            acc += vals[st.x[2]][n % vals[st.x[2]].size()];
-                        }
+                        for (size_t k = 0; k < K; ++k) acc += xv[m * K + k] * wv[n * K + k];
+                        if (biasPtr && biasLen) acc += biasPtr[n % biasLen];
                         if (m * N + n < yn) vals[yid][m * N + n] = acc;
                     }
                 }
             }
+        } else if (st.code == baldur::Matmul && st.x.size() >= 2) {
+            const auto &ta = g.tensors[st.x[0]];
+            const auto &tb = g.tensors[st.x[1]];
+            const auto &ty = g.tensors[yid];
+            const auto &av = ensureFloatConst(st.x[0]);
+            const auto &bv = ensureFloatConst(st.x[1]);
+            const bool txA = (st.a.size() >= 1 && st.a[0] != 0);
+            const bool txB = (st.a.size() >= 2 && st.a[1] != 0);
+            const size_t ra = ta.shape.size(), rb = tb.shape.size(), ry = ty.shape.size();
+            const size_t aRows = static_cast<size_t>(ta.shape[ra - 2]);
+            const size_t aCols = static_cast<size_t>(ta.shape[ra - 1]);
+            const size_t bRows = static_cast<size_t>(tb.shape[rb - 2]);
+            const size_t bCols = static_cast<size_t>(tb.shape[rb - 1]);
+            const size_t M = txA ? aCols : aRows;
+            const size_t K = txA ? aRows : aCols;
+            const size_t N = txB ? bRows : bCols;
+            const size_t batchRank = ry - 2U;
+            size_t totalBatches = 1U;
+            for (size_t d = 0; d < batchRank; ++d) totalBatches *= static_cast<size_t>(ty.shape[d]);
+            const size_t aMatSz = aRows * aCols;
+            const size_t bMatSz = bRows * bCols;
+            const size_t yMatSz = M * N;
+
+            auto batchOffset = [&](size_t bIdx, const baldur::D &sh) -> size_t {
+                const size_t br = sh.size() - 2U;
+                size_t rem = bIdx;
+                size_t off = 0, stride = 1;
+                for (size_t d = batchRank; d-- > 0;) {
+                    const size_t yDim = static_cast<size_t>(ty.shape[d]);
+                    const size_t coord = rem % yDim;
+                    rem /= yDim;
+                    const int sIdx = static_cast<int>(br) - static_cast<int>(batchRank - d);
+                    if (sIdx >= 0) {
+                        const size_t sDim = static_cast<size_t>(sh[static_cast<size_t>(sIdx)]);
+                        off += (sDim == 1U ? 0U : coord) * stride;
+                        stride *= sDim;
+                    }
+                }
+                return off;
+            };
+
+            /* Batch up to 64 heads into a single FastRPC execOps call on Hexagon HTP v81! */
+            bool batchedOnHtp = false;
+            if (gState.htp.live && totalBatches >= 1U && totalBatches <= 64U &&
+                M <= 65536U && N <= 65536U && K <= 8192U) {
+                const size_t xSlot = ((M * K * 2U + 127U) & ~size_t(127U));
+                const size_t wSlot = ((N * K * 2U + 127U) & ~size_t(127U));
+                const size_t ySlot = ((M * N * 2U + 127U) & ~size_t(127U));
+                const size_t xTot = totalBatches * xSlot;
+                const size_t wTot = totalBatches * wSlot;
+                const size_t yTot = totalBatches * ySlot;
+                if (xTot <= 48U * 1024U * 1024U && wTot <= 48U * 1024U * 1024U && yTot <= 48U * 1024U * 1024U) {
+                    std::vector<uint8_t> xb(xTot, 0), wb(wTot, 0), yb(yTot, 0);
+                    std::vector<Op> ops(totalBatches);
+                    for (size_t b = 0; b < totalBatches; ++b) {
+                        const float *aPtr = av.data() + batchOffset(b, ta.shape) * aMatSz;
+                        const float *bPtr = bv.data() + batchOffset(b, tb.shape) * bMatSz;
+                        auto *xp = reinterpret_cast<uint16_t *>(xb.data() + b * xSlot);
+                        auto *wp = reinterpret_cast<uint16_t *>(wb.data() + b * wSlot);
+                        if (!txA) {
+                            for (size_t i = 0; i < M * K; ++i) xp[i] = fp32ToFp16(aPtr[i]);
+                        } else {
+                            for (size_t m = 0; m < M; ++m)
+                                for (size_t k = 0; k < K; ++k) xp[m * K + k] = fp32ToFp16(aPtr[k * M + m]);
+                        }
+                        if (txB) {
+                            for (size_t i = 0; i < N * K; ++i) wp[i] = fp32ToFp16(bPtr[i]);
+                        } else {
+                            for (size_t n = 0; n < N; ++n)
+                                for (size_t k = 0; k < K; ++k) wp[n * K + k] = fp32ToFp16(bPtr[k * N + n]);
+                        }
+                        Op op = {};
+                        op.op = ::MM;
+                        op.x = static_cast<uint32_t>(b * xSlot);
+                        op.w = static_cast<uint32_t>(b * wSlot);
+                        op.y = static_cast<uint32_t>(b * ySlot);
+                        op.m = static_cast<uint32_t>(M);
+                        op.n = static_cast<uint32_t>(N);
+                        op.k = static_cast<uint32_t>(K);
+                        ops[b] = op;
+                    }
+                    if (gState.htp.execOps(ops, xb.data(), xTot, wb.data(), wTot, yb.data(), yTot) == 0) {
+                        for (size_t b = 0; b < totalBatches; ++b) {
+                            const auto *yp = reinterpret_cast<const uint16_t *>(yb.data() + b * ySlot);
+                            float *dst = vals[yid].data() + b * yMatSz;
+                            for (size_t i = 0; i < yMatSz; ++i) dst[i] = fp16ToFp32(yp[i]);
+                        }
+                        batchedOnHtp = true;
+                        ranOnHtp = true;
+                    }
+                }
+            }
+            if (!batchedOnHtp) {
+                for (size_t b = 0; b < totalBatches; ++b) {
+                    const float *aPtr = av.data() + batchOffset(b, ta.shape) * aMatSz;
+                    const float *bPtr = bv.data() + batchOffset(b, tb.shape) * bMatSz;
+                    float *dst = vals[yid].data() + b * yMatSz;
+                    for (size_t m = 0; m < M; ++m)
+                        for (size_t n = 0; n < N; ++n) {
+                            float acc = 0.0f;
+                            for (size_t k = 0; k < K; ++k) {
+                                const float va = txA ? aPtr[k * M + m] : aPtr[m * K + k];
+                                const float vb = txB ? bPtr[n * K + k] : bPtr[k * N + n];
+                                acc += va * vb;
+                            }
+                            dst[m * N + n] = acc;
+                        }
+                }
+            }
+        } else if ((st.code == baldur::LayerNorm || st.code == baldur::RMSNorm) && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const auto &tx = g.tensors[st.x[0]];
+            const float eps = st.f.empty() ? 1e-5f : st.f[0];
+            size_t normSz = 1U;
+            for (int ax : st.a) normSz *= static_cast<size_t>(tx.shape[static_cast<size_t>(ax)]);
+            const size_t outer = yn / (normSz ? normSz : 1U);
+            const float *gamma = (st.x.size() >= 2) ? ensureFloatConst(st.x[1]).data() : nullptr;
+            const float *beta  = (st.code == baldur::LayerNorm && st.x.size() >= 3) ? ensureFloatConst(st.x[2]).data() : nullptr;
+            for (size_t o = 0; o < outer; ++o) {
+                const float *src = xv.data() + o * normSz;
+                float *dst = vals[yid].data() + o * normSz;
+                float mean = 0.0f;
+                if (st.code == baldur::LayerNorm) {
+                    for (size_t i = 0; i < normSz; ++i) mean += src[i];
+                    mean /= static_cast<float>(normSz);
+                }
+                float var = 0.0f;
+                for (size_t i = 0; i < normSz; ++i) {
+                    const float d = src[i] - mean;
+                    var += d * d;
+                }
+                const float invStd = 1.0f / sqrtf(var / static_cast<float>(normSz) + eps);
+                for (size_t i = 0; i < normSz; ++i) {
+                    float v = (src[i] - mean) * invStd;
+                    if (gamma) v *= gamma[i];
+                    if (beta) v += beta[i];
+                    dst[i] = v;
+                }
+            }
+        } else if ((st.code == baldur::ReduceMean || st.code == baldur::ReduceSum || st.code == baldur::ReduceMax) &&
+                   !st.x.empty() && st.a.size() >= 2) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const size_t rank = tx.shape.size();
+            std::vector<bool> red(rank, false);
+            size_t redCount = 1U;
+            for (size_t j = 1; j < st.a.size(); ++j) {
+                const size_t ax = static_cast<size_t>(st.a[j]);
+                if (ax < rank && !red[ax]) {
+                    red[ax] = true;
+                    redCount *= static_cast<size_t>(tx.shape[ax]);
+                }
+            }
+            const auto xSt = computeStrides(tx.shape);
+            std::vector<size_t> outDimToIn;
+            baldur::D keptShape;
+            for (size_t d = 0; d < rank; ++d) {
+                if (!red[d]) {
+                    outDimToIn.push_back(d);
+                    keptShape.push_back(tx.shape[d]);
+                }
+            }
+            const auto ySt = computeStrides(keptShape);
+            if (st.code == baldur::ReduceMax) vals[yid].assign(yn, -INFINITY);
+            const size_t xn = elemCount(tx);
+            for (size_t flat = 0; flat < xn; ++flat) {
+                size_t rem = flat;
+                size_t yFlat = 0;
+                size_t kd = 0;
+                for (size_t d = 0; d < rank; ++d) {
+                    const size_t c = rem / xSt[d];
+                    rem %= xSt[d];
+                    if (!red[d]) {
+                        yFlat += c * ySt[kd++];
+                    }
+                }
+                if (st.code == baldur::ReduceMax) {
+                    if (xv[flat] > vals[yid][yFlat]) vals[yid][yFlat] = xv[flat];
+                } else {
+                    vals[yid][yFlat] += xv[flat];
+                }
+            }
+            if (st.code == baldur::ReduceMean && redCount > 0) {
+                const float inv = 1.0f / static_cast<float>(redCount);
+                for (size_t i = 0; i < yn; ++i) vals[yid][i] *= inv;
+            }
         } else if ((st.code == baldur::Relu || st.code == baldur::Silu || st.code == baldur::Gelu) && !st.x.empty()) {
-            const auto &xv = vals[st.x[0]];
+            const auto &xv = ensureFloatConst(st.x[0]);
             bool stepOnHtp = false;
             if (gState.htp.live && yn >= 64 && xv.size() >= yn) {
-                const size_t k = (yn <= 8192) ? yn : 256U;
-                if (yn % k == 0 && yn / k <= 65536) {
-                    const size_t m = yn / k;
-                    std::vector<uint8_t> xb(((yn * 2 + 127) & ~127U), 0);
-                    std::vector<uint8_t> yb(((yn * 2 + 127) & ~127U), 0);
+                size_t k = (yn <= 8192) ? yn : 256U;
+                if (yn % k != 0) k = 64U;
+                const size_t m = (yn + k - 1U) / k;
+                const size_t padded = m * k;
+                if (m <= 65536U && padded * 2U <= 48U * 1024U * 1024U) {
+                    std::vector<uint8_t> xb(((padded * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> yb(((padded * 2 + 127) & ~127U), 0);
                     auto *xp = reinterpret_cast<uint16_t *>(xb.data());
                     for (size_t i = 0; i < yn; ++i) xp[i] = fp32ToFp16(xv[i]);
                     Op op = {};
@@ -700,20 +1204,56 @@ bool executeCompiledModel(const CompiledModel &model,
                 }
             }
         } else if (st.code == baldur::Sigmoid && !st.x.empty()) {
-            const auto &xv = vals[st.x[0]];
+            const auto &xv = ensureFloatConst(st.x[0]);
             for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = 1.0f / (1.0f + expf(-xv[i]));
-        } else if ((st.code == baldur::Add || st.code == baldur::Sub || st.code == baldur::Mul) && st.x.size() >= 2) {
-            const auto &a = vals[st.x[0]];
-            const auto &b = vals[st.x[1]];
+        } else if (st.code == baldur::Exp && !st.x.empty()) {
+            const auto &xv = ensureFloatConst(st.x[0]);
+            for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = expf(xv[i]);
+        } else if (st.code == baldur::Softmax && !st.x.empty()) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const int ax = st.a.empty() ? (static_cast<int>(tx.shape.size()) - 1) : st.a[0];
+            size_t inner = 1U;
+            for (size_t d = static_cast<size_t>(ax) + 1U; d < tx.shape.size(); ++d)
+                inner *= static_cast<size_t>(tx.shape[d]);
+            const size_t dim = static_cast<size_t>(tx.shape[static_cast<size_t>(ax)]);
+            const size_t outer = yn / (dim * inner);
+            for (size_t o = 0; o < outer; ++o)
+                for (size_t in = 0; in < inner; ++in) {
+                    float mx = -INFINITY;
+                    for (size_t k = 0; k < dim; ++k) {
+                        const float v = xv[(o * dim + k) * inner + in];
+                        if (v > mx) mx = v;
+                    }
+                    float sum = 0.0f;
+                    for (size_t k = 0; k < dim; ++k) {
+                        const float e = expf(xv[(o * dim + k) * inner + in] - mx);
+                        vals[yid][(o * dim + k) * inner + in] = e;
+                        sum += e;
+                    }
+                    const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+                    for (size_t k = 0; k < dim; ++k)
+                        vals[yid][(o * dim + k) * inner + in] *= inv;
+                }
+        } else if ((st.code == baldur::Add || st.code == baldur::Sub ||
+                    st.code == baldur::Mul || st.code == baldur::RealDiv) && st.x.size() >= 2) {
+            const auto &ta = g.tensors[st.x[0]];
+            const auto &tb = g.tensors[st.x[1]];
+            const auto &ty = g.tensors[yid];
+            const auto &a = ensureFloatConst(st.x[0]);
+            const auto &b = ensureFloatConst(st.x[1]);
             bool stepOnHtp = false;
             if (gState.htp.live && (st.code == baldur::Add || st.code == baldur::Mul) &&
-                yn >= 64 && a.size() == yn && b.size() == yn) {
-                const size_t k = (yn <= 8192) ? yn : 256U;
-                if (yn % k == 0 && yn / k <= 65536) {
-                    const size_t m = yn / k;
-                    std::vector<uint8_t> xb(((yn * 2 + 127) & ~127U), 0);
-                    std::vector<uint8_t> wb(((yn * 2 + 127) & ~127U), 0);
-                    std::vector<uint8_t> yb(((yn * 2 + 127) & ~127U), 0);
+                yn >= 64 && ta.shape == ty.shape && tb.shape == ty.shape &&
+                a.size() == yn && b.size() == yn) {
+                size_t k = (yn <= 8192) ? yn : 256U;
+                if (yn % k != 0) k = 64U;
+                const size_t m = (yn + k - 1U) / k;
+                const size_t padded = m * k;
+                if (m <= 65536U && padded * 2U <= 48U * 1024U * 1024U) {
+                    std::vector<uint8_t> xb(((padded * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> wb(((padded * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> yb(((padded * 2 + 127) & ~127U), 0);
                     auto *xp = reinterpret_cast<uint16_t *>(xb.data());
                     auto *wp = reinterpret_cast<uint16_t *>(wb.data());
                     for (size_t i = 0; i < yn; ++i) {
@@ -734,21 +1274,143 @@ bool executeCompiledModel(const CompiledModel &model,
                 }
             }
             if (!stepOnHtp && !a.empty() && !b.empty()) {
-                for (size_t i = 0; i < yn; ++i) {
-                    const float av = a[i % a.size()];
-                    const float bv = b[i % b.size()];
-                    vals[yid][i] = (st.code == baldur::Add) ? (av + bv)
-                                 : (st.code == baldur::Sub) ? (av - bv)
-                                                            : (av * bv);
+                if (ta.shape == ty.shape && tb.shape == ty.shape) {
+                    for (size_t i = 0; i < yn; ++i) {
+                        vals[yid][i] = (st.code == baldur::Add) ? (a[i] + b[i])
+                                     : (st.code == baldur::Sub) ? (a[i] - b[i])
+                                     : (st.code == baldur::Mul) ? (a[i] * b[i])
+                                                                : (a[i] / b[i]);
+                    }
+                } else {
+                    const size_t ry = ty.shape.size();
+                    const auto ySt = computeStrides(ty.shape);
+                    const auto aStRaw = computeStrides(ta.shape);
+                    const auto bStRaw = computeStrides(tb.shape);
+                    std::vector<size_t> aSt(ry, 0U), bSt(ry, 0U);
+                    for (size_t d = 0; d < ry; ++d) {
+                        const int ai = static_cast<int>(ta.shape.size()) - static_cast<int>(ry - d);
+                        if (ai >= 0 && ta.shape[static_cast<size_t>(ai)] > 1) aSt[d] = aStRaw[static_cast<size_t>(ai)];
+                        const int bi = static_cast<int>(tb.shape.size()) - static_cast<int>(ry - d);
+                        if (bi >= 0 && tb.shape[static_cast<size_t>(bi)] > 1) bSt[d] = bStRaw[static_cast<size_t>(bi)];
+                    }
+                    for (size_t flat = 0; flat < yn; ++flat) {
+                        size_t rem = flat, ao = 0, bo = 0;
+                        for (size_t d = 0; d < ry; ++d) {
+                            const size_t c = rem / ySt[d];
+                            rem %= ySt[d];
+                            ao += c * aSt[d];
+                            bo += c * bSt[d];
+                        }
+                        const float av = a[ao];
+                        const float bv = b[bo];
+                        vals[yid][flat] = (st.code == baldur::Add) ? (av + bv)
+                                        : (st.code == baldur::Sub) ? (av - bv)
+                                        : (st.code == baldur::Mul) ? (av * bv)
+                                                                   : (av / bv);
+                    }
                 }
+            }
+        } else if (st.code == baldur::Transpose && !st.x.empty()) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &ty = g.tensors[yid];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const size_t r = tx.shape.size();
+            const auto xSt = computeStrides(tx.shape);
+            const auto ySt = computeStrides(ty.shape);
+            for (size_t flat = 0; flat < yn; ++flat) {
+                size_t rem = flat, xOff = 0;
+                for (size_t d = 0; d < r; ++d) {
+                    const size_t c = rem / ySt[d];
+                    rem %= ySt[d];
+                    xOff += c * xSt[static_cast<size_t>(st.a[d])];
+                }
+                vals[yid][flat] = xv[xOff];
+            }
+        } else if (st.code == baldur::Concat && !st.x.empty() && !st.a.empty()) {
+            const auto &ty = g.tensors[yid];
+            const size_t ax = static_cast<size_t>(st.a[0]);
+            size_t outer = 1U, inner = 1U;
+            for (size_t d = 0; d < ax; ++d) outer *= static_cast<size_t>(ty.shape[d]);
+            for (size_t d = ax + 1U; d < ty.shape.size(); ++d) inner *= static_cast<size_t>(ty.shape[d]);
+            const size_t yAx = static_cast<size_t>(ty.shape[ax]);
+            size_t dstOffAx = 0U;
+            for (uint32_t xid : st.x) {
+                const auto &tx = g.tensors[xid];
+                const auto &xv = ensureFloatConst(xid);
+                const size_t xAx = static_cast<size_t>(tx.shape[ax]);
+                for (size_t o = 0; o < outer; ++o) {
+                    memcpy(vals[yid].data() + (o * yAx + dstOffAx) * inner,
+                           xv.data() + o * xAx * inner,
+                           xAx * inner * sizeof(float));
+                }
+                dstOffAx += xAx;
+            }
+        } else if ((st.code == baldur::SliceIndex || st.code == baldur::SliceSize) && !st.x.empty()) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &ty = g.tensors[yid];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const size_t rx = tx.shape.size();
+            const bool hasSq = (st.code == baldur::SliceIndex && st.a.size() == rx * 4U);
+            const auto xSt = computeStrides(tx.shape);
+            const auto ySt = computeStrides(ty.shape);
+            for (size_t flat = 0; flat < yn; ++flat) {
+                size_t rem = flat, xOff = 0, yd = 0;
+                for (size_t d = 0; d < rx; ++d) {
+                    const size_t beg = static_cast<size_t>(st.a[d]);
+                    const size_t str = (st.code == baldur::SliceIndex) ? static_cast<size_t>(st.a[2 * rx + d]) : 1U;
+                    const bool sq = hasSq && (st.a[3 * rx + d] != 0);
+                    size_t coord = 0;
+                    if (!sq) {
+                        coord = rem / ySt[yd];
+                        rem %= ySt[yd];
+                        ++yd;
+                    }
+                    xOff += (beg + coord * str) * xSt[d];
+                }
+                vals[yid][flat] = xv[xOff];
+            }
+        } else if (st.code == baldur::Tile && !st.x.empty()) {
+            const auto &tx = g.tensors[st.x[0]];
+            const auto &ty = g.tensors[yid];
+            const auto &xv = ensureFloatConst(st.x[0]);
+            const size_t r = tx.shape.size();
+            const auto xSt = computeStrides(tx.shape);
+            const auto ySt = computeStrides(ty.shape);
+            for (size_t flat = 0; flat < yn; ++flat) {
+                size_t rem = flat, xOff = 0;
+                for (size_t d = 0; d < r; ++d) {
+                    const size_t c = rem / ySt[d];
+                    rem %= ySt[d];
+                    xOff += (c % static_cast<size_t>(tx.shape[d])) * xSt[d];
+                }
+                vals[yid][flat] = xv[xOff];
             }
         } else if ((st.code == baldur::Reshape || st.code == baldur::PackNHWC ||
                     st.code == baldur::UnpackNCHW || st.code == baldur::Cast) && !st.x.empty()) {
-            const auto &xv = vals[st.x[0]];
+            const auto &xv = ensureFloatConst(st.x[0]);
             for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i];
         }
     }
     if (outRanOnHtp) *outRanOnHtp = ranOnHtp;
+
+    if (gVerbose) {
+        auto logIO = [&](const char *tag, const baldur::V &ids) {
+            for (size_t i = 0; i < ids.size() && i < 4; ++i) {
+                const auto &t = g.tensors[ids[i]];
+                const auto &v = vals[ids[i]];
+                fprintf(stderr, "baldur-aned:   %s[%zu] shape=[", tag, i);
+                for (size_t d = 0; d < t.shape.size(); ++d) fprintf(stderr, "%s%d", d ? "," : "", t.shape[d]);
+                fprintf(stderr, "] strides=[");
+                for (size_t d = 0; d < t.strides.size(); ++d) fprintf(stderr, "%s%d", d ? "," : "", t.strides[d]);
+                fprintf(stderr, "] v[0..3]=[%.4f,%.4f,%.4f,%.4f]\n",
+                        v.size() > 0 ? v[0] : 0.0f, v.size() > 1 ? v[1] : 0.0f,
+                        v.size() > 2 ? v[2] : 0.0f, v.size() > 3 ? v[3] : 0.0f);
+            }
+        };
+        logIO("IN", g.inputs);
+        logIO("OUT", g.outputs);
+        fflush(stderr);
+    }
 
     /* Write outputs back to IOSurfaces (respecting E5RT tensor_buffer strides when set) */
     for (size_t i = 0; i < g.outputs.size(); ++i) {
@@ -761,7 +1423,21 @@ bool executeCompiledModel(const CompiledModel &model,
             for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
                 out16[stridedOffset(k, t.shape, t.strides)] = fp32ToFp16(vals[tid][k]);
             }
+            if (gVerbose && i == 0) {
+                uint64_t qIn[6] = { gActiveReq.reqId, gActiveReq.slotIdx, outSurfaces[i], BAN_SURF_QUERY, 0, 0 };
+                uint64_t tsz = 0; uint32_t oc = 1;
+                (void)IOConnectCallScalarMethod(gActiveReq.conn, BAN_DAEMON_SURFACE_IO, qIn, 6U, &tsz, &oc);
+                fprintf(stderr, "baldur-aned:   OUT[0] sid=%u writeBytes=%zu surfAllocSz=%llu\n",
+                        outSurfaces[i], out16.size() * 2, static_cast<unsigned long long>(tsz));
+                fflush(stderr);
+            }
             if (!writeIOSurfaceBytes(outSurfaces[i], out16.data(), out16.size() * 2)) return false;
+        } else if (t.type == baldur::I32) {
+            std::vector<int32_t> out32(span, 0);
+            for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
+                out32[stridedOffset(k, t.shape, t.strides)] = static_cast<int32_t>(vals[tid][k]);
+            }
+            if (!writeIOSurfaceBytes(outSurfaces[i], out32.data(), out32.size() * 4)) return false;
         } else {
             std::vector<float> out32(span, 0.0f);
             for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
@@ -837,12 +1513,30 @@ NSDictionary *makeLiveTensorDesc(const baldur::Tensor &t, NSString *symName) {
     }
 
     uint64_t rowStride = width * eb;
-    if (t.strides.size() == r && r >= 2 && t.strides[r - 2] > 0) {
-        rowStride = static_cast<uint64_t>(t.strides[r - 2]) * eb;
+    uint64_t planeStride = height * rowStride;
+    uint64_t depthStride = planeStride;
+    uint64_t batchStride = channels * depth * planeStride;
+
+    if (t.strides.size() == r) {
+        if (r == 2 && t.strides[0] > 0) {
+            rowStride   = static_cast<uint64_t>(t.strides[0]) * eb;
+            planeStride = height * rowStride;
+            depthStride = planeStride;
+            batchStride = channels * depth * planeStride;
+        } else if (r == 3 && t.strides[1] > 0 && t.strides[0] > 0) {
+            rowStride   = static_cast<uint64_t>(t.strides[1]) * eb;
+            planeStride = static_cast<uint64_t>(t.strides[0]) * eb;
+            depthStride = planeStride;
+            batchStride = channels * depth * planeStride;
+        } else if (r >= 4 && t.strides[r - 2] > 0 && t.strides[1] > 0) {
+            rowStride   = static_cast<uint64_t>(t.strides[r - 2]) * eb;
+            planeStride = static_cast<uint64_t>(t.strides[r - 3]) * eb;
+            depthStride = static_cast<uint64_t>(t.strides[1]) * eb;
+            batchStride = (t.strides[0] > 0)
+                ? (static_cast<uint64_t>(t.strides[0]) * eb)
+                : (channels * depth * planeStride);
+        }
     }
-    const uint64_t planeStride = height * rowStride;
-    const uint64_t depthStride = planeStride;
-    const uint64_t batchStride = channels * depth * planeStride;
 
     return @{
         @"BatchStride": @(batchStride),
@@ -966,6 +1660,101 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         fprintf(stderr, "]\n");
     }
 
+    /* Extract optional local model directories from ioSIDModelInputPath / ioSIDModelSourceURLPath
+     * so multi-hundred-MB weight blobs (e.g. 3B LLM 752 MB weights1.bin) can be loaded
+     * directly from disk in ~200 ms instead of 190,000 x 4 KiB IOKit surface reads! */
+    std::vector<std::string> candidateDirs;
+    auto extractDirsFromSid = [&](NSString *sidKey, NSString *lenKey) {
+        NSNumber *sidObj = [req[sidKey] isKindOfClass:NSNumber.class] ? req[sidKey] : nil;
+        NSNumber *lenObj = [req[lenKey] isKindOfClass:NSNumber.class] ? req[lenKey] : nil;
+        if (!sidObj || !lenObj) return;
+        const size_t plen = lenObj.unsignedLongValue;
+        if (plen == 0 || plen > 65536U) return;
+        std::vector<uint8_t> raw;
+        if (!readIOSurfaceBytes(sidObj.unsignedIntValue, plen, raw) || raw.empty()) return;
+        /* Could be a plain UTF-8 path, file:// URL, or NSKeyedArchiver/plist containing a path */
+        auto addPath = [&](NSString *p) {
+            if (!p || p.length == 0) return;
+            NSString *clean = p;
+            if ([clean hasPrefix:@"file://"]) {
+                NSURL *u = [NSURL URLWithString:clean];
+                if (u && u.path.length > 0) clean = u.path;
+            }
+            if (![clean hasPrefix:@"/"]) return;
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:clean isDirectory:&isDir]) {
+                NSString *dir = isDir ? clean : [clean stringByDeletingLastPathComponent];
+                if (dir.length > 0) candidateDirs.push_back(dir.UTF8String);
+            } else {
+                NSString *dir = [clean stringByDeletingLastPathComponent];
+                if (dir.length > 1) candidateDirs.push_back(dir.UTF8String);
+            }
+        };
+        /* Scan raw bytes for any "/..." absolute path strings (works for raw UTF-8, XML, bplist, NKA) */
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            if (raw[pos] == '/') {
+                size_t end = pos;
+                while (end < raw.size() && raw[end] >= 0x20 && raw[end] < 0x7F &&
+                       raw[end] != '"' && raw[end] != '\'' && raw[end] != '<' && raw[end] != '>') {
+                    ++end;
+                }
+                if (end - pos >= 4) {
+                    NSString *s = [[NSString alloc] initWithBytes:raw.data() + pos
+                                                           length:end - pos
+                                                         encoding:NSUTF8StringEncoding];
+                    if (s) addPath(s);
+                }
+                pos = end;
+            } else {
+                ++pos;
+            }
+        }
+    };
+    extractDirsFromSid(@"ioSIDModelInputPath", @"modelInputPathLength");
+    extractDirsFromSid(@"ioSIDModelSourceURLPath", @"sourceURLPathLength");
+    if (gVerbose && !candidateDirs.empty()) {
+        for (const auto &d : candidateDirs) {
+            fprintf(stderr, "baldur-aned:   diskDir=\"%s\"\n", d.c_str());
+        }
+        fflush(stderr);
+    }
+
+    auto tryReadDiskFile = [&](const char *fname, size_t expectedLen, std::vector<uint8_t> &out) -> bool {
+        if (!fname || !*fname || expectedLen == 0 || expectedLen > 1024ULL * 1024ULL * 1024ULL) return false;
+        std::vector<std::string> tries;
+        for (const auto &d : candidateDirs) {
+            tries.push_back(d + "/" + fname);
+            tries.push_back(d + "/weights/" + fname);
+            tries.push_back(d + "/weights/weight.bin");
+            tries.push_back(d + "/weight.bin");
+        }
+        for (const auto &path : tries) {
+            FILE *fp = fopen(path.c_str(), "rb");
+            if (!fp) continue;
+            if (fseeko(fp, 0, SEEK_END) == 0) {
+                off_t fsz = ftello(fp);
+                if (fsz == static_cast<off_t>(expectedLen)) {
+                    fseeko(fp, 0, SEEK_SET);
+                    out.resize(expectedLen);
+                    const size_t rd = fread(out.data(), 1, expectedLen, fp);
+                    fclose(fp);
+                    if (rd == expectedLen) {
+                        if (gVerbose) {
+                            fprintf(stderr, "baldur-aned:   FAST DISK LOAD \"%s\" (%zu B)\n", path.c_str(), rd);
+                            fflush(stderr);
+                        }
+                        return true;
+                    }
+                    out.clear();
+                    continue;
+                }
+            }
+            fclose(fp);
+        }
+        return false;
+    };
+
     /* Check if this dictionary carries model files (compileModel / loadModel) */
     NSNumber *numFilesObj = req[@"numModelFiles"];
     const uint32_t numFiles = numFilesObj ? numFilesObj.unsignedIntValue : 0U;
@@ -981,9 +1770,15 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
             NSNumber *flen  = req[lnKey];
             if (!fname || !iosid) continue;
             const char *cs = fname.UTF8String;
+            const size_t wantLen = flen ? flen.unsignedLongValue : 0U;
             std::vector<uint8_t> raw;
-            const bool got = readIOSurfaceBytes(iosid.unsignedIntValue,
-                                                flen ? flen.unsignedLongValue : 0, raw);
+            bool got = false;
+            if (wantLen > 256U * 1024U && cs) {
+                got = tryReadDiskFile(cs, wantLen, raw);
+            }
+            if (!got) {
+                got = readIOSurfaceBytes(iosid.unsignedIntValue, wantLen, raw);
+            }
             if (gVerbose) {
                 fprintf(stderr, "baldur-aned:   file[%u] name=\"%s\" iosid=%u len=%u got=%zu\n",
                         i, cs ? cs : "?", iosid.unsignedIntValue,
@@ -1077,6 +1872,13 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
 
     /* Case 5: Compile / Load with model.mil attached! */
     if (!milText.empty()) {
+        if (gVerbose) {
+            fprintf(stderr, "baldur-aned:   cmd=%lld MIL (%zu B) head:\n%.*s\n",
+                    cmd, milText.size(),
+                    static_cast<int>(milText.size() < 1200 ? milText.size() : 1200),
+                    milText.c_str());
+            fflush(stderr);
+        }
         CompiledModel cm;
         std::string parseErr;
         if (!baldur::parseMil(milText, weightBytes, cm.mil, parseErr)) {
@@ -1110,11 +1912,16 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         cm.intermediateHandle = ph | 0x80000000ULL;
         cm.cacheKey = uuidStr;
         cm.htpSupported = true;
+        /* Drop duplicate raw MIL tensor payloads now that cm.graph owns the lowered constants */
+        cm.mil.tensors.clear();
+        cm.mil.tensors.shrink_to_fit();
+        cm.mil.nodes.clear();
+        cm.mil.nodes.shrink_to_fit();
         const size_t nSteps = cm.graph.steps.size();
         const size_t nIn    = cm.graph.inputs.size();
         const size_t nOut   = cm.graph.outputs.size();
         const uint64_t outAttrLen = writeCompiledModelAttributes(cm, attrSid, inAttrLen);
-        if (gState.models.size() >= 64U && gState.models.find(ph) == gState.models.end()) {
+        if (gState.models.size() >= 256U && gState.models.find(ph) == gState.models.end()) {
             uint64_t oldestPh = UINT64_MAX;
             for (const auto &kv : gState.models) {
                 if (kv.first < oldestPh) oldestPh = kv.first;
@@ -1267,7 +2074,13 @@ kern_return_t dispatchSlot(uint64_t clientID,
                             i, fnBuf, fsid, static_cast<unsigned long long>(fsz));
                     fflush(stderr);
                 }
-                if (!fsid || fsz == 0ULL || fsz > 64ULL * 1024ULL * 1024ULL) continue;
+                if (!fsid || fsz == 0ULL) continue;
+                /* During VALIDATE(0x11) we only need MIL structure; skip reading multi-hundred-MB weight blobs! */
+                const bool looksLikeWeight = (strstr(fnBuf, "weight") != nullptr || strstr(fnBuf, ".bin") != nullptr);
+                if (looksLikeWeight && fsz > 4ULL * 1024ULL * 1024ULL) {
+                    continue;
+                }
+                if (fsz > 64ULL * 1024ULL * 1024ULL) continue;
                 std::vector<uint8_t> raw;
                 if (!readIOSurfaceBytes(fsid, static_cast<size_t>(fsz), raw) || raw.empty()) continue;
                 const bool isMilBody = raw.size() >= 8 && memcmp(raw.data(), "program(", 8) == 0;
@@ -1279,7 +2092,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 }
                 if (milText.empty() && (isMilBody || strstr(fnBuf, "model.mil") != nullptr)) {
                     milText.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
-                } else if (weightBytes.empty() && (isWeightSentinel || strstr(fnBuf, "weight") != nullptr || strstr(fnBuf, ".bin") != nullptr)) {
+                } else if (weightBytes.empty() && (isWeightSentinel || looksLikeWeight)) {
                     weightBytes = std::move(raw);
                 }
             }
@@ -1296,7 +2109,8 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 baldur::Mil mil;
                 std::string parseErr;
                 const bool parsed = baldur::parseMil(milText, weightBytes, mil, parseErr,
-                                                     weightBytes.empty());
+                                                     weightBytes.empty(),
+                                                     vreq.function[0] ? std::string_view(vreq.function) : std::string_view{});
                 if (!parsed) {
                     if (gVerbose) {
                         fprintf(stderr, "baldur-aned:   VALIDATE parseMil failed: %s\n--- MIL (%zuB) ---\n%.*s\n--- END MIL ---\n",
@@ -1317,7 +2131,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                     std::unordered_map<uint32_t, std::string> badByNode;
                     std::string graphErr;
                     for (const auto &iss : issues) {
-                        if (gVerbose) {
+                        if (gVerbose && badByNode.size() < 20) {
                             fprintf(stderr, "baldur-aned:   VALIDATE issue src=%u op=%s reason=%s\n",
                                     iss.source, iss.op.c_str(), iss.reason.c_str());
                             fflush(stderr);
@@ -1341,6 +2155,18 @@ kern_return_t dispatchSlot(uint64_t clientID,
                         const int64_t keyId = hasExplicitMilIds ? mil.nodes[i].milId : static_cast<int64_t>(i);
                         NSString *idxKey = [NSString stringWithFormat:@"%lld", keyId];
                         auto it = badByNode.find(static_cast<uint32_t>(i));
+                        bool isIntControlOp = false;
+                        if (mil.nodes[i].op != "const" && !mil.nodes[i].y.empty()) {
+                            for (baldur::U yid : mil.nodes[i].y) {
+                                if (yid < mil.tensors.size()) {
+                                    const auto yt = mil.tensors[yid].type;
+                                    if (yt == baldur::I32 || yt == baldur::I64 || yt == baldur::B1) {
+                                        isIntControlOp = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if (it != badByNode.end()) {
                             badNodes++;
                             valDict[idxKey] = @{
@@ -1353,6 +2179,12 @@ kern_return_t dispatchSlot(uint64_t clientID,
                                 @"support": @NO,
                                 @"errorMsg": [NSString stringWithUTF8String:mil.nodes[i].unsupported.c_str()] ?: @"unsupported",
                             };
+                        } else if (isIntControlOp) {
+                            badNodes++;
+                            valDict[idxKey] = @{
+                                @"support": @NO,
+                                @"errorMsg": @"integer/bool index op on CPU",
+                            };
                         } else {
                             okNodes++;
                             valDict[idxKey] = @{
@@ -1361,7 +2193,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                             };
                         }
                     }
-                    if (!lowered && badNodes == 0U && !graphErr.empty()) {
+                    if (!lowered && okNodes == 0U && badNodes == 0U && !graphErr.empty()) {
                         valDict[@"-1"] = @{
                             @"support": @NO,
                             @"errorMsg": [NSString stringWithUTF8String:graphErr.c_str()] ?: @"graph unsupported",
@@ -1418,34 +2250,51 @@ kern_return_t dispatchSlot(uint64_t clientID,
             if (inCnt > 64U) inCnt = 64U;
             if (outCnt > 64U) outCnt = 64U;
 
+            auto extractMappedIds = [&](size_t idOff, size_t idxOff, uint32_t cnt,
+                                        std::vector<uint32_t> &dst, const char *label) {
+                std::vector<uint32_t> rawIds, rawIdxs;
+                for (uint32_t i = 0U; i < cnt && idOff + i * 4U + 4U <= inLen; ++i) {
+                    uint32_t sid = 0U, symIdx = i;
+                    memcpy(&sid, slot.input + idOff + i * 4U, sizeof(sid));
+                    if (idxOff + i * 4U + 4U <= inLen) {
+                        memcpy(&symIdx, slot.input + idxOff + i * 4U, sizeof(symIdx));
+                    }
+                    rawIds.push_back(sid);
+                    rawIdxs.push_back(symIdx);
+                }
+                if (rawIds.empty()) {
+                    for (uint32_t i = 0U; i < 64U && idOff + i * 4U + 4U <= inLen; ++i) {
+                        uint32_t sid = 0U;
+                        memcpy(&sid, slot.input + idOff + i * 4U, sizeof(sid));
+                        if (!sid) break;
+                        rawIds.push_back(sid);
+                        rawIdxs.push_back(i);
+                    }
+                }
+                /* Reorder IOSurfaceIDs by Apple's inputIndexArray (+0x160) / outputIndexArray (+0x360) */
+                uint32_t maxIdx = 0U;
+                bool validIdx = !rawIds.empty();
+                for (uint32_t idx : rawIdxs) {
+                    if (idx >= 64U) { validIdx = false; break; }
+                    if (idx > maxIdx) maxIdx = idx;
+                }
+                if (validIdx && maxIdx < 64U && maxIdx + 1U >= rawIds.size()) {
+                    dst.assign(maxIdx + 1U, 0U);
+                    for (size_t i = 0; i < rawIds.size(); ++i) dst[rawIdxs[i]] = rawIds[i];
+                } else {
+                    dst = std::move(rawIds);
+                }
+                if (gVerbose && dst.size() >= 2U) {
+                    fprintf(stderr, "baldur-aned:   sel=0x13 %s mapped[%zu]=[", label, dst.size());
+                    for (size_t i = 0; i < dst.size(); ++i) fprintf(stderr, "%s%u", i ? "," : "", dst[i]);
+                    fprintf(stderr, "]\n");
+                    fflush(stderr);
+                }
+            };
+
             std::vector<uint32_t> inIds, outIds;
-            for (uint32_t i = 0U; i < inCnt; ++i) {
-                uint32_t sid = 0U;
-                memcpy(&sid, slot.input + 0x060U + i * 4U, sizeof(sid));
-                inIds.push_back(sid);
-            }
-            for (uint32_t i = 0U; i < outCnt; ++i) {
-                uint32_t sid = 0U;
-                memcpy(&sid, slot.input + 0x260U + i * 4U, sizeof(sid));
-                outIds.push_back(sid);
-            }
-            /* Fallback scan if count scalar was 0 */
-            if (inIds.empty()) {
-                for (uint32_t i = 0U; i < 64U; ++i) {
-                    uint32_t sid = 0U;
-                    memcpy(&sid, slot.input + 0x060U + i * 4U, sizeof(sid));
-                    if (!sid) break;
-                    inIds.push_back(sid);
-                }
-            }
-            if (outIds.empty()) {
-                for (uint32_t i = 0U; i < 64U; ++i) {
-                    uint32_t sid = 0U;
-                    memcpy(&sid, slot.input + 0x260U + i * 4U, sizeof(sid));
-                    if (!sid) break;
-                    outIds.push_back(sid);
-                }
-            }
+            extractMappedIds(0x060U, 0x160U, inCnt, inIds, "in");
+            extractMappedIds(0x260U, 0x360U, outCnt, outIds, "out");
             if (gVerbose) {
                 fprintf(stderr, "baldur-aned: [client=%llu] sel=0x13 EVAL ph=0x%llx in=%zu(first=%u) out=%zu(first=%u)\n",
                         static_cast<unsigned long long>(clientID),

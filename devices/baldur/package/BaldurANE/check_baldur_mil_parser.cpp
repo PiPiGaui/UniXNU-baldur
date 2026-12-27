@@ -358,6 +358,85 @@ program(1.3)
     std::puts("PASS CoreML program(1.0) + E5RT tensor_buffer/milId + allowMissingWeights + lowering");
 }
 
+static void testLut4AndMultiFunc() {
+    // Build a valid weight.bin v2 with 2 blobs:
+    // blob0 @ 64: uint4 [2, 4, 1, 1] -> 8 elements -> 4 bytes @ 128
+    // blob1 @ 192: fp16 [1, 1, 1, 1, 16, 1] -> 16 fp16 -> 32 bytes @ 256
+    B wb(320, 0);
+    put(wb, 0, 2, 4);               // count=2
+    put(wb, 4, 2, 4);               // ver=2
+    put(wb, 64, 0xDEADBEEF, 4);
+    put(wb, 68, 11, 4);             // uint4
+    put(wb, 72, 4, 8);              // 4 bytes
+    put(wb, 80, 128, 8);            // payload @ 128
+    wb[128] = 0x10; wb[129] = 0x32; wb[130] = 0x54; wb[131] = 0x76;
+    put(wb, 192, 0xDEADBEEF, 4);
+    put(wb, 196, 1, 4);             // fp16
+    put(wb, 200, 32, 8);            // 32 bytes
+    put(wb, 208, 256, 8);           // payload @ 256
+    for (size_t i = 0; i < 16; ++i) put(wb, 256 + i * 2, 0x3c00, 2);
+
+    const char* llmMil = R"MIL(
+program(1.3)
+{
+    func infer<ios18>(
+        tensor<fp16, [1, 1, 4]> hidden_states,
+        state<tensor<fp16, [2, 1, 4, 4]>> kv_cache
+    ) {
+        tensor<fp16, [2, 4, 1, 1]> wq = constexpr_lut_to_dense(
+            indices = tensor<uint4, [2, 4, 1, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64(64))),
+            lut = tensor<fp16, [1, 1, 1, 1, 16, 1]>(BLOBFILE(path = string("@model_path/weights/weight.bin"), offset = uint64(192)))
+        )[milId = uint64(0)];
+        tensor<fp16, [2, 1, 4, 4]> st = read_state(input = kv_cache)[milId = uint64(1)];
+        write_state(data = st, input = kv_cache)[milId = uint64(2)];
+        tensor<fp16, [1, 4, 1]> t0 = transpose(perm = tensor<int32, [3]>([0, 2, 1]), x = hidden_states)[milId = uint64(3)];
+        tensor<fp16, [1, 4, 1, 1]> e0 = expand_dims(axes = tensor<int32, [1]>([2]), x = t0)[milId = uint64(4)];
+        tensor<fp16, [1, 2, 1, 1]> c0 = conv(dilations = tensor<int32, [2]>([1, 1]), groups = int32(1), pad = tensor<int32, [4]>([0, 0, 0, 0]), pad_type = string("valid"), strides = tensor<int32, [2]>([1, 1]), weight = wq, x = e0)[milId = uint64(5)];
+        tensor<fp16, [1, 2, 1]> s0 = squeeze(axes = tensor<int32, [1]>([2]), x = c0)[milId = uint64(6)];
+        tensor<fp16, [1, 2, 2]> ti = tile(reps = tensor<int32, [3]>([1, 1, 2]), x = s0)[milId = uint64(7)];
+        tensor<fp16, [1, 2, 1]> sl = slice_by_index(begin = tensor<int32, [3]>([0, 0, 0]), end = tensor<int32, [3]>([1, 2, 1]), end_mask = tensor<bool, [3]>([true, true, false]), x = ti)[milId = uint64(8)];
+        tensor<fp16, [1, 1, 1]> mx = reduce_max(axes = tensor<int32, [1]>([1]), keep_dims = bool(true), x = sl)[milId = uint64(9)];
+    } -> (mx);
+    func prefill<ios18>(tensor<fp16, [1, 4]> x) {
+        tensor<fp16, [1, 4]> y = relu(x = x);
+    } -> (y);
+}
+)MIL";
+    Mil m;
+    std::string err;
+    assert(parseMil(llmMil, wb, m, err, false, "infer"));
+    assert(m.funcName == "infer");
+    const Node& wnode = findOp(m, "const");
+    assert(m.tensors[wnode.y[0]].lut.valid());
+    assert(m.tensors[wnode.y[0]].lut.indexType == U4);
+    assert(m.tensors[wnode.y[0]].lut.indices.size() == 4);
+
+    // Confirm stateful ops are marked unsupported while pure compute ops are supported.
+    const Node& rs = findOp(m, "read_state");
+    const Node& ws = findOp(m, "write_state");
+    const Node& cv = findOp(m, "conv");
+    const Node& tl = findOp(m, "tile");
+    const Node& rm = findOp(m, "reduce_max");
+    assert(!rs.unsupported.empty());
+    assert(!ws.unsupported.empty());
+    assert(cv.unsupported.empty());
+    assert(tl.unsupported.empty());
+    assert(rm.unsupported.empty());
+
+    // Confirm targetFunc="prefill" selects the second function cleanly.
+    Mil mp;
+    assert(parseMil(llmMil, wb, mp, err, false, "prefill"));
+    assert(mp.funcName == "prefill");
+    supported(mp);
+
+    // Confirm allowMissingWeights validation pass on multi-func + LUT4.
+    Mil mv;
+    assert(parseMil(llmMil, {}, mv, err, true, "infer"));
+    assert(mv.funcName == "infer");
+
+    std::puts("PASS LUT4 + multi-func + state + expand/squeeze/tile/slice_mask/reduce_max");
+}
+
 int main() {
     testConv();
     testLinear();
@@ -366,6 +445,7 @@ int main() {
     testFallback();
     testMalformed();
     testCoreMLv10();
+    testLut4AndMultiFunc();
 
     std::puts("PASS BaldurMilParser");
     return 0;

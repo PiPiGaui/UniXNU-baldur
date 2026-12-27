@@ -112,6 +112,8 @@ U blobType(Type t) {
     case U8:   return 3;
     case I8:   return 4;
     case BF16: return 5;
+    case U4:   return 11;
+    case I4:   return 12;
     case I32:  return 14;
     default:   return 0;
     }
@@ -125,6 +127,7 @@ struct Spec {
     bool dynamic = false;
     bool string = false;
     bool unknown = false;
+    bool state = false;
 };
 
 L count(const Spec& s) {
@@ -134,9 +137,17 @@ L count(const Spec& s) {
                 "constant shape overflow");
         n *= U(d);
     }
-    require(n <= UINT32_MAX / width(s.type),
-            "constant byte count overflow");
+    if (s.type != U4 && s.type != I4) {
+        require(n <= UINT32_MAX / width(s.type),
+                "constant byte count overflow");
+    }
     return n;
+}
+
+L byteSize(const Spec& s) {
+    L n = count(s);
+    if (s.type == U4 || s.type == I4) return (n + 1) / 2;
+    return n * width(s.type);
 }
 
 struct Weights {
@@ -177,11 +188,16 @@ struct Weights {
         indexed = true;
     }
 
-    B read(L off, const Spec& s) {
+    B read(L off, const Spec& s, bool* outPlaceholder = nullptr) {
+        if (outPlaceholder) *outPlaceholder = false;
+        L size = byteSize(s);
         if (allowMissing && bytes.empty()) {
             U dt = blobType(s.type);
             require(dt != 0, "unsupported blob dtype");
-            L size = count(s) * width(s.type);
+            if (outPlaceholder && size > 4096) {
+                *outPlaceholder = true;
+                return {};
+            }
             return B(size_t(size), 0);
         }
         index();
@@ -192,7 +208,6 @@ struct Weights {
         require(dt && get(bytes, off + 4, 4) == dt,
                 "blob dtype mismatch");
 
-        L size = count(s) * width(s.type);
         require(get(bytes, off + 8, 8) == size,
                 "blob byte size mismatch");
 
@@ -335,29 +350,41 @@ struct Parser {
     Mil m;
     std::unordered_map<S, Symbol> symbols;
     bool dynamicInput = false;
+    SV targetFunc;
 
-    Parser(SV text, const B& b, bool allowMissingWeights = false)
-        : l(text), w{b, allowMissingWeights, {}, false} {}
+    Parser(SV text, const B& b, bool allowMissingWeights = false,
+           SV targetFn = {})
+        : l(text), w{b, allowMissingWeights, {}, false}, targetFunc(targetFn) {}
 
-    Spec spec() {
-        Spec s;
-        bool isBuf = l.eat("tensor_buffer");
-        bool tensor = isBuf || l.eat("tensor");
-        if (tensor) l.expect("<");
-        s.spelling = l.name();
-
+    static void classifyScalarSpec(Spec& s) {
         static const std::map<S, Type> types = {
             {"fp16", F16}, {"fp32", F32}, {"float16", F16},
             {"float32", F32}, {"int8", I8}, {"uint8", U8},
+            {"uint4", U4}, {"int4", I4},
             {"bool", B1}, {"int32", I32}, {"int64", I64},
             {"bf16", BF16}, {"fp64", F64}
         };
-
         auto it = types.find(s.spelling);
         if (it != types.end()) s.type = it->second;
         else if (s.spelling == "string" || s.spelling == "str")
             s.string = true;
         else s.unknown = true;
+    }
+
+    Spec spec() {
+        if (l.eat("state")) {
+            l.expect("<");
+            Spec inner = spec();
+            l.expect(">");
+            inner.state = true;
+            return inner;
+        }
+        Spec s;
+        bool isBuf = l.eat("tensor_buffer");
+        bool tensor = isBuf || l.eat("tensor");
+        if (tensor) l.expect("<");
+        s.spelling = l.name();
+        classifyScalarSpec(s);
 
         auto parseDimList = [&](D& dst, bool trackDynamic) {
             l.expect("[");
@@ -449,7 +476,7 @@ struct Parser {
             return v;
         }
 
-        if (l.at("tensor")) {
+        if (l.at("tensor") || l.at("tensor_buffer")) {
             Spec s = spec();
             l.expect("(");
             v = value(depth + 1);
@@ -459,16 +486,33 @@ struct Parser {
             return v;
         }
 
+        if (l.at("dict") || l.at("tuple") || l.at("list")) {
+            v.kind = Value::String;
+            v.text = l.take();
+            if (l.at("<")) skipBalanced("<", ">");
+            if (l.at("(")) skipBalanced("(", ")");
+            return v;
+        }
+
         S t = l.name();
         if (l.eat("(")) {
             static const std::vector<S> wrappers = {
                 "string", "str", "uint64", "int64", "int32",
-                "int8", "uint8", "fp32", "fp16", "bool", "float32"
+                "int8", "uint8", "uint4", "int4", "fp32", "fp16", "bool", "float32"
             };
             require(std::find(wrappers.begin(), wrappers.end(), t)
                     != wrappers.end(), "unknown literal wrapper: " + t);
             v = value(depth + 1);
             l.expect(")");
+            if (!v.typed && v.kind == Value::Atom) {
+                Spec sp;
+                sp.spelling = t;
+                classifyScalarSpec(sp);
+                if (!sp.unknown && !sp.string) {
+                    v.spec = std::move(sp);
+                    v.typed = true;
+                }
+            }
             return v;
         }
 
@@ -491,10 +535,18 @@ struct Parser {
         return a;
     }
 
-    U tensor(const Spec& s, B b = {}) {
+    U tensor(const Spec& s, B b = {}, bool placeholder = false, LutData lut = {}) {
         require(m.tensors.size() < Bad, "too many tensors");
         U id = U(m.tensors.size());
-        m.tensors.push_back({s.type, s.shape, std::move(b), 0, s.strides});
+        Tensor t;
+        t.type = s.type;
+        t.shape = s.shape;
+        t.data = std::move(b);
+        t.cpad = 0;
+        t.strides = s.strides;
+        t.lut = std::move(lut);
+        t.placeholderConst = placeholder;
+        m.tensors.push_back(std::move(t));
         return id;
     }
 
@@ -512,13 +564,14 @@ struct Parser {
         }
     }
 
-    B data(const Spec& s, const Value& v) {
+    B data(const Spec& s, const Value& v, bool* outPlaceholder = nullptr) {
+        if (outPlaceholder) *outPlaceholder = false;
         if (v.typed)
             require(v.spec.type == s.type && v.spec.shape == s.shape &&
                     !v.spec.unknown && !v.spec.string,
                     "constant declaration/value type mismatch");
 
-        if (v.kind == Value::Blob) return w.read(v.offset, s);
+        if (v.kind == Value::Blob) return w.read(v.offset, s, outPlaceholder);
 
         std::vector<S> vals;
         flatten(v, vals);
@@ -637,8 +690,9 @@ struct Parser {
             if (v.typed && !v.spec.string && !v.spec.unknown && !v.spec.dynamic) {
                 if (v.kind == Value::Blob && !blobType(v.spec.type))
                     unsupported("unsupported blob dtype");
-                B bytes = data(v.spec, v);
-                U id = tensor(v.spec, std::move(bytes));
+                bool placeholder = false;
+                B bytes = data(v.spec, v, &placeholder);
+                U id = tensor(v.spec, std::move(bytes), placeholder);
                 m.nodes.push_back({"const", {}, {id}, {}, {}, {}, -1});
                 n.x.push_back(id);
                 return;
@@ -745,6 +799,10 @@ struct Parser {
             if (has("interleave_factors")) (void)pop("interleave_factors");
             if (has("strides")) (void)pop("strides");
             n.a = m.tensors.at(n.y.front()).shape;
+        } else if (op == "expand_dims" || op == "squeeze" || op == "identity") {
+            input("x");
+            if (op != "identity" && has("axes")) (void)ints("axes", {});
+            n.a = m.tensors.at(n.y.front()).shape;
         } else if (op == "scaled_dot_product_attention") {
             input("query");
             input("key");
@@ -763,12 +821,12 @@ struct Parser {
             static const std::vector<S> supported = {
                 "conv", "conv_transpose", "linear", "matmul",
                 "batch_norm", "layer_norm", "rms_norm",
-                "avg_pool", "max_pool", "reduce_mean", "reduce_sum",
+                "avg_pool", "max_pool", "reduce_mean", "reduce_sum", "reduce_max",
                 "add", "sub", "mul", "real_div", "pow",
                 "relu", "relu6", "leaky_relu", "clip",
                 "sigmoid", "tanh", "silu", "gelu", "softmax",
                 "rsqrt", "exp", "reshape", "transpose", "split",
-                "slice_by_index", "slice_by_size", "pad",
+                "slice_by_index", "slice_by_size", "pad", "tile",
                 "upsample_nearest_neighbor", "upsample_bilinear",
                 "cast", "quantize", "dequantize"
             };
@@ -850,7 +908,7 @@ struct Parser {
                 std::iota(axes.begin(), axes.end(), 0);
                 n.a = ints("axes", axes);
                 n.f = {f("epsilon", 1e-5f)};
-            } else if (op == "reduce_mean" || op == "reduce_sum") {
+            } else if (op == "reduce_mean" || op == "reduce_sum" || op == "reduce_max") {
                 D axes(rank);
                 std::iota(axes.begin(), axes.end(), 0);
                 axes = ints("axes", axes);
@@ -918,25 +976,47 @@ struct Parser {
                 }
             } else if (op == "slice_by_index" ||
                        op == "slice_by_size") {
-                append(ints("begin", {}), rank);
+                D begin = ints("begin", {});
+                if (begin.size() != rank)
+                    unsupported("attribute vector length mismatch");
                 if (op == "slice_by_size") {
+                    append(begin, rank);
                     append(ints("size", {}), rank);
                 } else {
-                    append(ints("end", {}), rank);
+                    D end = ints("end", {});
+                    if (end.size() != rank)
+                        unsupported("attribute vector length mismatch");
                     D stride = ints("stride", D(rank, 1));
+                    if (stride.size() != rank)
+                        unsupported("attribute vector length mismatch");
                     for (int x : stride)
                         if (x <= 0) unsupported("nonpositive slice stride");
-                    append(stride, rank);
 
-                    for (const S key : {"begin_mask", "end_mask",
-                                        "squeeze_mask"}) {
-                        D mask = ints(key, D(rank, 0));
-                        if (mask.size() != rank ||
-                            std::any_of(mask.begin(), mask.end(),
-                                        [](int x) { return x != 0; }))
-                            unsupported("masked slice: " + key);
+                    D bmask = ints("begin_mask", D(rank, 0));
+                    D emask = ints("end_mask", D(rank, 0));
+                    D smask = ints("squeeze_mask", D(rank, 0));
+                    if (bmask.size() != rank || emask.size() != rank || smask.size() != rank)
+                        unsupported("attribute vector length mismatch");
+
+                    bool anySqueeze = false;
+                    for (size_t j = 0; j < rank; ++j) {
+                        if (smask[j]) {
+                            anySqueeze = true;
+                            if (bmask[j]) begin[j] = 0;
+                            end[j] = begin[j] + 1;
+                            stride[j] = 1;
+                        } else {
+                            if (bmask[j]) begin[j] = 0;
+                            if (emask[j]) end[j] = shape[j];
+                        }
                     }
+                    append(begin, rank);
+                    append(end, rank);
+                    append(stride, rank);
+                    if (anySqueeze) append(smask, rank);
                 }
+            } else if (op == "tile") {
+                append(ints("reps", {}), rank);
             } else if (op == "pad") {
                 if (scalar("mode", "constant") != "constant")
                     unsupported("nonconstant pad");
@@ -983,19 +1063,35 @@ struct Parser {
 
     void statement() {
         std::vector<std::pair<Spec, S>> outs;
-        bool tuple = l.eat("(");
-
-        do {
-            Spec s = spec();
-            S name = l.name();
-            outs.emplace_back(std::move(s), std::move(name));
-        } while (l.eat(","));
-
-        if (tuple) l.expect(")");
-        l.expect("=");
-
         Node n;
-        n.op = l.name();
+        bool voidStmt = false;
+
+        if (!l.at("(") && !l.at("tensor") && !l.at("tensor_buffer") && !l.at("state")) {
+            S first = l.name();
+            if (l.at("(") || l.at("<")) {
+                voidStmt = true;
+                n.op = std::move(first);
+            } else {
+                Spec s;
+                s.spelling = std::move(first);
+                classifyScalarSpec(s);
+                S name = l.name();
+                outs.emplace_back(std::move(s), std::move(name));
+            }
+        } else {
+            bool tuple = l.eat("(");
+            do {
+                Spec s = spec();
+                S name = l.name();
+                outs.emplace_back(std::move(s), std::move(name));
+            } while (l.eat(","));
+            if (tuple) l.expect(")");
+        }
+
+        if (!voidStmt) {
+            l.expect("=");
+            n.op = l.name();
+        }
         if (l.eat("<")) {
             S opset = l.name();
             require(opset.rfind("ios", 0) == 0 ||
@@ -1010,6 +1106,7 @@ struct Parser {
         if (l.eat("[")) {
             Args attrs = args("]");
             attrs.erase("name");
+            attrs.erase("groupId");
             auto mid = attrs.find("milId");
             if (mid != attrs.end()) {
                 if (mid->second.kind == Value::Atom) {
@@ -1022,6 +1119,12 @@ struct Parser {
                         "duplicate operation attribute: " + p.first);
         }
         l.expect(";");
+
+        if (voidStmt) {
+            n.unsupported = "side-effect operator: " + n.op;
+            m.nodes.push_back(std::move(n));
+            return;
+        }
 
         if (n.op == "const") {
             require(outs.size() == 1 && a.count("val"),
@@ -1039,6 +1142,7 @@ struct Parser {
             }
 
             B bytes;
+            bool placeholder = false;
             try {
                 if (s.dynamic || s.unknown)
                     unsupported("dynamic or unsupported constant type");
@@ -1046,14 +1150,80 @@ struct Parser {
                     unsupported("unrepresented const attribute");
                 if (v.kind == Value::Blob && !blobType(s.type))
                     unsupported("unsupported blob dtype");
-                bytes = data(s, v);
+                bytes = data(s, v, &placeholder);
             } catch (const Unsupported& e) {
                 n.unsupported = e.reason;
             }
 
-            U id = tensor(s, std::move(bytes));
+            U id = tensor(s, std::move(bytes), placeholder);
             n.y = {id};
             define(name, {id, {}, true, !n.unsupported.empty()});
+            m.nodes.push_back(std::move(n));
+            return;
+        }
+
+        if (n.op == "constexpr_lut_to_dense") {
+            require(outs.size() == 1, "invalid constexpr_lut_to_dense");
+            const auto& outSpec = outs.front().first;
+            const auto& outName = outs.front().second;
+            LutData ld;
+            bool placeholder = false;
+            try {
+                if (outSpec.dynamic || outSpec.unknown || outSpec.string ||
+                    (outSpec.type != F16 && outSpec.type != F32))
+                    unsupported("unsupported lut output type");
+                if (!a.count("indices") || !a.count("lut"))
+                    unsupported("missing constexpr_lut_to_dense arguments");
+
+                auto extractBlob = [&](const Value& val, Spec& spOut, B& bytesOut, bool& phOut) {
+                    if (val.typed) {
+                        spOut = val.spec;
+                        bytesOut = data(val.spec, val, &phOut);
+                        return;
+                    }
+                    if (val.kind == Value::Atom) {
+                        const auto& sym = lookup(val.text);
+                        if (sym.id == Bad || sym.dynamic)
+                            unsupported("dynamic constexpr_lut_to_dense input");
+                        const auto& srcT = m.tensors.at(sym.id);
+                        spOut.type = srcT.type;
+                        spOut.shape = srcT.shape;
+                        bytesOut = srcT.data;
+                        phOut = srcT.placeholderConst;
+                        return;
+                    }
+                    unsupported("expected typed constant for constexpr_lut_to_dense");
+                };
+
+                Spec idxSpec, lutSpec;
+                bool idxPh = false, lutPh = false;
+                extractBlob(a.at("indices"), idxSpec, ld.indices, idxPh);
+                extractBlob(a.at("lut"), lutSpec, ld.lut, lutPh);
+
+                if (idxSpec.type != U4 && idxSpec.type != U8)
+                    unsupported("unsupported lut index dtype");
+                if (idxSpec.shape != outSpec.shape)
+                    unsupported("lut indices shape mismatch");
+                if (lutSpec.type != outSpec.type)
+                    unsupported("lut table dtype mismatch");
+                if (lutSpec.shape.size() < 2)
+                    unsupported("invalid lut table rank");
+
+                ld.indexType = idxSpec.type;
+                ld.lutShape = lutSpec.shape;
+                placeholder = idxPh || lutPh;
+                if (placeholder) {
+                    ld = {};
+                }
+            } catch (const Unsupported& e) {
+                n.unsupported = e.reason;
+                ld = {};
+                placeholder = false;
+            }
+            U id = tensor(outSpec, {}, placeholder, std::move(ld));
+            n.op = "const";
+            n.y = {id};
+            define(outName, {id, {}, true, !n.unsupported.empty()});
             m.nodes.push_back(std::move(n));
             return;
         }
@@ -1081,6 +1251,17 @@ struct Parser {
         m.nodes.push_back(std::move(n));
     }
 
+    void skipBalanced(SV open, SV close) {
+        l.expect(open);
+        int depth = 1;
+        while (depth) {
+            if (l.eat(open)) ++depth;
+            else if (l.eat(close)) --depth;
+            else l.take();
+            require(depth <= 128, "nesting too deep");
+        }
+    }
+
     Mil run() {
         l.expect("program");
         l.expect("(");
@@ -1091,58 +1272,66 @@ struct Parser {
         l.expect(")");
 
         // Program-level build metadata.
-        if (l.eat("[")) {
-            int depth = 1;
-            while (depth) {
-                if (l.eat("[")) ++depth;
-                else if (l.eat("]")) --depth;
-                else l.take();
-                require(depth <= 64, "metadata nesting too deep");
+        if (l.at("[")) skipBalanced("[", "]");
+
+        l.expect("{");
+        bool parsedOne = false;
+        while (l.eat("func")) {
+            S fnName = l.name();
+            if (l.eat("<")) {
+                S target = l.name();
+                require(target.rfind("ios", 0) == 0 ||
+                        target.rfind("macos", 0) == 0,
+                        "unknown function target");
+                l.expect(">");
             }
-        }
 
-        l.expect("{");
-        l.expect("func");
-        m.funcName = l.name();
+            bool wantThis = !parsedOne && (targetFunc.empty() || fnName == targetFunc);
+            if (!wantThis) {
+                skipBalanced("(", ")");
+                if (l.at("[")) skipBalanced("[", "]");
+                skipBalanced("{", "}");
+                l.expect("->");
+                skipBalanced("(", ")");
+                l.expect(";");
+                continue;
+            }
 
-        if (l.eat("<")) {
-            S target = l.name();
-            require(target.rfind("ios", 0) == 0 ||
-                    target.rfind("macos", 0) == 0,
-                    "unknown function target");
-            l.expect(">");
-        }
+            m.funcName = std::move(fnName);
+            l.expect("(");
+            if (!l.eat(")")) {
+                do {
+                    Spec s = spec();
+                    S name = l.name();
+                    bool dynamic = !s.state && (s.dynamic || s.unknown || s.string);
+                    dynamicInput |= dynamic;
+                    U id = tensor(s);
+                    define(name, {id, {}, false, dynamic});
+                    m.inputs.push_back(id);
+                    m.inputNames.push_back(name);
+                } while (l.eat(","));
+                l.expect(")");
+            }
+            if (l.at("[")) skipBalanced("[", "]");
 
-        l.expect("(");
-        if (!l.eat(")")) {
+            l.expect("{");
+            while (!l.eat("}")) statement();
+
+            l.expect("->");
+            l.expect("(");
             do {
-                Spec s = spec();
-                S name = l.name();
-                bool dynamic = s.dynamic || s.unknown || s.string;
-                dynamicInput |= dynamic;
-                U id = tensor(s);
-                define(name, {id, {}, false, dynamic});
-                m.inputs.push_back(id);
-                m.inputNames.push_back(name);
+                S outName = l.name();
+                const auto& s = lookup(outName);
+                require(s.id != Bad, "non-tensor graph output");
+                m.outputs.push_back(s.id);
+                m.outputNames.push_back(std::move(outName));
             } while (l.eat(","));
+
             l.expect(")");
+            l.expect(";");
+            parsedOne = true;
         }
-
-        l.expect("{");
-        while (!l.eat("}")) statement();
-
-        l.expect("->");
-        l.expect("(");
-        do {
-            S outName = l.name();
-            const auto& s = lookup(outName);
-            require(s.id != Bad, "non-tensor graph output");
-            m.outputs.push_back(s.id);
-            m.outputNames.push_back(std::move(outName));
-        } while (l.eat(","));
-
-        l.expect(")");
-        l.expect(";");
+        require(parsedOne, targetFunc.empty() ? "missing MIL function" : "target MIL function not found: " + S(targetFunc));
         l.expect("}");
         require(l.token.empty() && !l.quoted, "trailing MIL content");
 
@@ -1162,13 +1351,22 @@ struct Parser {
 
 bool parseMil(std::string_view text, const B& weights,
               Mil& out, std::string& error,
-              bool allowMissingWeights) {
+              bool allowMissingWeights,
+              std::string_view targetFunc) {
     out = {};
     error.clear();
     try {
-        Parser p(text, weights, allowMissingWeights);
-        out = p.run();
-        return true;
+        Parser p(text, weights, allowMissingWeights, targetFunc);
+        try {
+            out = p.run();
+            return true;
+        } catch (const std::exception& e) {
+            size_t lo = p.l.pos > 80 ? p.l.pos - 80 : 0;
+            size_t hi = std::min(text.size(), p.l.pos + 80);
+            error = std::string(e.what()) + " near: `" + std::string(text.substr(lo, hi - lo)) + "`";
+            out = {};
+            return false;
+        }
     } catch (const Unsupported& e) {
         error = e.reason;
     } catch (const std::exception& e) {

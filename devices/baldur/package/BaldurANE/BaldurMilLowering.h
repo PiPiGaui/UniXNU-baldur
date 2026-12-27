@@ -26,7 +26,9 @@ enum Type : U {
     I32 = 6,
     BF16 = 7,
     I64 = 8,
-    F64 = 9
+    F64 = 9,
+    U4  = 10,
+    I4  = 11
 };
 
 enum Code : U {
@@ -44,6 +46,7 @@ enum Code : U {
     MaxPool,
     ReduceMean,
     ReduceSum,
+    ReduceMax,
 
     Add,
     Sub,
@@ -76,6 +79,7 @@ enum Code : U {
     Constant,
     Quantize,
     Dequantize,
+    Tile,
 
     // Internal BHG1 operations.
     PackNHWC,
@@ -91,6 +95,14 @@ enum Engine : U {
     HMX_INT8 = 2
 };
 
+struct LutData {
+    Type indexType = U8;   // U4 or U8
+    B    indices;          // packed indices (ceil(elems/2) for U4, elems for U8)
+    D    lutShape;         // e.g. [384, 1, 1, 1, 16, 1] or [384, 1, 16, 1]
+    B    lut;              // FP16/FP32 table bytes matching Tensor::type
+    bool valid() const { return !indices.empty() && !lut.empty(); }
+};
+
 struct Tensor {
     Type type = F16;
 
@@ -98,7 +110,7 @@ struct Tensor {
     D shape;
 
     // Little-endian, densely packed constant data.
-    // Empty for runtime tensors.
+    // Empty for runtime tensors (or compact LUT / validation-placeholder constants).
     B data;
 
     // Zero means plain logical layout.
@@ -107,6 +119,14 @@ struct Tensor {
 
     // Optional physical element strides for E5RT tensor_buffer<..., strides=[...]>.
     D strides;
+
+    // Optional compact palettized constant (constexpr_lut_to_dense).
+    LutData lut;
+
+    // True only during allowMissingWeights validation passes for large BLOBFILE constants.
+    bool placeholderConst = false;
+
+    bool isConstant() const { return !data.empty() || lut.valid() || placeholderConst; }
 };
 
 struct Node {
@@ -177,6 +197,11 @@ struct Caps {
 
     bool hmxFp16 = false;
     bool hmxInt8 = false;
+
+    // When true (e.g. baldur-aned executing per-step over HTP DMA with large LLM weights),
+    // skip packing all graph constants into a single monolithic wire blob and skip
+    // NHWCp channel-padding for 1x1 convolutions.
+    bool skipWireSerialize = false;
 
     // Optional additional local-only kernel restrictions.
     // Must never perform FastRPC or IOKit operations.
