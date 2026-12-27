@@ -24,6 +24,15 @@ cat > "$out/include/string.h" <<'HEADER'
 void *memset(void *, int, size_t);
 size_t strlcpy(char *, const char *, size_t);
 HEADER
+if [ -n "${HAP_INCLUDE:-}" ]; then
+    test -r "$HAP_INCLUDE/HAP_power.h"
+    set -- "$@" -DBH_HAP_POWER -I "$HAP_INCLUDE" -I "$HAP_INCLUDE/stddef"
+    cat > "$out/include/stdlib.h" <<'HEADER'
+#include <stddef.h>
+void *malloc(size_t);
+void free(void *);
+HEADER
+fi
 for unit in kernels skel_entry; do
     "$cc" --target=hexagon -mv81 -mhvx -mhvx-length=128b -O3 -ffreestanding \
         -fno-builtin -fPIC -fvisibility=hidden -Wall -fstack-usage "-DBH_WORKERS=$workers" \

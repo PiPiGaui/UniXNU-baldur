@@ -187,7 +187,12 @@ static void test_mmu(void)
     uint32_t a = baldur_cdsp_mmu_map_pages(mmu, frames, 1024U);
     assert(a == BALDUR_CDSP_DYN_IOVA_BASE);
     /* Second small map (16 KiB) must leave a 4 KiB guard hole */
-    uint32_t b = baldur_cdsp_mmu_map_pages(mmu, frames, 4U);
+    uint32_t b = baldur_cdsp_mmu_map_input(mmu, frames, 4U);
+    assert(b);
+    const uint64_t ro = (1ULL << 7) | (3ULL << 53);
+    const uint32_t slot = (b - BALDUR_CDSP_DYN_IOVA_BASE) / BALDUR_CDSP_MMU_L3_SPAN;
+    assert((mmu->l3[slot].va[(b >> 12) & 511U] & ro) == ro);
+    assert(!(mmu->l3[0].va[0] & ro));
     assert(b == a + 1024U * 4096U + 4096U);
     /* Third >=1 MiB map (256 pages) must be 1 MiB aligned for Hexagon QuRT */
     uint32_t m1 = baldur_cdsp_mmu_map_pages(mmu, frames, 256U);

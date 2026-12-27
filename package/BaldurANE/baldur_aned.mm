@@ -87,6 +87,12 @@ struct HtpBackend {
         size_t cap = 0;
     };
     DmaBuf      dmaX, dmaW, dmaY;
+    int (*importInput)(const void *, size_t) = nullptr;
+    struct Resident {
+        const baldur::Tensor *tensor = nullptr;
+        void *ptr = nullptr;
+    };
+    Resident resident[8] = {};
 
     static double nowSec() {
         struct timespec ts = {};
@@ -110,7 +116,34 @@ struct HtpBackend {
         return p;
     }
 
+    /* Tensor storage belongs to a compiled model. Drop its references
+     * before any model replacement, eviction or idle session release. */
+    void clearResident() {
+        for (auto &slot : resident) {
+            if (slot.ptr) rpcFree(slot.ptr);
+            slot = {};
+        }
+    }
+
+    void *mapConstant(const baldur::Tensor &t, size_t bytes) {
+        if (!importInput || !rpcFree || bytes < (8U << 20) || bytes > (96U << 20) || t.data.size() != bytes)
+            return nullptr;
+        for (auto &slot : resident) {
+            if (slot.tensor == &t) return slot.ptr;
+            if (slot.tensor) continue;
+            slot.tensor = &t;
+            const auto *src = t.data.data();
+            int rc = importInput(src, bytes);
+            if (!rc) slot.ptr = const_cast<uint8_t *>(src);
+            if (gVerbose) fprintf(stderr, "baldur-aned: import fp16 bytes=%zu page_offset=%zu rc=%d\n",
+                bytes, reinterpret_cast<uintptr_t>(src) % 16384, rc);
+            return slot.ptr;
+        }
+        return nullptr;
+    }
+
     void freeDma() {
+        clearResident();
         if (rpcFree) {
             if (dmaX.ptr) { rpcFree(dmaX.ptr); dmaX = {}; }
             if (dmaW.ptr) { rpcFree(dmaW.ptr); dmaW = {}; }
@@ -131,6 +164,7 @@ struct HtpBackend {
         invoke64  = reinterpret_cast<FnInvoke64>(dlsym(dl, "remote_handle64_invoke"));
         rpcAlloc  = reinterpret_cast<FnRpcAlloc>(dlsym(dl, "rpcmem_alloc"));
         rpcFree   = reinterpret_cast<FnRpcFree>(dlsym(dl, "rpcmem_free"));
+        importInput = reinterpret_cast<decltype(importInput)>(dlsym(dl, "baldur_rpcmem_import_input"));
         rpcDeinit = reinterpret_cast<FnRpcDeinit>(dlsym(dl, "rpcmem_deinit"));
         if (!sessCtrl || !open64 || !close64 || !invoke64) {
             fprintf(stderr, "baldur-aned: missing libcdsprpc symbols\n");
@@ -379,7 +413,7 @@ bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out
     const size_t want = maxLen ? std::min(maxLen, available) : available;
     if (want == 0 || want > 1024ULL * 1024ULL * 1024ULL) return false;
     out.resize(want);
-    const size_t kSurfChunk = allowOOL ? 256U * 1024U : 4096U;
+    const size_t kSurfChunk = allowOOL ? BAN_SURF_CHUNK_MAX : 4096U;
     size_t done = 0;
     while (done < want) {
         const size_t chunk = (want - done > kSurfChunk) ? kSurfChunk : (want - done);
@@ -427,7 +461,7 @@ bool writeIOSurfaceBytes(uint32_t iosid, const void *src, size_t len) {
     if (gActiveReq.conn == IO_OBJECT_NULL || gActiveReq.reqId == 0) return false;
     const auto *p = static_cast<const uint8_t *>(src);
     /* Writes carry an input descriptor only, with no MIG structure reply. */
-    constexpr size_t kSurfChunk = 256U * 1024U;
+    constexpr size_t kSurfChunk = BAN_SURF_CHUNK_MAX;
     size_t done = 0;
     while (done < len) {
         const size_t chunk = (len - done > kSurfChunk) ? kSurfChunk : (len - done);
@@ -530,21 +564,7 @@ static inline float fp16ToFp32(uint16_t h) {
 }
 
 static inline uint16_t fp32ToFp16(float f) {
-    uint32_t u = 0;
-    memcpy(&u, &f, sizeof(u));
-    uint16_t s = static_cast<uint16_t>((u >> 16) & 0x8000U);
-    int e = static_cast<int>((u >> 23) & 0xFFU) - 127;
-    uint32_t m = u & 0x007FFFFFU;
-    if (e == 128) return static_cast<uint16_t>(s | 0x7C00U | (m ? 0x0200U : 0U));
-    if (e > 15) return static_cast<uint16_t>(s | 0x7BFFU);
-    if (e < -24) return s;
-    if (e < -14) {
-        m |= 0x00800000U;
-        return static_cast<uint16_t>(s | (m >> (-14 - e + 13)));
-    }
-    uint32_t h = ((uint32_t)(e + 15) << 10) | ((m + 0x00001000U) >> 13);
-    if (h >= 0x7C00U) h = 0x7BFFU;
-    return static_cast<uint16_t>(s | h);
+    return bh_half(f);
 }
 
 /* ---- Compact LUT4/LUT8 row dequantizer & Hexagon HTP v81 FP16 GEMM helper ---- */
@@ -671,6 +691,10 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
     const size_t rowBytes = packed ? K / 2 + 4 : K * 2;
     const size_t maxRows = (48U * 1024U * 1024U) / rowBytes;
     size_t tileN = std::min<size_t>(N, packed ? (maxRows & ~size_t(7)) : maxRows);
+    void *mapped = nullptr;
+    if (M == 1 && N <= 32768 && transB && tw.type == baldur::F16 && !tw.lut.valid() && !(N * rowBytes % 128))
+        mapped = gState.htp.mapConstant(tw, N * rowBytes);
+    if (mapped) tileN = N;
     if (tileN == 0) tileN = 1;
 
     const size_t xBytes = ((M * K * 2U + 127U) & ~size_t(127U));
@@ -693,8 +717,10 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         const size_t wBytes = (curN * rowBytes + 127U) & ~size_t(127U);
         const size_t yBytes = ((M * curN * 2U + 127U) & ~size_t(127U));
 
-        void *pw = nullptr;
-        if (wBytes > 65536U) {
+        void *pw = mapped;
+        if (mapped) {
+            // One contiguous, immutable FP16 tensor for this invocation.
+        } else if (wBytes > 65536U) {
             pw = gState.htp.ensureDma(gState.htp.dmaW, wBytes);
             if (!pw) return false;
         } else {
@@ -702,7 +728,9 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
             pw = wInline.data();
         }
         auto *wp = static_cast<uint16_t *>(pw);
-        if (packed) {
+        if (mapped) {
+            // Already resident for the lifetime of this session.
+        } else if (packed) {
             const size_t bytes = curN * K / 2;
             memcpy(pw, lut.indices.data() + n0 * K / 2, bytes);
             memcpy(static_cast<uint8_t *>(pw) + bytes, lut.lut.data() + n0 * 4, curN * 4);
@@ -911,7 +939,7 @@ bool executeProcedure(const Procedure &model,
             }
         }
         std::vector<uint8_t> raw;
-        if (!readIOSurfaceBytes(inSurfaces[i], span * eb, raw) || raw.size() < span * eb) {
+        if (!readIOSurfaceBytes(inSurfaces[i], span * eb, raw, 0, true) || raw.size() < span * eb) {
             return false;
         }
         vals[tid].resize(n, 0.0f);
@@ -1653,8 +1681,20 @@ bool executeProcedure(const Procedure &model,
         const size_t span = stridedSpan(t, outSurfaces[i], strides);
         if (t.type == baldur::F16) {
             std::vector<uint16_t> out16(span, 0);
-            for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
-                out16[stridedOffset(k, t.shape, strides)] = fp32ToFp16(vals[tid][k]);
+            const auto count = std::min(n, vals[tid].size());
+            size_t delta = strides.empty() ? 1 : 0;
+            if (strides.size() == t.shape.size()) {
+                for (size_t d = 0; d < strides.size(); ++d) {
+                    if (t.shape[d] > 1 && static_cast<size_t>(t.shape[d]) == n && strides[d] > 0)
+                        delta = static_cast<size_t>(strides[d]);
+                }
+            }
+            if (delta) {
+                for (size_t k = 0; k < count; ++k)
+                    out16[k * delta] = fp32ToFp16(vals[tid][k]);
+            } else {
+                for (size_t k = 0; k < count; ++k)
+                    out16[stridedOffset(k, t.shape, strides)] = fp32ToFp16(vals[tid][k]);
             }
             if (gVerbose && i == 0) {
                 uint64_t qIn[6] = { gActiveReq.reqId, gActiveReq.slotIdx, outSurfaces[i], BAN_SURF_QUERY, 0, 0 };
@@ -2184,6 +2224,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
                 if (kv.first < oldestPh) oldestPh = kv.first;
             }
             if (oldestPh != UINT64_MAX) {
+                gState.htp.clearResident();
                 gState.models.erase(oldestPh);
                 for (auto bit = gState.byHash.begin(); bit != gState.byHash.end();) {
                     if (bit->second == oldestPh) bit = gState.byHash.erase(bit);
@@ -2191,6 +2232,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
                 }
             }
         }
+        if (gState.models.count(ph)) gState.htp.clearResident();
         gState.models[ph] = std::move(cm);
         if (!uuidStr.empty()) gState.byHash[uuidStr] = ph;
         gState.compiledOk++;
@@ -2210,6 +2252,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         if (!cacheIdStr.empty()) {
             auto hit = gState.byHash.find(cacheIdStr);
             if (hit != gState.byHash.end()) {
+                gState.htp.clearResident();
                 gState.models.erase(hit->second);
                 gState.byHash.erase(hit);
             }

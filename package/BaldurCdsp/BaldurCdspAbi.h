@@ -29,7 +29,7 @@ enum baldur_cdsp_selector {
 	BALDUR_CDSP_SEL_GET_DSP_INFO  = 6U,
 	BALDUR_CDSP_SEL_MEM_MAP       = 7U,
 	BALDUR_CDSP_SEL_MEM_UNMAP     = 8U,
-	/* Selectors 9..11 reserved for future IOSurface/user-VA zero-copy import */
+	BALDUR_CDSP_SEL_IMPORT_INPUT  = 9U,
 	BALDUR_CDSP_SEL_LISTENER_START = 12U,
 };
 
@@ -81,6 +81,12 @@ struct baldur_cdsp_alloc_dma_req {
 	uint64_t size;
 	uint32_t flags;
 	uint32_t reserved;
+};
+
+/* Complete native pages from the calling task, immutable until FREE_DMA. */
+struct baldur_cdsp_import_input_req {
+	uint64_t address;
+	uint64_t size;
 };
 
 struct baldur_cdsp_alloc_dma_out {

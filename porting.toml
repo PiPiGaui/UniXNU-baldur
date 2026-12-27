@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) Booted VM16K R175g with libcdsprpc 1e82439c, daemon c9544e47, skel 7dc77541 and five-second idle release on the internal panel.",
   "R175f (records/2026-12-27-r175f.md) Booted R175e and R175f on the internal panel with VM16K, default standby mode 3 and five-second ANE idle release.",
   "R175d (records/2026-12-27-r175d.md) Retained the R175b kernel. Installed daemon 4da92c02 and v81 skel c452a30f with eight workers and optional op discovery. Automatic release after five seconds returned maps to zero.",
   "R175c (records/2026-12-27-r175c.md) R175b kernel unchanged. Installed daemon 5b0dae00 and v81 skel c4d89059 report eight HVX workers, automating session release at five idle seconds.",
@@ -186,6 +187,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) Pinned eight 98500608-byte user allocations with input-only SMMU permissions. Ineligible tensors still use tiled DMA. All imports drained on idle.",
   "R156 enables VM16K (ARM_PGSHIFT=12, PAGE_SHIFT=14, PAGE_RATIO=4) via 0019-baldur-vm16k.patch and updates 0017-baldur-outside-bank.patch for 16 KiB logical page adoption; live TB323FU verified hw.pagesize=16384, vm.pagesize=16384, hw.memsize=13941866496 (~13.0 GiB), and 326656 outside pages adopted (5.0 GiB). See records/2026-12-25-r156.md.",
   "On y700g5-macos M2 the kernel ran with 13 GiB mapped and owned_memory_size = 0x200000000 (8 GiB). The baseline file confirms the high bank 0x8c0000000..0xc0000000 has no holes.",
   "The macOS override reserves low DMA windows at 0xb0000000 for Wi-Fi and 0xd0000000 for audio. The 8 GiB bootstrap range remains in the high bank.",
@@ -655,6 +657,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) The optional HAP build registers a compute client with core, bus and HVX votes for the session lifetime. Close releases the client.",
   "R175f (records/2026-12-27-r175f.md) Ten mode 3 wake cycles restored the gated 0x8ff clock set and 165 Hz.",
   "R173 adds shared IPCC SPI 246 hub (BaldurIpcc.cpp), CDSP RPMh proxy voting, TMR flight recorder hardening, read-only modem FAT16 cdsp_dtb/cdsp allowlist (BaldurUfsFat.c), read-only LUN 4 dsp_a/b ext4 firmware reader (BaldurUfsSuperExt4.c + baldur_ufs_read_dsp_fw), and baldur_system_is_sleeping() + PSCI OSI telemetry in BaldurSleep.cpp / BaldurPowerMgr.cpp / BaldurHardware.h; live-verified on TB323FU R173k powering Hexagon HTP v81 CDSP alongside ADSP (ipcc=63 hub=148/0/0). See records/2026-12-27-r173.md.",
   "R172b / R172c lands native macOS system sleep Phase 1 in BaldurPlatformIpc (BaldurSleep.cpp, BaldurPlatformIpc.h, BaldurPowerMgr.cpp, build-baldur-platform-ipc.py) with VM16K 16 KiB-aligned SPMI Observer + TLMM GPIO 65 Hall mappings and deferred 2 s thread_call init (live TB323FU hw.baldur_sleep_stats: enabled=0 notifier=1 pon_apid=465 hall=1, platform-sleep=0 boot default preserving 0023 demand sleep while R173 validates platform-sleep=1 and SS3 0x0200C354). See records/2026-12-27-r172.md.",
@@ -865,6 +868,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) The 28-layer model matched nine M4 Max IDs at 781.3 ms/step over eight decode steps. Eight direct FP16 imports halved LM head RPC count. The standalone head won two out of six paired CPU comparisons.",
   "R175f (records/2026-12-27-r175f.md) Twelve release and smoke pairs per kernel passed. The CoreML 28-layer run matched all nine reference tokens. Standalone llama.cpp produced identical output with a direct v81 Q4_0 adapter at 0.62 versus 10.02 tok/s in the short decode benchmark.",
   "R175d (records/2026-12-27-r175d.md) All 2744 LUT4 projections in 14 steps used native HVX lookup. The same nine generated IDs matched M4 Max. Production service averaged 1059.5 ms per step, versus 6986.0 ms with R175c. Three biased linear layers and two ReLUs shared one RPC.",
   "R175c (records/2026-12-27-r175c.md) Both E5RT chunks expose 15 procedures. All 429 evaluations used HTP operations and all nine generated IDs matched M4 Max ANE. Sliced FP16 KV reads brought average decode to 6986.0 ms. Host arithmetic remains in this hybrid path.",
@@ -908,6 +912,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) R175g boot_b has 264490 bytes of margin and 2368-byte VBMeta with all three properties unchanged. Two independent SHA-256 readbacks matched the candidate.",
   "R175f (records/2026-12-27-r175f.md) Three AVB properties and 2368-byte VBMeta. R175f retained 264870 bytes of margin. Both independent 96 MiB readbacks matched.",
   "R175b (records/2026-12-27-r175b.md) Stored and checked both previous boot images, verified AVB2 and independently read back each new 96 MiB image twice. R175b left 267104 bytes in the embedded payload.",
   "R173 links libBaldurCdsp.a via board.toml / configs/baldur_macos*_defconfig and compiles deferred BaldurVirtAne.late.o (__mod_deferred only, zero __mod_init_func) inside libBaldurMacos27Services.a (Macos27Services.cpp starts baldur_cdsp_start + baldur_ane_start). Deployed live VM16K R173k kernel (kernel.macho SHA a517b21e, runtime kern.uuid 69750F20-CDEF-33D3-9724-11B45BFE010F, UNXNFAT1 55.58 MiB margin 267352 B, 3-prop AVB2 VBMeta 2368 B, boot-r173k.img SHA 30a0e389, avbtool verify_image PASS) via double-readback boot_b, and compile-verified the post-R173k BaldurVirtAne OOL fix in full VM16K kernel (kernel.macho SHA f07f260e, W01/W04 gates GREEN). See records/2026-12-27-r173.md.",
@@ -959,6 +964,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175g (records/2026-12-27-r175g.md) Verified W01/W04 and host sanitizers. Full LM head comparison across 128256 values exposed a half-precision rounding carry bug. Correct rounding reduced maximum absolute error from 0.25097656 to 0.00195312.",
   "R175f (records/2026-12-27-r175f.md) W01, W04 and host sanitizers passed for both builds. Captured raw and acknowledged DSI states. Independent Q4_0 maximum absolute error on seven matrices was 3.81e-06.",
   "R175d (records/2026-12-27-r175d.md) Host ASan and UBSan covered LUT4, biased ReLU and partition tails. Live 64x128x128 GEMM matched all 8192 elements at 0.979 ms. Warm LM head and MLP medians were slower than CPU. Full-model CPU timing was affected by swap.",
   "R175c (records/2026-12-27-r175c.md) MIL parser and lowering passed ASan and UBSan. After the full 28-layer run the relay recorded 867 successes with zero errors or timeouts. Idle release returned maps to zero.",

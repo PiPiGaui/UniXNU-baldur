@@ -27,6 +27,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/task.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -110,7 +111,8 @@ struct CdspDmaEntry {
 	uint32_t                  handle;
 	uint32_t                  iova;
 	uint32_t                  size;
-	IOBufferMemoryDescriptor *desc;
+	IOMemoryDescriptor       *desc;
+	bool                      inputOnly;
 };
 
 struct CdspSession {
@@ -198,7 +200,7 @@ struct CdspRuntime {
 	bool                      smmuArmed;
 	bool                      mmuInited;
 	struct baldur_cdsp_mmu    mmu;
-	IOBufferMemoryDescriptor *held[BALDUR_CDSP_MMU_MAX_MAPS];
+	IOMemoryDescriptor *held[BALDUR_CDSP_MMU_MAX_MAPS];
 	uint32_t heldCount;
 	uint32_t dmaDrains;
 	uint32_t pdCloses;
@@ -1808,7 +1810,7 @@ baldur_cdsp_session_close(void *sess)
 	reverseDestroy(oldRev);
 	for (auto &entry : s->dmas) {
 		if (!rt || !entry.used) continue;
-		entry.desc->complete(kIODirectionInOut);
+		entry.desc->complete(entry.inputOnly ? kIODirectionOut : kIODirectionInOut);
 		entry.desc->release();
 	}
 	IOFreeData(s, sizeof(*s));
@@ -1975,8 +1977,8 @@ baldur_cdsp_session_create_pd(void *sess, const struct baldur_cdsp_attach_req *r
 	return rc;
 }
 
-extern "C" int
-baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_alloc_dma_out *out)
+static int
+mapSessionDma(void *sess, uint64_t address, uint64_t size, struct baldur_cdsp_alloc_dma_out *out)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
@@ -1988,21 +1990,31 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 	const uint32_t pageCnt = aligned / 4096U;
 	const uint64_t dataMask = ((1ULL << 36) - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
 
-	IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-	    kernel_task,
-	    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
-	    aligned, dataMask);
-	if (!d || d->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+	const bool input = address != 0ULL;
+	const IODirection dir = input ? kIODirectionOut : kIODirectionInOut;
+	IOMemoryDescriptor *d = nullptr;
+	if (input) {
+		/* Wire only complete pages of the calling task. No CPU remap,
+		 * reverse listener registration or DSP write access for imports. */
+		if (!s->attached || ((address | size) & PAGE_MASK) || address + size < address ||
+		    current_task() == kernel_task) return -EINVAL;
+		d = IOMemoryDescriptor::withAddressRange(address, size, dir, current_task());
+	} else {
+		d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		    kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) |
+		    static_cast<IOOptionBits>(kIOMemoryMapperNone), aligned, dataMask);
+	}
+	if (!d || d->prepare(dir) != kIOReturnSuccess) {
 		if (d) d->release();
 		return -ENOMEM;
 	}
-	if (void *va = d->getBytesNoCopy()) {
-		bzero(va, aligned);
+	if (!input) {
+		if (void *va = static_cast<IOBufferMemoryDescriptor *>(d)->getBytesNoCopy()) bzero(va, aligned);
 	}
 
 	auto *frames = static_cast<uint64_t *>(IOMallocData(static_cast<size_t>(pageCnt) * sizeof(uint64_t)));
 	if (!frames) {
-		d->complete(kIODirectionInOut);
+		d->complete(dir);
 		d->release();
 		return -ENOMEM;
 	}
@@ -2014,6 +2026,7 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 		if (!pa || (pa & 0xFFFULL) != 0ULL || segLen < 4096U) break;
 		const uint64_t rem = aligned - off;
 		const uint64_t take = ((uint64_t)segLen < rem ? (uint64_t)segLen : rem) & ~0xFFFULL;
+		if (pa >= (1ULL << 36) || take > (1ULL << 36) - pa) break;
 		for (uint64_t p = 0ULL; p < take && idx < pageCnt; p += 4096ULL, ++idx) {
 			frames[idx] = pa + p;
 		}
@@ -2030,7 +2043,8 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 	 * GLINK lock across IOSleep, so unrelated responses can still drain. */
 	while (rt->dmaDrains) (void)IOLockSleep(rt->lock, &rt->dmaDrains, THREAD_UNINT);
 	if (slot >= 0 && idx == pageCnt && !rt->mmu.sync_failed) {
-		iova = baldur_cdsp_mmu_map_pages(&rt->mmu, frames, pageCnt);
+		iova = input ? baldur_cdsp_mmu_map_input(&rt->mmu, frames, pageCnt) :
+		               baldur_cdsp_mmu_map_pages(&rt->mmu, frames, pageCnt);
 		if (rt->mmu.sync_failed) { rt->held[rt->heldCount++] = d; d = nullptr; }
 	}
 	uint32_t hdl = 0U;
@@ -2038,6 +2052,7 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 		hdl = __atomic_fetch_add(&rt->nextDmaHandle, 1U, __ATOMIC_RELAXED);
 		if (hdl == 0U) hdl = __atomic_fetch_add(&rt->nextDmaHandle, 1U, __ATOMIC_RELAXED);
 		s->dmas[slot].used   = true;
+		s->dmas[slot].inputOnly = input;
 		s->dmas[slot].handle = hdl;
 		s->dmas[slot].iova   = iova;
 		s->dmas[slot].size   = aligned;
@@ -2048,7 +2063,7 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 
 	if (!d) return -EIO;
 	if (hdl == 0U) {
-		d->complete(kIODirectionInOut);
+		d->complete(dir);
 		d->release();
 		return slot < 0 ? -ENOSPC : -ENOMEM;
 	}
@@ -2060,6 +2075,20 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 }
 
 extern "C" int
+baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_alloc_dma_out *out)
+{
+	return mapSessionDma(sess, 0ULL, size, out);
+}
+
+extern "C" int
+baldur_cdsp_session_import_input(void *sess, uint64_t address, uint64_t size,
+                                  struct baldur_cdsp_alloc_dma_out *out)
+{
+	if (!address) return -EINVAL;
+	return mapSessionDma(sess, address, size, out);
+}
+
+extern "C" int
 baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 {
 	auto *s = static_cast<CdspSession *>(sess);
@@ -2067,7 +2096,8 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 	if (!s || !rt || handle == 0U) return -EINVAL;
 	if (handle == s->initHandle || handle == s->shellHandle) return -EBUSY;
 
-	IOBufferMemoryDescriptor *d = nullptr;
+	IOMemoryDescriptor *d = nullptr;
+	IODirection dir = kIODirectionInOut;
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
 		if (s->dmas[i].used && s->dmas[i].handle == handle) {
@@ -2081,13 +2111,14 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 				}
 			}
 			d = s->dmas[i].desc;
+			if (s->dmas[i].inputOnly) dir = kIODirectionOut;
 			memset(&s->dmas[i], 0, sizeof(s->dmas[i]));
 			break;
 		}
 	}
 	IOLockUnlock(rt->lock);
 	if (!d) return -ENOENT;
-	d->complete(kIODirectionInOut);
+	d->complete(dir);
 	d->release();
 	return 0;
 }
@@ -2101,8 +2132,8 @@ baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 	IOBufferMemoryDescriptor *d = nullptr;
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
-		if (s->dmas[i].used && s->dmas[i].handle == handle && s->dmas[i].desc) {
-			d = s->dmas[i].desc;
+		if (s->dmas[i].used && s->dmas[i].handle == handle && !s->dmas[i].inputOnly && s->dmas[i].desc) {
+			d = static_cast<IOBufferMemoryDescriptor *>(s->dmas[i].desc);
 			d->retain();
 			break;
 		}
@@ -2134,7 +2165,8 @@ baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
 			uint32_t iova = 0U, span = 0U;
 			IOLockLock(rt->lock);
 			for (uint32_t j = 0U; j < kMaxSessDma; ++j) {
-				if (s->dmas[j].used && s->dmas[j].handle == ad.dma_handle) {
+				if (s->dmas[j].used && s->dmas[j].handle == ad.dma_handle &&
+				    (!s->dmas[j].inputOnly || i < nin)) {
 					iova = s->dmas[j].iova;
 					span = s->dmas[j].size;
 					break;
@@ -2222,7 +2254,7 @@ baldur_cdsp_session_mem_map(void *sess, const struct baldur_cdsp_mem_map_req *re
 	uint32_t iova = 0U, span = 0U;
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
-		if (s->dmas[i].used && s->dmas[i].handle == req->dma_handle) {
+		if (s->dmas[i].used && s->dmas[i].handle == req->dma_handle && !s->dmas[i].inputOnly) {
 			iova = s->dmas[i].iova;
 			span = s->dmas[i].size;
 			break;

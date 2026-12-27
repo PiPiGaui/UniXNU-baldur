@@ -8,6 +8,29 @@ typedef uint32_t U;
 typedef uint64_t L;
 typedef __fp16   H;
 
+/* Finite saturation and round-to-nearest-even. Rounding can carry
+ * into the exponent, including at the subnormal to normal boundary. */
+static inline uint16_t bh_half(float f)
+{
+    U bits;
+    __builtin_memcpy(&bits, &f, sizeof(bits));
+    U sign = (bits >> 16) & 0x8000U;
+    U frac = bits & 0x7fffffU;
+    int e = (int)((bits >> 23) & 255U) - 127;
+    if (e == 128) return (uint16_t)(sign | (frac ? 0x7e00U : 0x7c00U));
+    if (e > 15) return (uint16_t)(sign | 0x7bffU);
+    if (e < -25) return (uint16_t)sign;
+    U shift = 13U, base = (U)(e+15) << 10;
+    if (e < -14) {
+        frac |= 0x800000U;
+        shift = (U)(-1-e);
+        base = 0;
+    }
+    U bias = ((1U << (shift-1)) - 1) + ((frac >> shift) & 1U);
+    U h = base + ((frac+bias) >> shift);
+    return (uint16_t)(sign | (h < 0x7c00U ? h : 0x7bffU));
+}
+
 enum {
     MM=1, MM32, Q4, Q8, I8,
     CONV, MAXP, AVGP,
