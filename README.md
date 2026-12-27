@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175o](records/2026-12-27-r175o.md) 独立 llama.cpp 已通过上游 ggml-hexagon 调度 Y700 的 HTP0。九词元与 CPU 完全相同。四线程 tg16 三轮平均混合 7.27、CPU 14.01 tok/s。196 个投影矩阵驻留，KV 和注意力仍走 CPU。
+**最近一次真机验证**　[R175p](records/2026-12-27-r175p.md) 已刷入 R175p。12 组 CDSP 交替释放零故障，五次连续内屏唤醒均恢复 165 Hz，首个旋转窗口 p50 为 1087–1136 µs。默认 MLModel 固定输入下 MLP 赢 32/32、LM 头赢 4/4 轮，变动输入仍有 MLP 慢轮。全 28 层混合推理为 1.37 tok/s。
+
+**R175o 记录**　[R175o](records/2026-12-27-r175o.md) 独立 llama.cpp 已通过上游 ggml-hexagon 调度 Y700 的 HTP0。九词元与 CPU 完全相同。四线程 tg16 三轮平均混合 7.27、CPU 14.01 tok/s。196 个投影矩阵驻留，KV 和注意力仍走 CPU。
 
 **R175n 记录**　[R175n](records/2026-12-27-r175n.md) Y700 独立 llama.cpp 的 196 个 Q4_0 矩阵已驻留，九词元输出和 CPU 完全一致。八步混合解码从 R175m 的 0.55 提高到 7.35 和 7.62 tok/s，CPU 同轮为 12.21 和 14.59 tok/s。权重准备另耗 2956 和 669 ms。
 
@@ -580,7 +582,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175o](records/2026-12-27-r175o.md) Standalone llama.cpp now schedules 196 projection matrices on HTP0 through ggml-hexagon. All nine generated tokens matched CPU. Four-thread tg16 averaged 7.27 tok/s with HTP and 14.01 on CPU over three runs. KV and attention remain on CPU.
+**Last device test**　[R175p](records/2026-12-27-r175p.md) R175p passed 12 alternating CDSP release pairs. Five consecutive wakes returned to 165 Hz with first-window median rotation times of 1087–1136 µs. With fixed input the default MLModel won 32/32 MLP and 4/4 LM head rounds. Some varying-input MLP rounds were slower. The 28-layer hybrid ran at 1.37 tok/s.
+
+**R175o baseline**　[R175o](records/2026-12-27-r175o.md) Standalone llama.cpp now schedules 196 projection matrices on HTP0 through ggml-hexagon. All nine generated tokens matched CPU. Four-thread tg16 averaged 7.27 tok/s with HTP and 14.01 on CPU over three runs. KV and attention remain on CPU.
 
 **R175n baseline**　[R175n](records/2026-12-27-r175n.md) The Y700 standalone llama.cpp adapter keeps 196 packed Q4_0 matrices resident. Both runs produced the same nine tokens as the CPU. Eight-step decode rose from 0.55 tok/s in R175m to 7.35 and 7.62 tok/s, compared with 12.21 and 14.59 on CPU. Packing and mapping took another 2956 and 669 ms.
 

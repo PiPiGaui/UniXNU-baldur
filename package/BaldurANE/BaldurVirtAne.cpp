@@ -39,6 +39,7 @@
 extern "C" {
 extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
 extern void (*baldur_ane_scratch_drop)(IOUserClient *, uint32_t);
+void baldur_memlat_hint(int up) __attribute__((weak_import));
 IOReturn baldur_ane_prepare_surface(IOUserClient *, IOExternalMethodArguments *);
 void          proc_selfname(char *, int);
 int           proc_selfpid(void);
@@ -111,7 +112,7 @@ static uint32_t gSurfIoErr;
 static uint64_t gShortCalls, gShortTime, gShortRelay, gFastReplies, gLateReplies;
 static unsigned gScratchDepth=4;
 static unsigned gPoolEnabled=1;
-static uint32_t gPinned, gUnmapped, gRemapped;
+static uint32_t gPinned, gUnmapped, gRemapped, gClaimed;
 static uint32_t gPrepSeen, gPrepHit, gPrepNew, gPrepFail, gPrepArmed, gPrepNamed;
 
 static inline BanMailbox *mailbox(BanSharedSlot *q)
@@ -566,14 +567,26 @@ aneEnabled()
  * fills the four slots, during its own admitted ANE request. No other
  * process or thread may take an allocation. Never nest IOKit in gLock. */
 static AneUC *gScratchOwner;
+// Avoid taking the relay lock for a native trap on any unrelated thread.
+// Only a hint. Owner, task and IOSurface connection are checked under gLock.
+static uint64_t gScratchTid;
+static void disarmScratchLocked(AneUC *owner)
+{
+    if (gScratchOwner!=owner) return;
+    gScratchOwner=nullptr;
+    __atomic_store_n(&gScratchTid,0ULL,__ATOMIC_RELEASE);
+}
 static void aneScratchDrop(IOUserClient *client, uint32_t id)
 {
-    if (!id || !__atomic_load_n(&gPoolEnabled,__ATOMIC_RELAXED) || !IOLockTryLock(gLock))
-        return;
+    const uint64_t tid=__atomic_load_n(&gScratchTid,__ATOMIC_ACQUIRE);
+    if (!id || !tid || tid!=thread_tid(current_thread())) return;
+    // This is the sole notification after a successful native unmap.
+    // Contention must not permanently strand an in-use entry.
+    IOLockLock(gLock);
     AneUC *owner=gScratchOwner;
     if (owner && owner->ownerTask==current_task() && !owner->closed) {
         AneScratch *p=owner->scratch;
-        if (p && p->tid==thread_tid(current_thread()) && p->client==client) {
+        if (p && p->tid==tid && p->client==client) {
             for (auto &b : p->held) {
                 if (b.id==id && b.state==AneScratch::MAPPED) {
                     b.state=AneScratch::AVAILABLE;
@@ -590,6 +603,7 @@ static IOReturn aneScratchCall(IOUserClient *client, IOExternalMethodArguments *
     AneScratch::Key key;
     memcpy(&key,a->structureInput,sizeof(key));
     if (!__atomic_load_n(&gScratchDepth,__ATOMIC_RELAXED) ||
+        thread_tid(current_thread())!=__atomic_load_n(&gScratchTid,__ATOMIC_ACQUIRE) ||
         strcmp(client->getMetaClass()->getClassName(),"IOSurfaceRootUserClient")!=0 ||
         client->isInactive() || !IOLockTryLock(gLock))
         return client->callExternalMethod(0,a);
@@ -615,6 +629,17 @@ static IOReturn aneScratchCall(IOUserClient *client, IOExternalMethodArguments *
         if (!s.id || memcmp(&s.key,&key,sizeof(key))) continue;
         memcpy(a->structureOutput,s.result,sizeof(s.result));
         p->last[p->cursor++ & 3U]={key,s.id,true};
+        // Handing the mapping back to IOSurface is the ownership change.
+        // The next prediction may bypass the polling mailbox altogether.
+        // Newly allocated surfaces still require confirmation by aux ID.
+        for (auto &b : p->held) {
+            if (b.id==s.id && b.state==AneScratch::PREPARED &&
+                !memcmp(&b.key,&key,sizeof(key))) {
+                b.state=AneScratch::MAPPED;
+                ++gClaimed;
+                break;
+            }
+        }
         s.id=0;
         ++gPrepHit;
         IOLockUnlock(gLock);
@@ -663,7 +688,7 @@ AneUC::clientClose()
     IOLockLock(gLock);
     if (!closed) {
         closed = true;
-        if (this==gScratchOwner) gScratchOwner=nullptr;
+        disarmScratchLocked(this);
         if (this == gDaemon) {
             drop = disconnectDaemonLocked();
         } else if (gDaemon) {
@@ -687,7 +712,7 @@ AneUC::free()
 {
     if (scratch) {
         IOLockLock(gLock);
-        if (this==gScratchOwner) gScratchOwner=nullptr;
+        disarmScratchLocked(this);
         IOLockUnlock(gLock);
         scratch->discard();
         IOFree(scratch,sizeof(AneScratch));
@@ -1154,6 +1179,7 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         __atomic_load_n(&gScratchDepth,__ATOMIC_RELAXED);
     AneScratch *prep=scratchCall ? scratch : nullptr;
     if (rc == kIOReturnSuccess) {
+        if (selector==0x13U && r.inputSize && baldur_memlat_hint) baldur_memlat_hint(1);
         bool posted=false;
         BanMailbox *box=mailbox(d->shared);
         BanMailbox::Reply &ack=box->replies[index];
@@ -1312,6 +1338,7 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
                 if (scratch && scratch->tid==thread_tid(current_thread())) {
                     clock_interval_to_deadline(1500,NSEC_PER_USEC,&scratch->until);
                     gScratchOwner=this;
+                    __atomic_store_n(&gScratchTid,scratch->tid,__ATOMIC_RELEASE);
                     ++gPrepArmed;
                 }
             }
@@ -1843,14 +1870,14 @@ aneStatusRead SYSCTL_HANDLER_ARGS
     fast=gFastReplies;
     late=gLateReplies;
     uint32_t seen=gPrepSeen, hit=gPrepHit, armed=gPrepArmed, named=gPrepNamed;
-    uint32_t drops=gUnmapped;
+    uint32_t drops=gUnmapped, claims=gClaimed;
     IOLockUnlock(gLock);
-    char buf[512];
+    char buf[640];
     const int n = snprintf(buf, sizeof(buf),
         "enabled=%u daemon=%u ready=%u gen=%llu to_ms=%u calls00=%u calls0f=%u calls12=%u "
         "relay=%u ok=%u err=%u to=%u ws_rej=%u sio=%u/%u arch=%s "
         "short=%llu total_ns=%llu relay_ns=%llu poll=%llu/%llu scratch=%u/%u/%u/%u arms=%u/%u "
-        "pool=%u/%u/%u",
+        "pool=%u/%u/%u claimed=%u",
         aneEnabled() ? 1U : 0U, daemonConn, daemonReady,
         static_cast<unsigned long long>(gen),
         __atomic_load_n(&gTimeoutMs, __ATOMIC_ACQUIRE),
@@ -1869,7 +1896,7 @@ aneStatusRead SYSCTL_HANDLER_ARGS
         seen,__atomic_load_n(&gPrepNew,__ATOMIC_RELAXED),hit,
         __atomic_load_n(&gPrepFail,__ATOMIC_RELAXED),armed,named,
         __atomic_load_n(&gPinned,__ATOMIC_RELAXED),drops,
-        __atomic_load_n(&gRemapped,__ATOMIC_RELAXED));
+        __atomic_load_n(&gRemapped,__ATOMIC_RELAXED),claims);
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1U);
 }
