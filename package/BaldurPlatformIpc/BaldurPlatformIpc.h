@@ -184,6 +184,7 @@ int      baldur_power_mode_get(void); /* 0=auto, 1=low power, 2=high power */
 #define BALDUR_SLEEP_REQ_MENU  (1U << 1) /* Apple Menu Sleep / pmset sleepnow: display sleep */
 void     baldur_request_display_sleep(bool lock_screen);
 void     baldur_on_demand_sleep_request(uint32_t reason);
+void     baldur_sleep_start(void);
 
 #ifdef __cplusplus
 }

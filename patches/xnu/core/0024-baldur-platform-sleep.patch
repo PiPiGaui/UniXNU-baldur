@@ -1,0 +1,59 @@
+Subject: [PATCH] baldur: add opt-in platform-sleep=1 hook for true system sleep
+
+When boot-arg `platform-sleep=1` is passed:
+1. Clear `gSleepDisabledFlag` in IOPMrootDomain::handlePowerEvent(kPowerEventSystemBootCompleted)
+   so Apple Menu -> Sleep and `pmset sleepnow` enter real XNU system sleep instead of
+   returning kIOReturnNotPermitted (when `platform-sleep=0`, 0023-baldur-demand-sleep-hook
+   continues handling demand sleep via display standby).
+2. Expose `arm64_platform_sleep_hook` in osfmk/arm64/cpu.c and invoke it from ml_arm_sleep():
+   secondary CPUs call PSCI_CPU_OFF, while CPU0 waits in ArmCpu's sleepBootWait() and
+   resumes cleanly through arm_init_cpu(cpu_data_ptr, 0).
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -8513,6 +8513,11 @@
+ 				if (test_sleep_in_vm && gSleepDisabledFlag) {
+ 					DLOG("Clearing gSleepDisabledFlag due to test_sleep_in_vm boot-arg\n");
+ 					gSleepDisabledFlag = 0;
+ 				}
++				unsigned platform_sleep = 0;
++				if (gSleepDisabledFlag && PE_parse_boot_argn("platform-sleep", &platform_sleep, sizeof(platform_sleep)) && platform_sleep == 1) {
++					DLOG("Clearing gSleepDisabledFlag due to platform-sleep=1 boot-arg\n");
++					gSleepDisabledFlag = 0;
++				}
+ 			}
+ 
+ 			if (lowBatteryCondition || thermalEmergencyState) {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,7 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+@@ -1142,6 +1143,10 @@
+ 		}
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+ #else /* APPLEVIRTUALPLATFORM */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(TRUE);
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
+ 		arm64_prepare_for_sleep(true);
+ #endif /* APPLEVIRTUALPLATFORM */
+ 	} else {
+@@ -1176,6 +1181,9 @@
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));
+ #else /* APPLEVIRTUALPLATFORM */
++		if (arm64_platform_sleep_hook != NULL) {
++			arm64_platform_sleep_hook(FALSE);
++		}
+ 		arm64_prepare_for_sleep(true);
+ #endif /* APPLEVIRTUALPLATFORM */
+ 	}

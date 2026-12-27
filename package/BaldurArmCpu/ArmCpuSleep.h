@@ -32,7 +32,9 @@ struct armcpu_sleep_board {
 #define ARMCPU_SLEEP_BOARD_SIZE 56u
 
 // Storm: a line kept firing after the board turned it down, and masking it left nothing to wake the system, so it woke.
-enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm};
+// Powerdown: the boot core's deep wait (platform-sleep-psci) lost power and came back through the reset vector; the wake source is
+// read from the distributor's pending bits afterwards.
+enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm, ArmcpuWakePowerdown};
 
 // phase: 1 in the hook, 2 the other cores off, 3 waiting, 4 woken, 5 restored (the last one reached shows where a hang stopped).
 // masked: storming lines turned off for the rest of a sleep; ticks: board ticks; unarmed: sleeps that returned at once, nothing armed.
@@ -119,6 +121,32 @@ static inline int armcpu_sleep_storm(struct armcpu_sleep_storm *s, uint32_t inti
     if (++s->count < ARMCPU_SLEEP_STORM_LIMIT) return 0;
     s->count = 0;
     return 1;
+}
+
+// Deep platform sleep (boot-arg platform-sleep-psci=<power_state>).
+enum armcpu_sleep_deep_slot {
+    ArmcpuDeepState,        // the configured power_state (0: off)
+    ArmcpuDeepAttempts,     // CPU_SUSPEND calls
+    ArmcpuDeepPowerdowns,   // wakes through the reset vector
+    ArmcpuDeepInline,       // returns inline
+    ArmcpuDeepErrors,       // negative returns (then WFI for the rest of that sleep)
+    ArmcpuDeepLastRc,       // the last inline return
+    ArmcpuDeepTickRefused,  // sleeps kept on WFI because the board's tick could not be suspended
+    ArmcpuDeepLastSource,   // the wake source found pending after the last power-down (1023: none, a timer)
+    ArmcpuDeepSlotCount
+};
+#define ARMCPU_SLEEP_DEEP_SLOTS 8u
+
+static inline uint32_t armcpu_sleep_deep_state(uint32_t configured, uint64_t reset_entry, int board_tick, int tick_suspended)
+{
+    if (!configured || !reset_entry) return 0;
+    if (board_tick && !tick_suspended) return 0;
+    return configured;
+}
+
+static inline uint32_t armcpu_sleep_deep_after_inline(uint32_t state, int64_t rc)
+{
+    return rc < 0 ? 0u : state;
 }
 
 #endif
