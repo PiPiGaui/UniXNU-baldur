@@ -590,15 +590,18 @@ int run(Job j,U id,U nt,B *v)
                 U t=c, end=mn(c+8,d.n);
 #ifdef __HVX__
                 /* Share one input vector across four output channels. */
-                if(!(d.k%64)) for(;t+4<=end;t+=4) {
+                if(!(d.k%64) && !(((uintptr_t)x | (uintptr_t)w) & 127U))
+                for(;t+4<=end;t+=4) {
                     V a0=Q6_V_vzero(),b0=a0,a1=a0,b1=a0,a2=a0,b2=a0,a3=a0,b3=a0;
-                    const H *p=w+t*d.k;
-                    for(U k=0;k<d.k;k+=64) {
-                        V u=load128(x+i*d.k+k);
-                        madd(u,load128(p+k),&a0,&b0);
-                        madd(u,load128(p+d.k+k),&a1,&b1);
-                        madd(u,load128(p+2*d.k+k),&a2,&b2);
-                        madd(u,load128(p+3*d.k+k),&a3,&b3);
+                    const U stride=d.k/64;
+                    const V *p=(const V *)(w+t*d.k);
+                    const V *q=(const V *)(x+i*d.k);
+                    for(U k=0;k<stride;k++) {
+                        V u=q[k];
+                        madd(u,p[k],&a0,&b0);
+                        madd(u,p[stride+k],&a1,&b1);
+                        madd(u,p[2*stride+k],&a2,&b2);
+                        madd(u,p[3*stride+k],&a3,&b3);
                     }
                     store_mm(d,w,j.y,i,t+0,reduce_fp32(a0,b0));
                     store_mm(d,w,j.y,i,t+1,reduce_fp32(a1,b1));

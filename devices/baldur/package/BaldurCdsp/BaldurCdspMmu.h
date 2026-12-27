@@ -73,6 +73,9 @@ uint32_t baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu,
                                    const uint64_t *phys_pages,
                                    uint32_t page_count);
 
+uint32_t baldur_cdsp_mmu_map_input(struct baldur_cdsp_mmu *mmu,
+                                   const uint64_t *phys_pages, uint32_t page_count);
+
 bool baldur_cdsp_mmu_unmap(struct baldur_cdsp_mmu *mmu, uint32_t iova);
 
 void baldur_cdsp_mmu_teardown(struct baldur_cdsp_mmu *mmu);

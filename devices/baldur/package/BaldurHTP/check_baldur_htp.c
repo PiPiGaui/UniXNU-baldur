@@ -6,6 +6,14 @@
 
 int main(void)
 {
+    /* Check both tie directions and exponent carries against native FP16. */
+    for (U i=0; i<0x7bff; ++i) {
+        union { uint16_t bits; H f; } a={(uint16_t)i}, b={(uint16_t)(i+1)};
+        float mid=((float)a.f + (float)b.f)*0.5f;
+        assert(bh_half(mid) == i+(i&1));
+        assert(bh_half(-mid) == (0x8000U | (i+(i&1))));
+        assert(bh_half((float)a.f) == i);
+    }
     enum { M = 3, N = 72, K = 256 };
     H x[M*K], dense[N*K+N], y[M*N];
     union { B bytes[N*K/2+4*N]; H half[N*K/4+2*N]; } weights = {0};

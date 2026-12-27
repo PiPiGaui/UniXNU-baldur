@@ -13,6 +13,43 @@
 #include <stdint.h>
 #include "bh.h"
 
+#if defined(__hexagon__) && defined(BH_HAP_POWER)
+#include <HAP_power.h>
+static U power_client;
+static int power_rc;
+
+/* The vote belongs to the FastRPC session. Destroy it before unloading
+ * the skel. The OS still owns the thermal envelope and DCVS policy. */
+static int start_power(void)
+{
+    HAP_power_request_t req = {0};
+    req.type = HAP_power_set_apptype;
+    req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    int rc = HAP_power_set(&power_client, &req);
+    if (rc) return rc;
+    req = (HAP_power_request_t){0};
+    req.type = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_enable = TRUE;
+    req.dcvs_v3.set_bus_params = TRUE;
+    req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_core_params = TRUE;
+    req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_sleep_disable = TRUE;
+    req.dcvs_v3.sleep_disable = HAP_DCVS_LPM_LEVEL1;
+    rc = HAP_power_set(&power_client, &req);
+    if (rc) return rc;
+    req = (HAP_power_request_t){0};
+    req.type = HAP_power_set_HVX;
+    req.hvx.power_up = TRUE;
+    return HAP_power_set(&power_client, &req);
+}
+#endif
+
 typedef struct {
     void  *pv;
     size_t nLen;
@@ -85,22 +122,7 @@ float __extendhfsf2(uint16_t h)
 __attribute__((visibility("hidden")))
 uint16_t __truncsfhf2(float f)
 {
-    union { float f; uint32_t u; } in = { f };
-    uint32_t u = in.u;
-    uint16_t sign = (uint16_t)((u >> 16) & 0x8000U);
-    int exp = (int)((u >> 23) & 0xFFU) - 127;
-    uint32_t frac = u & 0x007FFFFFU;
-    if (exp == 128) return (uint16_t)(sign | 0x7C00U | (frac ? 0x0200U : 0U));
-    if (exp > 15) return (uint16_t)(sign | 0x7BFFU);
-    if (exp < -24) return sign;
-    if (exp < -14) {
-        frac |= 0x00800000U;
-        uint32_t shift = (uint32_t)(-14 - exp + 13);
-        return (uint16_t)(sign | (frac >> shift));
-    }
-    uint32_t h = ((uint32_t)(exp + 15) << 10) | ((frac + 0x00001000U) >> 13);
-    if (h >= 0x7C00U) h = 0x7BFFU;
-    return (uint16_t)(sign | h);
+    return bh_half(f);
 }
 #endif
 
@@ -274,6 +296,9 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     if (!p) return BAD;
     /* Standard FastRPC multi-domain open/close */
     if (sc == 0x00020001U) {
+#if defined(__hexagon__) && defined(BH_HAP_POWER)
+        power_rc = start_power();
+#endif
 #if BH_WORKERS > 1
         start_workers();
 #endif
@@ -285,13 +310,26 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
 #if BH_WORKERS > 1
         if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
         int rc = stop_workers();
+#if defined(__hexagon__) && defined(BH_HAP_POWER)
+        HAP_power_destroy(&power_client);
+#endif
         __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
         return rc;
 #else
+#if defined(__hexagon__) && defined(BH_HAP_POWER)
+        HAP_power_destroy(&power_client);
+#endif
         return 0;
 #endif
     }
     if (h != 1ULL) return BAD;
+#if defined(__hexagon__) && defined(BH_HAP_POWER)
+    if (sc == 0x06000100U) {
+        if (!p[0].buf.pv || p[0].buf.nLen != sizeof(int)) return BAD;
+        *(int *)p[0].buf.pv = power_rc;
+        return 0;
+    }
+#endif
 
     /* Method 2: get_caps (0 in, 1 out) */
     if (sc == 0x02000100U) {

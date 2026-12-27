@@ -76,6 +76,7 @@ struct remote_dsp_capability {
 
 struct rpcmem_slot {
 	bool          used;
+	bool          imported;
 	uint32_t      handle;
 	void         *va;
 	uint64_t      size;
@@ -319,7 +320,7 @@ void rpcmem_deinit(void)
 	for (uint32_t i = 0U; i < MAX_RPCMEM_SLOTS; ++i) {
 		if (!g_mem[i].used) continue;
 		if (g_conn != IO_OBJECT_NULL) {
-			if (g_mem[i].va) {
+			if (g_mem[i].va && !g_mem[i].imported) {
 				(void)IOConnectUnmapMemory64(g_conn, g_mem[i].handle, mach_task_self(),
 				                             (mach_vm_address_t)(uintptr_t)g_mem[i].va);
 			}
@@ -397,14 +398,50 @@ void *rpcmem_alloc2(int heapid, uint32_t flags, size_t size)
 	return rpcmem_alloc(heapid, flags, (int)size);
 }
 
+/* Import a complete, immutable model range. The caller keeps its own VA
+ * alive until rpcmem_free. Older kernels return unsupported, preserving
+ * the existing copy path. */
+int baldur_rpcmem_import_input(const void *ptr, size_t size)
+{
+	const uintptr_t p = (uintptr_t)ptr;
+	if (!p || !size || size > BALDUR_CDSP_MAX_DMA_BYTES || p + size < p) return -1;
+	pthread_mutex_lock(&g_lock);
+	struct rpcmem_slot *slot = NULL;
+	int result = -1;
+	if (!g_attached || g_conn == IO_OBJECT_NULL) goto done;
+	for (uint32_t i = 0; i < MAX_RPCMEM_SLOTS; ++i) {
+		if (!g_mem[i].used) { slot = &g_mem[i]; continue; }
+		const uintptr_t b = (uintptr_t)g_mem[i].va;
+		if (b < p + size && p < b + g_mem[i].size) goto done;
+	}
+	if (slot) {
+		struct baldur_cdsp_import_input_req req = { p, size };
+		struct baldur_cdsp_alloc_dma_out out = {0};
+		size_t bytes = sizeof(out);
+		kern_return_t kr = IOConnectCallStructMethod(g_conn, BALDUR_CDSP_SEL_IMPORT_INPUT,
+		    &req, sizeof(req), &out, &bytes);
+		if (!kr && bytes == sizeof(out) && out.handle && out.size == size) {
+			*slot = (struct rpcmem_slot){ .used = true, .imported = true,
+			    .handle = out.handle, .va = (void *)p, .size = size,
+			    .iova = out.iova, .dsp_addr = out.dsp_addr };
+			result = 0;
+		}
+	}
+done:
+	pthread_mutex_unlock(&g_lock);
+	return result;
+}
+
 void rpcmem_free(void *po)
 {
 	if (!po) return;
 	pthread_mutex_lock(&g_lock);
 	struct rpcmem_slot *s = find_rpcmem_by_ptr_locked(po);
 	if (s && g_conn != IO_OBJECT_NULL) {
-		(void)IOConnectUnmapMemory64(g_conn, s->handle, mach_task_self(),
-		                             (mach_vm_address_t)(uintptr_t)s->va);
+		if (!s->imported) {
+			(void)IOConnectUnmapMemory64(g_conn, s->handle, mach_task_self(),
+			                             (mach_vm_address_t)(uintptr_t)s->va);
+		}
 		struct baldur_cdsp_free_dma_req freq = { s->handle, 0U };
 		(void)IOConnectCallStructMethod(g_conn, BALDUR_CDSP_SEL_FREE_DMA,
 		                                &freq, sizeof(freq), NULL, NULL);

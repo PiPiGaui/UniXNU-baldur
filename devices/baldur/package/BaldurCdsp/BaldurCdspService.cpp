@@ -136,6 +136,17 @@ private:
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
 		}
+		case BALDUR_CDSP_SEL_IMPORT_INPUT: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_import_input_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_alloc_dma_out)) {
+				return kIOReturnBadArgument;
+			}
+			auto *req = static_cast<const struct baldur_cdsp_import_input_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_alloc_dma_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_import_input(sess_, req->address, req->size, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
+		}
 		case BALDUR_CDSP_SEL_FREE_DMA: {
 			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_free_dma_req)) {
 				return kIOReturnBadArgument;

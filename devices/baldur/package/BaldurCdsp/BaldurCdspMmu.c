@@ -160,10 +160,9 @@ baldur_cdsp_mmu_init(struct baldur_cdsp_mmu *mmu,
 	return true;
 }
 
-uint32_t
-baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu,
-                          const uint64_t *phys_pages,
-                          uint32_t page_count)
+static uint32_t
+map_pages(struct baldur_cdsp_mmu *mmu, const uint64_t *phys_pages,
+          uint32_t page_count, bool input_only)
 {
 	if (!mmu || mmu->sync_failed || !phys_pages || !page_count) return 0U;
 	if (page_count > (BALDUR_CDSP_DYN_IOVA_END - BALDUR_CDSP_DYN_IOVA_BASE) / BALDUR_CDSP_MMU_PAGE_SIZE - 1U) {
@@ -192,7 +191,10 @@ baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu,
 		struct baldur_cdsp_mmu_pt_page *l3 = ensure_l3_for_iova(mmu, va);
 		if (!l3) break;
 		const uint32_t idx = (va >> 12) & 0x1FFU;
-		l3->va[idx] = cdsp_mmu_leaf(phys_pages[mapped]);
+		/* AP=11, PXN and UXN for imported input pages. The shell mapping
+		 * still needs its original access attributes. */
+		l3->va[idx] = cdsp_mmu_leaf(phys_pages[mapped]) |
+		    (input_only ? ((1ULL << 7) | (3ULL << 53)) : 0ULL);
 		l3->live_entries++;
 	}
 
@@ -237,6 +239,18 @@ rollback:
 	mmu->active_maps++;
 	mmu->active_pages += page_count;
 	return base;
+}
+
+uint32_t
+baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
+{
+	return map_pages(mmu, pages, n, false);
+}
+
+uint32_t
+baldur_cdsp_mmu_map_input(struct baldur_cdsp_mmu *mmu, const uint64_t *pages, uint32_t n)
+{
+	return map_pages(mmu, pages, n, true);
 }
 
 bool

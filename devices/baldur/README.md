@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175f](records/2026-12-27-r175f.md) Y700 内屏十次唤醒均恢复 165 Hz，双路状态回读正常，连续两帧无欠载。独立 llama.cpp 经 libcdsprpc 调用 v81，九词元与 CPU 一致，短基准仍慢于 CPU。
+**最近一次真机验证**　[R175g](records/2026-12-27-r175g.md) Y700 在 HTP 上直接读取已有 FP16 权重页，LM 头每次从 16 个分块降至 8 个。Llama 3.2 3B 全 28 层平均解码 781.3 ms/步，九个词元与 M4 Max 一致。独立 LM 头六轮中两轮快于 CPU，MLP 仍落后。
+
+**R175f 记录**　[R175f](records/2026-12-27-r175f.md) Y700 内屏十次唤醒均恢复 165 Hz，双路状态回读正常，连续两帧无欠载。独立 llama.cpp 经 libcdsprpc 调用 v81，九词元与 CPU 一致，短基准仍慢于 CPU。
 
 **R175d 记录**　[R175d](records/2026-12-27-r175d.md) 在 Y700 上以 HVX 直接查表执行 LUT4，复用分组注意力的 KV，三层 MLP 合并为一次 FastRPC。Llama 3.2 3B 全 28 层正式服务平均每词元 1059.5 ms，较 R175c 快约 6.6 倍，九个 ID 与 M4 Max ANE 一致。独立 LM 头和 MLP 热跑仍慢于 CPU。
 
@@ -564,7 +566,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175f](records/2026-12-27-r175f.md) Ten internal panel wakes returned to 165 Hz with two clean frames and no underruns. Standalone llama.cpp used v81 through libcdsprpc and matched nine CPU tokens. Short benchmarks still trail the CPU.
+**Last device test**　[R175g](records/2026-12-27-r175g.md) HTP reads existing FP16 model pages directly. The LM head needs eight blocks per evaluation, down from sixteen. The 28-layer Llama 3.2 3B run averaged 781.3 ms per token and matched all nine M4 Max IDs. The standalone LM head won two of six rounds against the CPU. The MLP still trails.
+
+**R175f baseline**　[R175f](records/2026-12-27-r175f.md) Ten internal panel wakes returned to 165 Hz with two clean frames and no underruns. Standalone llama.cpp used v81 through libcdsprpc and matched nine CPU tokens. Short benchmarks still trail the CPU.
 
 **R175d baseline**　[R175d](records/2026-12-27-r175d.md) uses native HVX LUT4 lookups and shares KV data across grouped attention heads. A three-layer MLP runs in one FastRPC call. The installed service decoded Llama 3.2 3B at 1059.5 ms per step across all 28 layers, about 6.6 times as fast as R175c, with all nine IDs matching M4 Max ANE. Warm standalone LM head and MLP runs still trail the CPU.
 
