@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
 typedef struct {void *ptr; size_t len;} b_arg;
 /* Keep immutable packed weights in 4 KiB aligned subranges of larger
  * mappings. Leave room for the loader and RPC buffers in the 32 slots. */
@@ -23,6 +24,12 @@ static struct {
     BhCaps caps;
     b_weight resident[B_WEIGHTS];
     B *slab[B_SLAB_COUNT];
+    size_t length[B_SLAB_COUNT];
+    B *in, *out;
+    pthread_t stream;
+    U running, done, posted;
+    int result;
+    uint64_t bursts, replies, ticks;
     void *(*alloc)(int,uint32_t,int);
     int (*import_input)(const void *,size_t);
     int (*invoke)(uint64_t,uint32_t,b_arg *);
@@ -31,6 +38,76 @@ static struct {
     void (*deinit)(void);
 } b_rpc;
 
+/* Only the RPC worker enters libcdsprpc while a stream is active.
+ * The calling thread holds b_lock until the vector is copied out.
+ * Join the worker before changing any mappings, even on a timeout. */
+static void *b_worker(void *unused) {
+    (void)unused;
+    b_arg args[BH_Q4_SLABS+2];
+    const U count=b_rpc.slabs;
+    args[0]=(b_arg){b_rpc.in,BH_Q4_IN};
+    for (U i=0;i<count;++i)
+        args[1+i]=(b_arg){b_rpc.slab[i],b_rpc.length[i]};
+    args[count+1]=(b_arg){b_rpc.out,BH_Q4_OUT};
+    b_rpc.result=b_rpc.invoke(b_rpc.handle,0x08000100U|((count+1)<<16),args);
+    __atomic_store_n(&b_rpc.done,1U,__ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void b_finish(void) {
+    if (!b_rpc.running) return;
+    __atomic_store_n((U *)b_rpc.in,UINT32_MAX,__ATOMIC_RELEASE);
+    GGML_ASSERT(!pthread_join(b_rpc.stream,NULL));
+    b_rpc.running=0;
+    if (b_rpc.result) GGML_ABORT("baldur: Q4 stream failed %d",b_rpc.result);
+}
+
+static int b_stream(B *w,const BhQ8Tile *q,float *y,U n,U k) {
+    if (!(b_rpc.features&BH_FEATURE_Q4_STREAM) || !b_rpc.slabs ||
+        b_rpc.slabs>BH_Q4_SLABS || w==b_rpc.w) return 0;
+    U s=0;
+    while (s<b_rpc.slabs &&
+           (uintptr_t)w-(uintptr_t)b_rpc.slab[s]>=b_rpc.length[s]) ++s;
+    if (s==b_rpc.slabs) return 0;
+    if (!b_rpc.in) b_rpc.in=b_rpc.alloc(25,0,BH_Q4_IN);
+    if (!b_rpc.out) b_rpc.out=b_rpc.alloc(25,0,BH_Q4_OUT);
+    if (!b_rpc.in || !b_rpc.out) return 0;
+    BhQ4Request *cmd=(BhQ4Request *)b_rpc.in;
+    BhQ4Response *ack=(BhQ4Response *)b_rpc.out;
+    for (U trial=0;trial<2;++trial) {
+        if (__atomic_load_n(&b_rpc.done,__ATOMIC_ACQUIRE)) b_finish();
+        if (!b_rpc.running) {
+            b_rpc.posted=0;
+            __atomic_store_n(&ack->seq,0U,__ATOMIC_RELEASE);
+        }
+        cmd->n=n;
+        cmd->k=k;
+        cmd->slab=s;
+        cmd->offset=(U)(w-b_rpc.slab[s]);
+        memcpy(b_rpc.in+BH_LINE,q,k/32*sizeof(*q));
+        U seq=++b_rpc.posted;
+        __atomic_store_n(&cmd->seq,seq,__ATOMIC_RELEASE);
+        if (!b_rpc.running) {
+            __atomic_store_n(&b_rpc.done,0U,__ATOMIC_RELAXED);
+            if (pthread_create(&b_rpc.stream,NULL,b_worker,NULL)) return 0;
+            b_rpc.running=1;
+            ++b_rpc.bursts;
+        }
+        for (U spin=0;;++spin) {
+            if (__atomic_load_n(&ack->seq,__ATOMIC_ACQUIRE)==seq) {
+                memcpy(y,b_rpc.out+BH_LINE,n*sizeof(*y));
+                ++b_rpc.replies;
+                b_rpc.ticks+=ack->ticks;
+                return 1;
+            }
+            if (__atomic_load_n(&b_rpc.done,__ATOMIC_ACQUIRE)) break;
+            if ((spin&0xffffU)==0xffffU) sched_yield();
+        }
+        b_finish();
+    }
+    return 0;
+}
+
 void baldur_ggml_drop(void);
 void baldur_ggml_drop(void) {
     pthread_mutex_lock(&b_lock);
@@ -38,6 +115,13 @@ void baldur_ggml_drop(void) {
         pthread_mutex_unlock(&b_lock);
         return;
     }
+    b_finish();
+    if (b_rpc.in) b_rpc.release(b_rpc.in);
+    if (b_rpc.out) b_rpc.release(b_rpc.out);
+    if (b_rpc.replies)
+        fprintf(stderr,"baldur: stream replies=%llu bursts=%llu single=%llu dsp_ms=%.3f\n",
+            (unsigned long long)b_rpc.replies,(unsigned long long)b_rpc.bursts,
+            (unsigned long long)(b_rpc.calls-b_rpc.replies),b_rpc.ticks/19200.);
     for (U i=0; i<b_rpc.slabs; ++i) {
         b_rpc.release(b_rpc.slab[i]);
         free(b_rpc.slab[i]);
@@ -87,6 +171,8 @@ static void b_begin(void) {
     b_rpc.caps=caps;
     arg=(b_arg){&b_rpc.features,sizeof(b_rpc.features)};
     if (b_rpc.invoke(b_rpc.handle,0x05000100U,&arg)) b_rpc.features=0;
+    const char *stream=getenv("BALDUR_GGML_STREAM");
+    if (stream && !strcmp(stream,"0")) b_rpc.features&=~BH_FEATURE_Q4_STREAM;
     b_rpc.w=b_rpc.alloc(25,0,16<<20);
     GGML_ASSERT(b_rpc.w);
     fprintf(stderr,"baldur: real HTP v%u workers=%u HVX=%u\n",caps.arch,caps.workers,caps.hvx_bytes);
@@ -152,6 +238,7 @@ void baldur_ggml_pack(struct ggml_tensor **weights,size_t count) {
             free(base);
             break;
         }
+        b_rpc.length[b_rpc.slabs]=len;
         b_rpc.slab[b_rpc.slabs++]=base;
         b_rpc.packed+=offset;
     }
@@ -228,8 +315,11 @@ static void b_q4(const struct ggml_tensor *a, const void *q8, float *y) {
         args[2].ptr=b_rpc.w;
     }
     const uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    int rc=b_rpc.invoke(b_rpc.handle,0x03030100U,args);
-    if (rc) GGML_ABORT("baldur: Q4_0 invoke failed %d",rc);
+    if (!w || !b_stream(w,q,y,op.n,op.k)) {
+        b_finish();
+        int rc=b_rpc.invoke(b_rpc.handle,0x03030100U,args);
+        if (rc) GGML_ABORT("baldur: Q4_0 invoke failed %d",rc);
+    }
     b_rpc.elapsed+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t;
     if (b_rpc.calls<7) {
         float worst=0;

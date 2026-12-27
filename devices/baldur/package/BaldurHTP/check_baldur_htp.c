@@ -10,6 +10,16 @@ static void check_tiles(void)
     B raw[N*G*18], tiled[sizeof(raw)], q8[G*34];
     BhQ8Tile x[G];
     float dst[N];
+    BhQ4Request req={1,0,128,N,K};
+    assert(bh_q4_range(req,sizeof(tiled)+128));
+    assert(!bh_q4_range(req,sizeof(tiled)+127));
+    req.offset=1;
+    assert(!bh_q4_range(req,sizeof(tiled)+128));
+    req.offset=UINT32_MAX-127;
+    assert(!bh_q4_range(req,sizeof(tiled)));
+    req.offset=0;
+    req.k=0;
+    assert(!bh_q4_range(req,sizeof(tiled)));
     for (U i=0;i<G;i++) {
         uint16_t s=bh_half((float)(i+1)/1024);
         __builtin_memcpy(q8+34*i,&s,2);

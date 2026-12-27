@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175p](records/2026-12-27-r175p.md) 已刷入 R175p。12 组 CDSP 交替释放零故障，五次连续内屏唤醒均恢复 165 Hz，首个旋转窗口 p50 为 1087–1136 µs。默认 MLModel 固定输入下 MLP 赢 32/32、LM 头赢 4/4 轮，变动输入仍有 MLP 慢轮。全 28 层混合推理为 1.37 tok/s。
+**最近一次真机验证**　[R175q](records/2026-12-27-r175q.md) Y700 独立 ggml-hexagon 的 3B Q4_0 连续投影开始在四线程基准中超过 CPU。16 词元平均 17.69 对 12.13 tok/s，64 词元 17.55 对 13.17。九词元内容相同，短提示八步解码仍慢于 CPU。
+
+**R175p 记录**　[R175p](records/2026-12-27-r175p.md) 已刷入 R175p。12 组 CDSP 交替释放零故障，五次连续内屏唤醒均恢复 165 Hz，首个旋转窗口 p50 为 1087–1136 µs。默认 MLModel 固定输入下 MLP 赢 32/32、LM 头赢 4/4 轮，变动输入仍有 MLP 慢轮。全 28 层混合推理为 1.37 tok/s。
 
 **R175o 记录**　[R175o](records/2026-12-27-r175o.md) 独立 llama.cpp 已通过上游 ggml-hexagon 调度 Y700 的 HTP0。九词元与 CPU 完全相同。四线程 tg16 三轮平均混合 7.27、CPU 14.01 tok/s。196 个投影矩阵驻留，KV 和注意力仍走 CPU。
 
@@ -582,7 +584,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175p](records/2026-12-27-r175p.md) R175p passed 12 alternating CDSP release pairs. Five consecutive wakes returned to 165 Hz with first-window median rotation times of 1087–1136 µs. With fixed input the default MLModel won 32/32 MLP and 4/4 LM head rounds. Some varying-input MLP rounds were slower. The 28-layer hybrid ran at 1.37 tok/s.
+**Last device test**　[R175q](records/2026-12-27-r175q.md) Y700 ggml-hexagon now streams 3B Q4_0 projections. Four-thread tg16 averaged 17.69 tok/s against 12.13 on CPU, and tg64 averaged 17.55 against 13.17. Nine generated tokens matched CPU. The short eight-step decode still trailed CPU.
+
+**R175p baseline**　[R175p](records/2026-12-27-r175p.md) R175p passed 12 alternating CDSP release pairs. Five consecutive wakes returned to 165 Hz with first-window median rotation times of 1087–1136 µs. With fixed input the default MLModel won 32/32 MLP and 4/4 LM head rounds. Some varying-input MLP rounds were slower. The 28-layer hybrid ran at 1.37 tok/s.
 
 **R175o baseline**　[R175o](records/2026-12-27-r175o.md) Standalone llama.cpp now schedules 196 projection matrices on HTP0 through ggml-hexagon. All nine generated tokens matched CPU. Four-thread tg16 averaged 7.27 tok/s with HTP and 14.01 on CPU over three runs. KV and attention remain on CPU.
 
