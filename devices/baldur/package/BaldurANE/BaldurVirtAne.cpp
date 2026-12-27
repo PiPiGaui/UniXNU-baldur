@@ -104,6 +104,13 @@ static uint32_t gTimeoutRelay;
 static uint32_t gWsReject;
 static uint32_t gSurfIoOk;
 static uint32_t gSurfIoErr;
+static uint64_t gShortCalls, gShortTime, gShortRelay, gFastReplies, gLateReplies;
+
+static inline BanMailbox *mailbox(BanSharedSlot *q)
+{
+    return reinterpret_cast<BanMailbox *>(
+        reinterpret_cast<BanPayload *>(q+BAN_SLOT_COUNT)+BAN_SLOT_COUNT);
+}
 
 /* ---- macOS 27.3 IOSurfaceRootUserClient helpers (mirrors VtHost.cpp) ---- */
 
@@ -717,6 +724,7 @@ AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
 IOReturn
 AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
 {
+    const uint64_t entered=mach_absolute_time();
     const uint32_t outStructCap = a->structureOutputDescriptor
         ? static_cast<uint32_t>(a->structureOutputDescriptor->getLength() > BAN_OUTPUT_MAX
                                     ? BAN_OUTPUT_MAX
@@ -754,10 +762,9 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
     uint64_t deadline = 0ULL;
     clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
 
-    if (!IOLockTryLock(gLock)) {
-        __atomic_fetch_add(&gErrRelay, 1U, __ATOMIC_RELAXED);
-        return kIOReturnBusy;
-    }
+    /* A simultaneous daemon wait is not a full queue. The WindowServer
+     * exclusion above still runs before taking any relay lock. */
+    IOLockLock(gLock);
 
     AneUC *d = gDaemon;
     if (!aneLive(this) || !d || !d->ready || d->ownerTask == current_task()) {
@@ -853,12 +860,57 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         rc = kIOReturnTimeout;
     }
 
+    const uint64_t queued=mach_absolute_time();
     if (rc == kIOReturnSuccess) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        r.state = BAN_PENDING;
-        IOLockWakeup(gLock, d, true);
+        bool posted=false;
+        BanMailbox *box=mailbox(d->shared);
+        BanMailbox::Reply &ack=box->replies[index];
+        if (packet && packet->inputSize && outputs==1 && d->config.reserved2==BAN_POLL_ABI &&
+            __atomic_load_n(&box->port,__ATOMIC_ACQUIRE)==BAN_PORT_LISTEN) {
+            bool first=true;
+            for (const auto &p : d->requests) if (p.state==BAN_PENDING) first=false;
+            if (first) {
+                box->args[0]=r.id;
+                box->args[1]=index;
+                box->args[2]=r.inputSize;
+                box->args[3]=r.clientID;
+                __atomic_store_n(&ack.state,BAN_REPLY_WAIT,__ATOMIC_RELAXED);
+                uint32_t ready=BAN_PORT_LISTEN;
+                posted=__atomic_compare_exchange_n(&box->port,&ready,BAN_PORT_POSTED,
+                    false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+            }
+        }
+        if (posted) {
+            r.state=BAN_RUNNING;
+            IOLockUnlock(gLock);
+            uint64_t end;
+            clock_interval_to_deadline(70,NSEC_PER_USEC,&end);
+            while (__atomic_load_n(&ack.state,__ATOMIC_ACQUIRE)==BAN_REPLY_WAIT &&
+                   mach_absolute_time()<end) { }
+            uint32_t state=BAN_REPLY_WAIT;
+            bool late=__atomic_compare_exchange_n(&ack.state,&state,BAN_REPLY_SLEEP,
+                false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+            IOLockLock(gLock);
+            if (late) {
+                /* Completion will use the usual IOKit wakeup or has
+                 * already finished while this thread took gLock. */
+                ++gLateReplies;
+            } else if (state==BAN_REPLY_READY) {
+                uint32_t size=ack.size;
+                r.outputSize=size<=BAN_OUTPUT_MAX ? size : 0U;
+                r.status=size<=BAN_OUTPUT_MAX ? static_cast<IOReturn>(ack.status) : kIOReturnBadArgument;
+                r.state=BAN_DONE;
+                ++gFastReplies;
+            } else {
+                rc=kIOReturnBadArgument;
+            }
+        } else {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            r.state = BAN_PENDING;
+            IOLockWakeup(gLock, d, true);
+        }
 
-        while (r.state != BAN_DONE) {
+        while (r.state != BAN_DONE && rc==kIOReturnSuccess) {
             if (r.surfPending) {
                 const uint32_t sop  = r.surfOp;
                 const uint32_t sid  = r.surfId;
@@ -901,6 +953,7 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         IOLockWakeup(gLock, &r.surfPending, false);
     }
 
+    const uint64_t returned=mach_absolute_time();
     uint32_t outSize = 0U;
     bool copyOutDesc = false;
     uint8_t localOut[BAN_OUTPUT_MAX];
@@ -951,6 +1004,16 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
             rc = performSurfaceIo(op, sid, 0, bytes, packet->output[j], nullptr);
         }
         IOLockLock(gLock);
+    }
+    if (packet && outputs==1 && rc==kIOReturnSuccess && packet->outputCount==1) {
+        uint64_t ns=0, relay=0;
+        absolutetime_to_nanoseconds(mach_absolute_time()-entered,&ns);
+        absolutetime_to_nanoseconds(returned-queued,&relay);
+        if (ns<1000000ULL) {
+            ++gShortCalls;
+            gShortTime+=ns;
+            gShortRelay+=relay;
+        }
     }
     r.owner = nullptr;
     r.state = (r.state == BAN_RUNNING) ? BAN_ABANDONED : BAN_FREE;
@@ -1213,6 +1276,8 @@ AneUC::externalMethod(
                 return kIOReturnNotReady;
             }
             config = cfg;
+            if (cfg.reserved2==BAN_POLL_ABI)
+                __atomic_store_n(&mailbox(shared)->abi,BAN_POLL_ABI,__ATOMIC_RELEASE);
             ready = true;
             IOLockUnlock(gLock);
 
@@ -1463,10 +1528,20 @@ aneStatusRead SYSCTL_HANDLER_ARGS
         IOLockUnlock(gLock);
     }
 
-    char buf[320];
+    uint64_t calls, ns, relay, fast, late;
+    if (!gLock) return EAGAIN;
+    IOLockLock(gLock);
+    calls=gShortCalls;
+    ns=gShortTime;
+    relay=gShortRelay;
+    fast=gFastReplies;
+    late=gLateReplies;
+    IOLockUnlock(gLock);
+    char buf[448];
     const int n = snprintf(buf, sizeof(buf),
         "enabled=%u daemon=%u ready=%u gen=%llu to_ms=%u calls00=%u calls0f=%u calls12=%u "
-        "relay=%u ok=%u err=%u to=%u ws_rej=%u sio=%u/%u arch=%s",
+        "relay=%u ok=%u err=%u to=%u ws_rej=%u sio=%u/%u arch=%s "
+        "short=%llu total_ns=%llu relay_ns=%llu poll=%llu/%llu",
         aneEnabled() ? 1U : 0U, daemonConn, daemonReady,
         static_cast<unsigned long long>(gen),
         __atomic_load_n(&gTimeoutMs, __ATOMIC_ACQUIRE),
@@ -1480,7 +1555,8 @@ aneStatusRead SYSCTL_HANDLER_ARGS
         __atomic_load_n(&gWsReject, __ATOMIC_RELAXED),
         __atomic_load_n(&gSurfIoOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gSurfIoErr, __ATOMIC_RELAXED),
-        arch);
+        arch, (unsigned long long)calls, (unsigned long long)ns,
+        (unsigned long long)relay, (unsigned long long)fast, (unsigned long long)late);
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1U);
 }

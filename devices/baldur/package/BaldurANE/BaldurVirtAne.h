@@ -113,6 +113,25 @@ enum {
     BAN_MAPPING_BYTES = (BAN_QUEUE_BYTES + sizeof(BanPayload)*BAN_SLOT_COUNT + 16383U) & ~16383U,
 };
 
+/* Optional short rendezvous in the page-alignment padding of v3.
+ * The daemon offers a single receive. The kernel either fills it or
+ * queues normally. Per-slot completion arbitrates a reply versus sleep. */
+enum : uint32_t {
+    BAN_POLL_ABI=0x42504c31U,
+    BAN_PORT_CLOSED=0, BAN_PORT_LISTEN=1, BAN_PORT_POSTED=2,
+    BAN_REPLY_WAIT=0, BAN_REPLY_READY=1, BAN_REPLY_SLEEP=2,
+};
+struct BanMailbox {
+    uint32_t abi, port;
+    uint64_t args[4];
+    uint8_t pad[88];
+    struct Reply {
+        uint32_t state, status, size;
+        uint8_t pad[116];
+    } replies[BAN_SLOT_COUNT];
+};
+static_assert(BAN_QUEUE_BYTES+sizeof(BanPayload)*BAN_SLOT_COUNT+sizeof(BanMailbox)<=BAN_MAPPING_BYTES);
+
 /*
  * Supplied by baldur-aned via BAN_DAEMON_READY (selector 0x102) before
  * apps can negotiate hasANE=1. Allows tuning identity & capability mask
