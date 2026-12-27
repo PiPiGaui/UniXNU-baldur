@@ -355,6 +355,16 @@ program(1.3)
     assert(issues.empty());
     assert(graph.tensors[graph.inputs[0]].strides == D({32, 1}));
     assert(graph.tensors[graph.outputs[0]].strides == D({32, 1}));
+    // The read-only overload above preserves the MIL program. The daemon
+    // consumes it and keeps the original allocation for each constant.
+    const auto *weight = m.tensors[findOp(m, "linear").x[1]].data.data();
+    assert(graph.steps.size() == 3 && graph.steps[1].code == Linear);
+    assert(weight && graph.tensors[graph.steps[1].x[1]].data.data() != weight);
+    caps.skipWireSerialize = true;
+    assert(baldur_mil_lower(std::move(m), caps, graph, issues));
+    assert(m.tensors.empty() && m.funcName == "main_ane");
+    assert(graph.steps.size() == 3 && graph.steps[1].code == Linear);
+    assert(graph.tensors[graph.steps[1].x[1]].data.data() == weight);
     std::puts("PASS CoreML program(1.0) + E5RT tensor_buffer/milId + allowMissingWeights + lowering");
 }
 

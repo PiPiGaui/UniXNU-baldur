@@ -1307,7 +1307,7 @@ static void foldQMatmul(
 
 static BaldurHtpGraph planLayout(
     const std::vector<Step> &p,
-    const std::vector<Tensor> &src,
+    std::vector<Tensor> &src,
     const V &inputs,
     const V &outputs,
     const Caps &caps)
@@ -1326,8 +1326,10 @@ static BaldurHtpGraph planLayout(
         q.strides = src[id].strides;
 
         if (constant) {
-            q.data = src[id].data;
-            q.lut = src[id].lut;
+            // A constant is created once in plain layout. The packed
+            // representation, if needed, is derived from that graph entry.
+            q.data = std::move(src[id].data);
+            q.lut = std::move(src[id].lut);
             q.placeholderConst = src[id].placeholderConst;
         }
 
@@ -1716,10 +1718,11 @@ static void checkBackend(
     checkIO(g.outputs);
 }
 
-Report baldur_mil_check_support(
+static Report checkSupport(
     const Mil &m,
     const Caps &caps,
-    BaldurHtpGraph *result)
+    BaldurHtpGraph *result,
+    std::vector<Tensor> *consume)
 {
     Report r;
 
@@ -1869,7 +1872,9 @@ Report baldur_mil_check_support(
     try {
         V outputs = m.outputs;
 
-        auto t = m.tensors;
+        std::vector<Tensor> t;
+        if (consume) t.swap(*consume);
+        else t = m.tensors;
 
         eliminateTranspose(p, t.size(), outputs);
 
@@ -1897,6 +1902,17 @@ Report baldur_mil_check_support(
     }
 
     return r;
+}
+
+Report baldur_mil_check_support(const Mil &m, const Caps &caps, BaldurHtpGraph *result)
+{
+    return checkSupport(m, caps, result, nullptr);
+}
+
+bool baldur_mil_lower(Mil &&m, const Caps &caps, BaldurHtpGraph &g, Report &report)
+{
+    report = checkSupport(m, caps, &g, &m.tensors);
+    return report.empty();
 }
 
 bool baldur_mil_lower(

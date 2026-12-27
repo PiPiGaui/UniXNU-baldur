@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175r (records/2026-12-27-r175r.md) R175p kernel with R175r five-second daemon and eight-worker HTP skel. No change to display policy or boot image.",
   "R175q (records/2026-12-27-r175q.md) User-space v81 skel update on R175p. BALDUR_GGML_STREAM=0 selects per-vector submission. Unchanged five-second ANE idle policy and kernel.",
   "R175p (records/2026-12-27-r175p.md) Installed R175p on boot_b only. Verified 16 KiB pages, UUID and mode 3. Kept the R175m five-second idle release service and R175n eight-worker skel. Automatic memory and scheduling policies restored.",
   "R175o (records/2026-12-27-r175o.md) The new --hexagon build selects upstream ggml-hexagon scheduling with a synchronous Darwin transport and no CPU mul_mat hook. Unchanged R175m kernel and R175n v81 skel. Disable KV offload in simple and bench.",
@@ -196,6 +197,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175r (records/2026-12-27-r175r.md) MIL lowering can transfer constants to the graph. The graph owns 14 slabs totaling 1412497408 B. 4312 projections in the sixteen-step run required no recurring weight copies. Peak sampled daemon RSS was 2593.58 MiB.",
   "R175q (records/2026-12-27-r175q.md) Up to 14 immutable slabs per stream, one outstanding vector. Release waits for the RPC worker. The 9604 tg16 projections used 37 calls and no repeated weight copies. Additional model storage remains 1585446912 B.",
   "R175p (records/2026-12-27-r175p.md) Recycling still requires successful native release and zeroing. A private gap probe used eight pinned objects, with 4286 remap handoffs and no preparation failures. FastRPC and accepted ANE evaluations refresh a transient memory vote.",
   "R175o (records/2026-12-27-r175o.md) HTP0 model buffer 1512 MiB plus 1585446912 bytes in 14 packed slabs. No repeated weight copies during 9604 tg16 projections. Fixed DDR floor reached 5333000 kHz, then automatic mode restored.",
@@ -895,6 +897,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R175r (records/2026-12-27-r175r.md) The 28-layer CoreML model used 196 mapped LUT4 projections and matched the nine-token reference. Eight decode steps ran at 2.01 tok/s and sixteen at 1.92. Default MLModel won 24/24 MLP and 6/6 LM-head pairs. Separate short GGUF decode still trails CPU.",
   "R175q (records/2026-12-27-r175q.md) New method 8 streams Q4_TILE vectors through shared input and output buffers. Four-thread ggml-hexagon tg16 averaged 17.686 tok/s versus 7.569 per-call and 12.130 on CPU. Nine tokens matched CPU, but the short decode remained slower at 13.96 versus 17.04 tok/s.",
   "R175p (records/2026-12-27-r175p.md) Claim prepared IOSurface remaps immediately on handoff. Match the native unmap notification under the relay lock on the owner thread. A 900 us gap probe completed 1248 HTP predictions. Full 3B CoreML hybrid matched the M4 Max token IDs at 1.37 tok/s.",
   "R175o (records/2026-12-27-r175o.md) HTP0 dispatches Q4_0 projections with Q8_0 inputs through libcdsprpc. The 28-layer model generated the same nine tokens as CPU. The queue reported 1260 batches, 1764 ops and 2729 vectors. Other operations stay on CPU.",
@@ -948,6 +951,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175r (records/2026-12-27-r175r.md) Verified single- and eight-worker ELF builds and installed the user-space service and eight-worker skel.",
   "R175q (records/2026-12-27-r175q.md) Built both standalone llama.cpp variants from fresh output directories. Single and eight-worker QuRT ELF checks passed. Installed the new eight-worker skel with no boot partition writes.",
   "R175p (records/2026-12-27-r175p.md) Host and sanitizer suites passed. W01 zero on three objects, W04 deferred only, AVB2 three properties, VBMeta 2368 B. Verified two 96 MiB backups and two independent installed image reads. SSH returned on the expected kernel.",
   "R175o (records/2026-12-27-r175o.md) Both build options compiled in fresh directories from the same llama.cpp revision. The new path uses upstream host descriptors, disables stub execution and retains the existing eight-worker v81 skel.",
@@ -1009,6 +1013,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175r (records/2026-12-27-r175r.md) Host and sanitizer checks passed. Paired peak indices matched and 429 HTP evaluations completed in the final nine-token run. After idle, maps=0 close=9/0 fail=0.",
   "R175q (records/2026-12-27-r175q.md) Matched all rows over 300 alternating vectors, smoke and host sanitizer tests passed. tg64 reached 17.546 versus 13.173 tok/s. tg32 averaged 16.121 versus 12.462. Default CoreML peak indices matched. CDSP maps=0 close=50/0.",
   "R175p (records/2026-12-27-r175p.md) Twelve 2 s idle-release and htp-smoke alternations passed, 1260 HTP evaluations, all 24 mapping checks zero. Default fixed MLP won 32/32 and LM head 4/4. Varying MLP won 20/24 at startup and 30/32 on the fast profile. All peak indices matched.",
   "R175o (records/2026-12-27-r175o.md) Three four-thread tg16 samples averaged 7.273448 tok/s on the hybrid path and 14.010408 on CPU. With the high floor these were 7.465621 and 12.878762. CDSP maps=0 close=61/0 after exit. Host sanitizer suites passed.",

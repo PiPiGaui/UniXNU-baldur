@@ -106,6 +106,38 @@ static void lut_tile(const H *a,const B *idx,const H *tab,U k,H *y)
     cp(&entries,tab,32);
     V table=Q6_V_lo_W(Q6_Wuw_vunpack_Vuh(entries));
     V mask=Q6_V_vsplat_R(0x0f0f0f0f);
+    // Reuse four aligned input vectors across two output rows while
+    // preserving the unaligned path's FP32 accumulation order per lane.
+    if (!(((uintptr_t)a|(uintptr_t)idx)&127U)) {
+        const V *p=(const V *)idx;
+        const V *v=(const V *)a;
+        const U step=k/256;
+        for (U r=0;r<8;r+=2,p+=2*step) {
+            V x[2],h[2];
+            for (U j=0;j<2;j++) x[j]=h[j]=Q6_V_vzero();
+            for (U i=0;i<step;i++) {
+                V x0=v[i*4],x1=v[i*4+1],x2=v[i*4+2],x3=v[i*4+3];
+#pragma unroll
+                for (U j=0;j<2;j++) {
+                    V codes=p[i+j*step];
+                    V lo=Q6_V_vand_VV(codes,mask);
+                    V hi=Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(codes,4),mask);
+                    HVX_VectorPair ids=Q6_W_vshuff_VVR(hi,lo,-1);
+                    HVX_VectorPair l=Q6_Wh_vlut16_VbVhI(Q6_V_lo_W(ids),table,0);
+                    HVX_VectorPair u=Q6_Wh_vlut16_VbVhI(Q6_V_hi_W(ids),table,0);
+                    HVX_VectorPair vl=Q6_W_vshuff_VVR(Q6_V_hi_W(l),Q6_V_lo_W(l),-2);
+                    HVX_VectorPair vu=Q6_W_vshuff_VVR(Q6_V_hi_W(u),Q6_V_lo_W(u),-2);
+                    madd(x0,Q6_V_lo_W(vl),&x[j],&h[j]);
+                    madd(x1,Q6_V_hi_W(vl),&x[j],&h[j]);
+                    madd(x2,Q6_V_lo_W(vu),&x[j],&h[j]);
+                    madd(x3,Q6_V_hi_W(vu),&x[j],&h[j]);
+                }
+            }
+#pragma unroll
+            for (U j=0;j<2;++j) y[r+j]=reduce_fp32(x[j],h[j]);
+        }
+        return;
+    }
     for(U r=0;r<8;r++,idx+=k/2) {
         V x=Q6_V_vzero(),h=x;
         for(U i=0;i<k;i+=256) {
@@ -896,9 +928,15 @@ int run(Job j,U id,U nt,B *v)
     }
     if(d.op==LUT4) {
         const H *pal=(const H *)(j.w+d.n*z.dw);
-        for(U c=8*id;c<d.n;c+=8*nt)
+        for(U c=8*id;c<d.n;c+=8*nt) {
+#ifdef __HVX__
+            const U next=c+8*nt;
+            if (next<d.n)
+                Q6_l2fetch_AP((void *)(j.w+next*z.dw),(128ull<<32)|(128ull<<16)|(8*z.dw/128));
+#endif
             for(U i=0;i<d.m;i++)
                 lut_tile(x+i*d.k,j.w+c*z.dw,pal+2*c,d.k,y+i*d.n+c);
+        }
         return 0;
     }
     /* RPC weights are already mapped. Do not bounce each row through

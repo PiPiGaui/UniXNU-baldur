@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -100,7 +101,19 @@ struct LutData {
     B    indices;          // packed indices (ceil(elems/2) for U4, elems for U8)
     D    lutShape;         // e.g. [384, 1, 1, 1, 16, 1] or [384, 1, 16, 1]
     B    lut;              // FP16/FP32 table bytes matching Tensor::type
-    bool valid() const { return !indices.empty() && !lut.empty(); }
+    // The daemon may group several decoded matrices into a single immutable
+    // DMA allocation. The graph keeps the bytes alive across idle unmaps.
+    struct Slab {
+        std::shared_ptr<uint8_t> base;
+        size_t bytes = 0, matrices = 0;
+    };
+    std::shared_ptr<const Slab> slab;
+    size_t offset = 0, length = 0;
+    const uint8_t *indexData() const {
+        return slab ? slab->base.get()+offset : indices.data();
+    }
+    size_t indexSize() const { return slab ? length : indices.size(); }
+    bool valid() const { return indexSize() && !lut.empty(); }
 };
 
 struct Tensor {
@@ -239,5 +252,8 @@ bool baldur_mil_lower(
     const Caps &,
     BaldurHtpGraph &,
     Report &);
+
+// Transfer tensor storage to the graph. Symbol and function names remain valid.
+bool baldur_mil_lower(Mil &&, const Caps &, BaldurHtpGraph &, Report &);
 
 } // namespace baldur

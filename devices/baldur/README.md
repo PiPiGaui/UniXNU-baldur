@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175q](records/2026-12-27-r175q.md) Y700 独立 ggml-hexagon 的 3B Q4_0 连续投影开始在四线程基准中超过 CPU。16 词元平均 17.69 对 12.13 tok/s，64 词元 17.55 对 13.17。九词元内容相同，短提示八步解码仍慢于 CPU。
+**最近一次真机验证**　[R175r](records/2026-12-27-r175r.md) Y700 的 CoreML 28 层 3B 推理共用 196 个 LUT4 矩阵。正式服务八步解码 2.01 tok/s，另测十六步 1.92 tok/s。默认 MLModel 轮换输入的 MLP 24/24、LM 头 6/6 轮快于 CPU。独立 GGUF 短提示仍比 CPU 慢。
+
+**R175q 记录**　[R175q](records/2026-12-27-r175q.md) Y700 独立 ggml-hexagon 的 3B Q4_0 连续投影开始在四线程基准中超过 CPU。16 词元平均 17.69 对 12.13 tok/s，64 词元 17.55 对 13.17。九词元内容相同，短提示八步解码仍慢于 CPU。
 
 **R175p 记录**　[R175p](records/2026-12-27-r175p.md) 已刷入 R175p。12 组 CDSP 交替释放零故障，五次连续内屏唤醒均恢复 165 Hz，首个旋转窗口 p50 为 1087–1136 µs。默认 MLModel 固定输入下 MLP 赢 32/32、LM 头赢 4/4 轮，变动输入仍有 MLP 慢轮。全 28 层混合推理为 1.37 tok/s。
 
@@ -584,7 +586,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175q](records/2026-12-27-r175q.md) Y700 ggml-hexagon now streams 3B Q4_0 projections. Four-thread tg16 averaged 17.69 tok/s against 12.13 on CPU, and tg64 averaged 17.55 against 13.17. Nine generated tokens matched CPU. The short eight-step decode still trailed CPU.
+**Last device test**　[R175r](records/2026-12-27-r175r.md) The 28-layer CoreML 3B path shares 196 LUT4 matrices. Decode reached 2.01 tok/s over eight steps and 1.92 over sixteen. Default MLModel beat CPUOnly in 24/24 MLP and 6/6 LM-head pairs. The separate short GGUF test still trailed CPU.
+
+**R175q baseline**　[R175q](records/2026-12-27-r175q.md) Y700 ggml-hexagon now streams 3B Q4_0 projections. Four-thread tg16 averaged 17.69 tok/s against 12.13 on CPU, and tg64 averaged 17.55 against 13.17. Nine generated tokens matched CPU. The short eight-step decode still trailed CPU.
 
 **R175p baseline**　[R175p](records/2026-12-27-r175p.md) R175p passed 12 alternating CDSP release pairs. Five consecutive wakes returned to 165 Hz with first-window median rotation times of 1087–1136 µs. With fixed input the default MLModel won 32/32 MLP and 4/4 LM head rounds. Some varying-input MLP rounds were slower. The 28-layer hybrid ran at 1.37 tok/s.
 
