@@ -53,6 +53,8 @@ extern "C" {
 #include "wuji_wifi_net.h"
 #include "wuji_wifi_stage2.h"
 
+extern "C" volatile uint32_t baldur_screen_state __attribute__((weak_import));
+
 static_assert(sizeof(wuji_apple80211req) == 40U &&
               __builtin_offsetof(wuji_apple80211req, req_data) == 32U,
               "apple80211req ABI");
@@ -539,6 +541,10 @@ void onLinkLost(int reason) {
 void onLinkUpdate(const nw_wifi_status *status) {
 	if (!status || !gPower || gLinkSuppressed ||
 	    status->state != NW_STA_UP || status->signal_dbm >= 0) {
+		return;
+	}
+	if (&baldur_screen_state != nullptr &&
+	    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
 		return;
 	}
 	wuji_wifi_link_event ev{};
@@ -1067,6 +1073,11 @@ int handleApple80211(bool isSet, wuji_apple80211req &rq) {
 			uint32_t delayMs = 0U;
 			wuji_wifi_scan_mode mode = wuji_wifi_scan_plan(
 			    scanType, &gAir, lp, now - gLinkUpMs, hasFresh, mhz, freqCount, now, &delayMs);
+			if (st.state == NW_STA_UP && &baldur_screen_state != nullptr &&
+			    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+				mode = WUJI_SCAN_MODE_CACHED_COOLDOWN;
+				delayMs = 1500U;
+			}
 
 			if (mode != WUJI_SCAN_MODE_ON_AIR) {
 				/* Cached/suppressed scans MUST still post APPLE80211_M_SCAN_DONE (event 10)
@@ -2137,8 +2148,14 @@ static void maybeSendKeepalive(uint64_t now) {
 				(void)nw_wifi_tx(garp, sizeof(garp));
 			}
 		}
-		gNextKeepaliveMs = now + 25000ULL;
+		const bool asleep = (&baldur_screen_state != nullptr) &&
+		    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+		gNextKeepaliveMs = now + (asleep ? 180000ULL : 25000ULL);
 	}
+}
+
+extern "C" void wuji_wifi_net_kick_keepalive(void) {
+	gNextKeepaliveMs = 0ULL;
 }
 
 void wuji_wifi_net_poll(void) {

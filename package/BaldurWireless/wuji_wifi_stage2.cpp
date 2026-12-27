@@ -43,6 +43,7 @@
 #include "wuji_wifi_stage2.h"
 
 extern "C" {
+extern volatile uint32_t baldur_screen_state __attribute__((weak_import));
 __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
@@ -836,6 +837,8 @@ void stage2Worker(void *, wait_result_t) {
 
 	setStage("s2-fw-mount", -20);
 	int rc = 0;
+	unsigned wifiPsBoot = 0U;
+	unsigned wifiSleepPs = 1U;
 	{
 		int rawCapRc = 0;
 		uint64_t rawBlks = 0;
@@ -951,9 +954,9 @@ void stage2Worker(void *, wait_result_t) {
 
 	setStage("s2-ath12k", -24);
 	{
-		unsigned wifiPs = 0U;
-		(void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof(wifiPs));
-		nw_wifi_set_ps_default(wifiPs != 0U ? 1 : 0);
+		(void)PE_parse_boot_argn("wifi-ps", &wifiPsBoot, sizeof(wifiPsBoot));
+		(void)PE_parse_boot_argn("baldur-wifi-sleep-ps", &wifiSleepPs, sizeof(wifiSleepPs));
+		nw_wifi_set_ps_default(wifiPsBoot != 0U ? 1 : 0);
 	}
 	rc = nw_wifi_start(&kPlat, &board);
 	if (rc != 0) {
@@ -973,11 +976,32 @@ void stage2Worker(void *, wait_result_t) {
 		uint32_t lastLoggedMsi   = 0U;
 		uint32_t lastLoggedScans = 0U;
 		uint32_t lastLoggedBss   = 0U;
+		bool     lastAsleep      = false;
+		bool     sleepPsApplied  = false;
 
 		while (!__atomic_load_n(&gS2.stopReq, __ATOMIC_ACQUIRE)) {
 			uint64_t loopMs = nowMs();
+			const bool screenAsleep = (&baldur_screen_state != nullptr) &&
+			    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+			if (screenAsleep != lastAsleep && nw_wifi_stats.stage >= 4U) {
+				lastAsleep = screenAsleep;
+				if (wifiSleepPs != 0U && wifiPsBoot == 0U) {
+					if (screenAsleep) {
+						const int prc = nw_wifi_set_ps(1, 100);
+						sleepPsApplied = (prc == 0);
+						wuji_wifi_stage2_logf(6, "wuji: wifi: screen-off 802.11 PS ON (100ms) -> %d", prc);
+					} else if (sleepPsApplied) {
+						const int prc = nw_wifi_set_ps(0, -1);
+						sleepPsApplied = false;
+						wuji_wifi_stage2_logf(6, "wuji: wifi: screen-on 802.11 PS OFF -> %d", prc);
+					}
+				}
+				if (!screenAsleep && gS2.netStarted) {
+					wuji_wifi_net_kick_keepalive();
+				}
+			}
 			if (loopMs >= nextLinkChkMs) {
-				nextLinkChkMs = loopMs + 2000ULL;
+				nextLinkChkMs = loopMs + (screenAsleep && nw_wifi_stats.stage >= 4U ? 10000ULL : 2000ULL);
 				uint16_t lnksta = 0U;
 				uint8_t  ltssm  = 0U;
 				if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
@@ -1040,7 +1064,8 @@ void stage2Worker(void *, wait_result_t) {
 			if (!busy) {
 				if (gS2.imsi.state == WUJI_IMSI_ARMED &&
 				    !__atomic_load_n(&gS2.imsi.storm_tripped, __ATOMIC_ACQUIRE)) {
-					unsigned w = nw_wifi_wait_ms(1000U);
+					const unsigned maxWait = (screenAsleep && nw_wifi_stats.stage >= 4U) ? 5000U : 1000U;
+					unsigned w = nw_wifi_wait_ms(maxWait);
 					if (w > 0U) workerSleepMs(w);
 				} else {
 					IOSleep(1);
@@ -1241,6 +1266,13 @@ int wuji_wifi_stage2_scan(void) {
 		wuji_wifi_stage2_wake();
 	}
 	return rc;
+}
+
+void wuji_wifi_display_power_notify(bool off) {
+	(void)off;
+	if (__atomic_load_n(&gS2.running, __ATOMIC_ACQUIRE)) {
+		wuji_wifi_stage2_wake();
+	}
 }
 
 size_t wuji_wifi_stage2_format_status(char *buf, size_t len) {

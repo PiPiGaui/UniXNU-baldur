@@ -2188,11 +2188,13 @@ void btWorkerThread(void *arg, wait_result_t) {
 				if (avail > sizeof(txBuf)) avail = sizeof(txBuf);
 				uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(avail));
 				if (n == 0U) break;
-				/* R159: Disable aggressive 2.4 GHz scan clamp by default so 5/6 GHz Wi-Fi
-				 * never starves BLE HID pairing/reconnect; opt-in via tb-bt-coex=1. */
-				const bool wifiCoex = st->btCoexClamp && st->tbDiag != 4U &&
+				/* R159: Disable aggressive 2.4 GHz scan clamp when awake so 5/6 GHz Wi-Fi
+				 * never starves BLE HID pairing/reconnect; R171 auto-enables LE scan clamp
+				 * while screen is OFF (never affects connected ACL/HID/SCO links). */
+				const bool screenOff = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+				const bool wifiCoex = screenOff || (st->btCoexClamp && st->tbDiag != 4U &&
 				    ((wuji_wcn_power_owners() & WUJI_WCN_OWNER_WLAN) != 0U) &&
-				    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U);
+				    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U));
 				const uint32_t before = st->txFilter.cmds_seen;
 				const int rc = wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
 				                                      txFilterEmitCb, txFilterCmdHookCb, st);
@@ -2242,8 +2244,11 @@ void btWorkerThread(void *arg, wait_result_t) {
 		if (st->service && st->powered && !st->stage1Only) {
 			/* Bound a missed completion IRQ without delaying any earlier protocol timer. */
 			const uint64_t now = nowNs(nullptr);
+			const bool screenOff = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+			const uint64_t idleStep = screenOff ? (st->links.count ? 5000000000ULL : 10000000000ULL)
+			                                    : 1000000000ULL;
 			const uint64_t step = (st->txSpillLen > 0U) ? 5000000ULL
-			                    : (now < st->fastPollUntil ? 10000000ULL : 1000000000ULL);
+			                    : (now < st->fastPollUntil ? 10000000ULL : idleStep);
 			const uint64_t poll = now + step;
 			if (poll < dl) dl = poll;
 		}

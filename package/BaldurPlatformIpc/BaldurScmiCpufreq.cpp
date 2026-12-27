@@ -620,7 +620,8 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	}
 	__atomic_store_n(&gCpuFreqAt, sample, __ATOMIC_RELEASE);
 
-	if (now - gCf.flightAt >= 1000ULL) {
+	const uint64_t flightPeriod = asleep ? 30000ULL : 1000ULL;
+	if (now - gCf.flightAt >= flightPeriod) {
 		int bMv = 0, bMa = 0;
 		if (&baldur_battery_last_mv_ma) baldur_battery_last_mv_ma(&bMv, &bMa);
 		const int32_t gpuDc = &baldur_a840_temp_dc ? baldur_a840_temp_dc() : -1000;

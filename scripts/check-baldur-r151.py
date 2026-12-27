@@ -424,7 +424,38 @@ int main() {
         assert(p.deficit == 0u && p.deficitTrips == 0u && p.cooldown == 0u);
     }
 
-    puts("PASS BATTERY PD Protocol (DEF-PD-01 orphan recovery, DEF-PD-02 JEITA clamp, <-500mA fast-restore, adapter-weak, sinks==3, detach-no-cooldown)");
+    /* 7. R171 bypass SoC threshold (<50% screen-on normal fast charge, >=50% bypass, 2% hysteresis, <80% screen-off) */
+    {
+        /* auto disabled or unknown SoC never enables bypass */
+        assert(!baldur_pd_should_enable(false, 50, 80, false, false));
+        assert(!baldur_pd_should_enable(true, 50, -1, false, false));
+        assert(!baldur_pd_should_enable(true, 0, -1, false, false));
+        /* Screen ON, default minPct=50: <50% normal fast charge, >=50% engages bypass */
+        assert(!baldur_pd_should_enable(true, 50, 13, false, false));
+        assert(!baldur_pd_should_enable(true, 50, 49, false, false));
+        assert(baldur_pd_should_enable(true, 50, 50, false, false));
+        assert(baldur_pd_should_enable(true, 50, 80, false, false));
+        /* Hysteresis while already holding at 50%: 49% & 48% stay holding; 47% drops back to fast charge */
+        assert(baldur_pd_should_enable(true, 50, 49, false, true));
+        assert(baldur_pd_should_enable(true, 50, 48, false, true));
+        assert(!baldur_pd_should_enable(true, 50, 47, false, true));
+        /* Screen OFF overnight: charges to max(80, minPct)=80% before engaging bypass */
+        assert(!baldur_pd_should_enable(true, 50, 50, true, false));
+        assert(!baldur_pd_should_enable(true, 50, 79, true, false));
+        assert(baldur_pd_should_enable(true, 50, 80, true, false));
+        assert(baldur_pd_should_enable(true, 50, 78, true, true));
+        assert(!baldur_pd_should_enable(true, 50, 77, true, true));
+        /* Custom minPct=90 raises both screen-on and screen-off thresholds to 90% */
+        assert(!baldur_pd_should_enable(true, 90, 85, false, false));
+        assert(!baldur_pd_should_enable(true, 90, 85, true, false));
+        assert(baldur_pd_should_enable(true, 90, 90, true, false));
+        /* minPct=0 preserves legacy always-bypass on screen ON, still keeps 80% overnight on screen OFF */
+        assert(baldur_pd_should_enable(true, 0, 15, false, false));
+        assert(!baldur_pd_should_enable(true, 0, 79, true, false));
+        assert(baldur_pd_should_enable(true, 0, 80, true, false));
+    }
+
+    puts("PASS BATTERY PD Protocol (DEF-PD-01 orphan recovery, DEF-PD-02 JEITA clamp, <-500mA fast-restore, adapter-weak, sinks==3, detach-no-cooldown, R171 <50% fast-charge)");
     return 0;
 }
 """

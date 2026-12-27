@@ -35,7 +35,7 @@ extern "C" {
 char PE_builtin_boot_args[] =
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
     "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,"
-    "rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget "
+    "rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,mediaanalysisd,photoanalysisd,Photos "
     "aks-refkey=1";
 
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));

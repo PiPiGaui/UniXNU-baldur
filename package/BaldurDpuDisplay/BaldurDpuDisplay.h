@@ -43,6 +43,7 @@ size_t   baldur_dpu_format_timing(char *buf, size_t cap);
 size_t   baldur_dpu_format_dfps_status(char *buf, size_t cap);
 void     baldur_dpu_display_init(void);
 size_t   baldur_dpu_format_diag(char *buf, size_t cap);
+size_t   baldur_dpu_format_standby_audit(char *buf, size_t cap);
 /* Optional, bounded observation of the stock two-pipe panel. Only the
  * primary display gate calls the sampling function. No register writes. */
 bool     baldur_dpu_request_vig(void);

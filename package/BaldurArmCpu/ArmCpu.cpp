@@ -804,7 +804,7 @@ extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));
 static uint32_t c4Ready;
 static uint32_t c4On;
 static uint32_t c4Auto;
-static uint32_t c4Mask = 0xC0U; // Default Prime CPU6+7 verified mask; override via baldur-psci-c4-mask or hw.baldur_psci_c4_mask
+static uint32_t c4Mask = 0xFEU; // R171: CPU 1..7 verified C4 mask (CPU0 kept WFI for SPI + anti-CL5/SS3 safety); override via baldur-psci-c4-mask or hw.baldur_psci_c4_mask
 
 static bool c4Hvc;
 
@@ -903,7 +903,7 @@ extern "C" void baldur_c4_prepare (void)
 
   uint32_t boot = 0;
   uint32_t autoBoot = 1;
-  uint32_t mask = 0xC0U;
+  uint32_t mask = 0xFEU;
   PE_parse_boot_argn ("baldur-psci-c4", &boot, sizeof (boot));
   PE_parse_boot_argn ("baldur-psci-c4-auto", &autoBoot, sizeof (autoBoot));
   PE_parse_boot_argn ("baldur-psci-c4-mask", &mask, sizeof (mask));

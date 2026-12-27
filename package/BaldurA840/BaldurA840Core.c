@@ -4909,8 +4909,12 @@ gpu_level14(bool rest)
 		uint32_t v = *(const volatile uint32_t *)(va + 0x8000);
 		good = !err && !w && v == 0x14141414;
 		gpu_pool_unmap(va, boff, 0x10000);
-		printf("[BALDUR-A840]: self-test submit -> %d fence %llu wait -> %d, word %08x; timestamp %llu\n",
-		    err, (unsigned long long)fence, w, v, (unsigned long long)baldur_a840_timestamp());
+		const uint64_t gx_ts = baldur_a840_timestamp();
+		uint32_t ao_hi = gmu_rd(0x1f841), ao_lo = gmu_rd(0x1f840), ao_hi2 = gmu_rd(0x1f841);
+		if (ao_hi2 != ao_hi) ao_lo = gmu_rd(0x1f840);
+		const uint64_t ao_ts = ((uint64_t)ao_hi2 << 32) | ao_lo;
+		printf("[BALDUR-A840]: self-test submit -> %d fence %llu wait -> %d, word %08x; timestamp gx=%llu ao=%llu\n",
+		    err, (unsigned long long)fence, w, v, (unsigned long long)gx_ts, (unsigned long long)ao_ts);
 		(void)ring_idle(10);
 	}
 	if (c >= 0) {
@@ -6033,6 +6037,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_layers_en, CTLTYPE_INT | CTLFLAG_RW | CTLF
     NULL, 0, dpu_layers_en_ctl, "I", "This boot only: 0 single-layer fallback, 1 enable DPU13 multi-layer compositing, 2 run live 10-frame 4-layer flip self-test");
 
 extern size_t baldur_dpu_format_timing(char *buf, size_t cap) __attribute__((weak_import));
+extern size_t baldur_dpu_format_standby_audit(char *buf, size_t cap) __attribute__((weak_import));
 extern size_t baldur_dpu_format_dfps_status(char *buf, size_t cap) __attribute__((weak_import));
 extern uint32_t baldur_dpu_refresh_get(void) __attribute__((weak_import));
 extern int baldur_dpu_refresh_set(uint32_t target_hz) __attribute__((weak_import));
@@ -6054,6 +6059,35 @@ dpu_timing_read SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_timing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, dpu_timing_read, "A", "Read-only ABL DSI0/1 + DPU13 INTF1/2 timing register census");
+
+static int
+disp_standby_audit_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[768];
+	size_t n = baldur_dpu_format_standby_audit
+	    ? baldur_dpu_format_standby_audit(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_disp_standby_audit, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, disp_standby_audit_read, "A", "Read-only Stage 1B DISP_CC/DSI0/DSI1/INTF1/2 standby hardware audit");
+
+static volatile uint32_t gpu_sleep_bw0 = 1u;
+static int
+gpu_sleep_bw0_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = (int)__atomic_load_n(&gpu_sleep_bw0, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val != 0 && val != 1) return EINVAL;
+	__atomic_store_n(&gpu_sleep_bw0, (uint32_t)val, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_sleep_bw0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_sleep_bw0_ctl, "I", "Vote GPU DDR BW=0 (drop SH0/MC0/ACV) during screen-off idle (0/1, auto-fallback to BW1)");
 
 static int
 dpu_dfps_status_read SYSCTL_HANDLER_ARGS
@@ -6555,6 +6589,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			bw_cap = bw_tbl[top - 1];
 		}
 		uint32_t bw = bw_tbl[want - 1];
+		bool screen_off_idle_bw0 = false;
+		if (screen_off && !active && want == 1u && tick_ms >= 500u &&
+		    __atomic_load_n(&gpu_sleep_bw0, __ATOMIC_ACQUIRE) != 0u) {
+			bw = 0u;
+			screen_off_idle_bw0 = true;
+		}
 		if (!screen_off && !low_power && interactive && since < ui.ui_until && thermal.source)
 			bw = MAX(bw, bw_cap);
 		if ((bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) && dp_active && !panel_asleep &&
@@ -6568,7 +6608,15 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		if ((want != cur || bw != cur_bw) && !vote_fused &&
 		    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE) && since >= vote_backoff_until) {
 			const bool freq_change = want != cur;
-			if (gpu_vote(want, bw)) {
+			bool vote_ok = gpu_vote(want, bw);
+			if (!vote_ok && screen_off_idle_bw0) {
+				/* GMU rejected BW=0; fail closed to BW=1 without penalizing vote_fused. */
+				__atomic_store_n(&gpu_sleep_bw0, 0u, __ATOMIC_RELEASE);
+				bw = bw_tbl[want - 1];
+				printf("[BALDUR-A840] DCVS: sleep BW=0 rejected by GMU, falling back to BW=%u\n", bw);
+				vote_ok = (want == cur && bw == cur_bw) ? true : gpu_vote(want, bw);
+			}
+			if (vote_ok) {
 				consec_fail = 0;
 				vote_backoff_until = 0;
 				stats.vote = want;

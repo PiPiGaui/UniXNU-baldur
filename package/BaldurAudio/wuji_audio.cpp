@@ -42,6 +42,7 @@ extern "C" int baldur_addon_fw_get_cached(const char *name,
                                           uint32_t *out_len)
     __attribute__((weak_import));
 extern "C" volatile int32_t wuji_audio_service_stats[8];
+extern "C" volatile uint32_t baldur_screen_state __attribute__((weak_import));
 
 namespace {
 
@@ -1626,7 +1627,13 @@ audio_worker_thread(void *arg, wait_result_t)
 			}
 		}
 		if (!gotRx) {
-			wait_worker_ms(st, wakeSeq, (st->running || st->micRunning) ? 20U : 100U);
+			const bool asleepIdle = !st->running && !st->micRunning &&
+			    st->stopAskedMs == 0ULL && st->micStopAskedMs == 0ULL &&
+			    (&baldur_screen_state != nullptr) &&
+			    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
+			const uint32_t waitMs = (st->running || st->micRunning) ? 20U
+			                      : (asleepIdle ? 30000U : 100U);
+			wait_worker_ms(st, wakeSeq, waitMs);
 		}
 	}
 }

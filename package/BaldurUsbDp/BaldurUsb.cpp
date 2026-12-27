@@ -50,6 +50,7 @@
 extern "C" {
 void baldur_battery_soccp_tick(int up, unsigned pdSinks);
 void baldur_battery_soccp_receive(const uint8_t *data, uint32_t len);
+bool baldur_battery_soccp_busy(void);
 int baldur_soccp_send(const void *data, uint32_t len);
 void baldur_usb_cdc_quiesce(void) __attribute__((weak_import));
 void baldur_usb_cdc_port_ready(const char *) __attribute__((weak_import));
@@ -228,11 +229,13 @@ class BaldurUsbNub : public IOService {
 		__atomic_add_fetch(&n->polls_, 1U, __ATOMIC_RELAXED);
 		if (fast) {
 			const uint64_t last = __atomic_load_n(&n->lastActiveNs_, __ATOMIC_RELAXED);
-			const bool hot = pending || now <= last || (now - last) < 25000000ULL;
+			const uint64_t idleNs = (now > last) ? (now - last) : 0ULL;
+			const bool hot = pending || now <= last || idleNs < 25000000ULL;
 			const bool asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
-			const bool quietSleep = asleep && !pending && now > last && (now - last) >= 250000000ULL;
-			const uint32_t nextUs = (!running || !portConn) ? 100000U
-			    : (hot ? 500U : (quietSleep ? 25000U : 1000U));
+			const bool deepSleep = asleep && !pending && idleNs >= 1000000000ULL;
+			const bool quietSleep = asleep && !pending && idleNs >= 250000000ULL;
+			const uint32_t nextUs = (!running || !portConn) ? (asleep ? 1000000U : 100000U)
+			    : (hot ? 500U : (deepSleep ? 150000U : (quietSleep ? 25000U : 1000U)));
 			n->rearmUs(nextUs, reinterpret_cast<uintptr_t>(stamp));
 		} else {
 			n->armPoll(n->computePollDelayMs(now));
@@ -2022,7 +2025,12 @@ void soccpThread(void *, wait_result_t)
 			gSoccpSender = nullptr;
 		}
 		if (reminded || wasUp != (bool)c.up || tick == 100U || tick % 1250U == 0U) soccpReport(s, poll);
-		IOSleep(20U);
+		const bool asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+		const bool battBusy = gSoccpBattery && baldur_battery_soccp_busy();
+		const bool ucsiBusy = gSoccpUcsi && s->ucsi.state != kUcsiReady &&
+		    s->ucsi.state != kUcsiIdleOff && s->ucsi.state != kUcsiFailed;
+		const bool soccpIdleSleep = asleep && c.up && poll == 0 && !reminded && !battBusy && !ucsiBusy;
+		IOSleep(soccpIdleSleep ? 200U : 20U);
 	}
 }
 
@@ -2211,8 +2219,9 @@ void usbWorkerThread(void *, wait_result_t)
 		IOLockLock(gRoleLock);
 		int target = gRoleWanted;
 		if (target == gRoleApplied) {
+			const bool asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
 			uint64_t dl = 0;
-			clock_interval_to_deadline(500U, NSEC_PER_MSEC, &dl);
+			clock_interval_to_deadline(asleep ? 5000U : 500U, NSEC_PER_MSEC, &dl);
 			IOLockSleepDeadline(gRoleLock, &gRoleWanted, dl, THREAD_UNINT);
 			target = gRoleWanted;
 		}
