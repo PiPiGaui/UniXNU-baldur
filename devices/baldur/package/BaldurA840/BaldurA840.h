@@ -80,6 +80,7 @@ int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 uint64_t baldur_a840_timestamp(void);
 void baldur_a840_set_status_page(void *va);
 void baldur_a840_status_counts(uint64_t *faults, uint64_t *suspends);
+void baldur_a840_sleep_quiesce(bool entering);
 /* On success transfer the IOMallocData page array and descriptor reference
  * to the BO. On failure both still belong to the caller. */
 int baldur_a840_bo_import(int client, uint64_t *pages, uint32_t n, void *ref, bool readonly, bool scanout,

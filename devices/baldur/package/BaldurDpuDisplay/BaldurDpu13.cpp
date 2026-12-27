@@ -5,8 +5,12 @@
 // and Seamless In-Place VFP Refresh Switching (30 / 60 / 90 / 120 / 144 / 164 / 165 Hz).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/task.h>
@@ -14,14 +18,17 @@
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <vm/memory_types.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "BaldurDpuDisplay.h"
 #include "BaldurDpuProto.h"
+#include "BaldurDisplayStandbyProto.h"
 #include "BaldurPlatformIpc.h"
 
 extern "C" {
+boolean_t pmap_valid_page(ppnum_t);
 uint64_t mach_continuous_time(void);
 uint32_t baldur_dpu_panel_epoch(void);
 void     baldur_gop_panel_rate_changed(uint32_t hz, uint32_t generation, int status) __attribute__((weak_import));
@@ -1944,6 +1951,470 @@ void capturePanelTiming(void)
 	                gDpu.ablIntf[0].prog_fetch_start, gDpu.ablIntf[0].prog_dr_start);
 }
 
+/* ---- R172 SM8850P Hardware Display Standby (Stage 1B/1C/1D) ---- */
+struct DispStandbyState {
+	IOLock   *lock = nullptr;
+	uint32_t  mode = BALDUR_DISP_STANDBY_DCS_CLK; /* R172c: Stage 1D (mode=3) default after 6/6 live pass; boot-arg disp-standby=0..3 / runtime RW */
+	uint32_t  fsm  = BALDUR_DISP_FSM_AWAKE;
+	bool      initialized = false;
+	bool      baselineCaptured = false;
+	bool      sleptBySystem = false;
+	uint32_t  dsiCtrlSaved[2] = {};
+	uint32_t  dsiCmdDmaSaved[2] = {};
+	uint32_t  dsiTrigSaved[2] = {};
+	uint32_t  dsiClkCtrlSaved[2] = {};
+	uint32_t  dsiLaneCtrlSaved[2] = {};
+	uint32_t  cbcrBaseline[BALDUR_DISP_STANDBY_GATE_COUNT] = {};
+	uint32_t  gatedMask = 0U;
+	uint32_t  miscSaved = 0U;
+	bool      miscCgApplied = false;
+	IOMemoryMap *dmaMap = nullptr;
+	uintptr_t dmaVa = 0;
+	uint64_t  dmaPa = 0ULL;
+	uint32_t  preHwSleepHz = 0U;
+	uint32_t  sleeps = 0U;
+	uint32_t  wakes = 0U;
+	uint32_t  dcsOk = 0U;
+	uint32_t  dcsFail = 0U;
+	uint32_t  clkGates = 0U;
+	uint32_t  clkUngates = 0U;
+	uint32_t  clkGateFails = 0U;
+	uint32_t  consecFaults = 0U;
+	char      lastErr[48] = "none";
+};
+static DispStandbyState gDispStandby = {};
+
+static bool dispStandbyPaInOutsideKept(uint64_t pa, uint64_t size)
+{
+	const uint64_t end = pa + size;
+	if (end <= pa || (pa & PAGE_MASK) != 0ULL || (size & PAGE_MASK) != 0ULL) return false;
+	/* Never collide with BaldurAudio playback/mic DMA rings [0xD0000000, 0xD0020000). */
+	if (pa < 0xD0020000ULL && end > 0xD0000000ULL) return false;
+	auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (!chosen) return false;
+	auto overlaps = [&](uint64_t base, uint64_t len) {
+		return len != 0ULL && base < end && (base >= pa || len > pa - base);
+	};
+	auto checkKey = [&](const char *key, unsigned step, bool wantContain) -> bool {
+		OSData *d = OSDynamicCast(OSData, chosen->getProperty(key));
+		if (!d || !d->getLength() || (d->getLength() % step) != 0U) return !wantContain;
+		const auto *raw = static_cast<const uint8_t *>(d->getBytesNoCopy());
+		bool contained = false;
+		for (unsigned off = 0; off < d->getLength(); off += step) {
+			uint64_t span[2] = {};
+			memcpy(span, raw + off, sizeof(span));
+			if (wantContain) {
+				if (span[0] <= pa && span[1] >= size && (pa - span[0]) <= (span[1] - size)) {
+					contained = true;
+					break;
+				}
+			} else if (overlaps(span[0], span[1])) {
+				return false;
+			}
+		}
+		return wantContain ? contained : true;
+	};
+	const bool ok = checkKey("darwinboot-memory-outside-kept", 16U, true) &&
+	                checkKey("darwinboot-loader-inputs", 32U, false) &&
+	                checkKey("darwinboot-memory-outside", 16U, false) &&
+	                checkKey("darwinboot-memory-excluded", 16U, false);
+	chosen->release();
+	return ok;
+}
+
+static bool dispStandbyTryMapDma(uint64_t pa, bool requireOutsideKept)
+{
+	const uint64_t size = BALDUR_DSI_CMD_DMA_MAP_SIZE;
+	if (!pa || (pa >> 32) != 0ULL || (pa & PAGE_MASK) != 0ULL) return false;
+	if (pa < 0xD0020000ULL && pa + size > 0xD0000000ULL) return false;
+	if (requireOutsideKept && !dispStandbyPaInOutsideKept(pa, size)) return false;
+	for (uint64_t p = pa; p < pa + size; p += PAGE_SIZE) {
+		if (pmap_valid_page(static_cast<ppnum_t>(p >> PAGE_SHIFT))) return false;
+	}
+	auto *mem = IOMemoryDescriptor::withPhysicalAddress(pa, size, kIODirectionInOut);
+	if (!mem) return false;
+	IOByteCount contig = 0;
+	IOMemoryMap *map = (mem->getPhysicalSegment(0, &contig, kIOMemoryMapperNone) == pa && contig >= size)
+	    ? mem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+	mem->release();
+	if (!map) return false;
+	const uintptr_t va = map->getVirtualAddress();
+	if (!va || (va & PAGE_MASK) != 0U || map->getLength() != size || map->getPhysicalAddress() != pa) {
+		map->release();
+		return false;
+	}
+	/* Never use bzero()/memset() on kIOMapWriteCombineCache (Device-GRE): ARM64
+	 * _bzero executes `dc zva`, which raises a synchronous Alignment Fault panic. */
+	for (size_t off = 0U; off < size; off += 8U) {
+		*reinterpret_cast<volatile uint64_t *>(va + off) = 0ULL;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	gDispStandby.dmaMap = map;
+	gDispStandby.dmaVa  = va;
+	gDispStandby.dmaPa  = pa;
+	return true;
+}
+
+static void dispStandbyInitOnce(void)
+{
+	if (__atomic_load_n(&gDispStandby.initialized, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	if (!gDispStandby.lock) {
+		gDispStandby.lock = IOLockAlloc();
+		if (!gDispStandby.lock) return;
+	}
+	IOLockLock(gDispStandby.lock);
+	if (gDispStandby.initialized) {
+		IOLockUnlock(gDispStandby.lock);
+		return;
+	}
+	uint32_t bootMode = BALDUR_DISP_STANDBY_DCS_CLK;
+	if (PE_parse_boot_argn("disp-standby", &bootMode, sizeof(bootMode)) &&
+	    bootMode <= BALDUR_DISP_STANDBY_DCS_CLK) {
+		__atomic_store_n(&gDispStandby.mode, bootMode, __ATOMIC_RELEASE);
+	}
+	if (panelAwake() && mdssClocksAlive() && gDpu.dispCc.va && gDpu.dsi[0].va && gDpu.dsi[1].va) {
+		for (unsigned i = 0; i < 2U; ++i) {
+			gDispStandby.dsiCtrlSaved[i]     = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL);
+			gDispStandby.dsiCmdDmaSaved[i]   = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL);
+			gDispStandby.dsiTrigSaved[i]     = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_TRIG_CTRL);
+			gDispStandby.dsiClkCtrlSaved[i]  = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_CTRL);
+			gDispStandby.dsiLaneCtrlSaved[i] = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_LANE_CTRL);
+		}
+		for (unsigned i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) {
+			gDispStandby.cbcrBaseline[i] = rd(gDpu.dispCc.va, baldur_disp_standby_cbcrs[i].offset);
+		}
+		gDispStandby.miscSaved = rd(gDpu.dispCc.va, BALDUR_DISPCC_MISC_CMD);
+		gDispStandby.baselineCaptured = true;
+	}
+	uint64_t paOverride = 0ULL;
+	if (PE_parse_boot_argn("disp-standby-pa", &paOverride, sizeof(paOverride)) && paOverride != 0ULL) {
+		(void)dispStandbyTryMapDma(paOverride, false);
+	} else if (!dispStandbyTryMapDma(BALDUR_DSI_CMD_DMA_PA_DEFAULT, true)) {
+		(void)dispStandbyTryMapDma(BALDUR_DSI_CMD_DMA_PA_FALLBACK, false);
+	}
+	__atomic_store_n(&gDispStandby.initialized, true, __ATOMIC_RELEASE);
+	baldur_boot_log("baldur-dpu: standby init mode=%u base=%u dma_pa=0x%llx trig=%x/%x misc=%x\r\n",
+	                __atomic_load_n(&gDispStandby.mode, __ATOMIC_ACQUIRE),
+	                (unsigned)gDispStandby.baselineCaptured,
+	                (unsigned long long)gDispStandby.dmaPa,
+	                gDispStandby.dsiTrigSaved[0], gDispStandby.dsiTrigSaved[1], gDispStandby.miscSaved);
+	IOLockUnlock(gDispStandby.lock);
+}
+
+static bool dispStandbySendDcsLocked(uint8_t cmd)
+{
+	if (!gDispStandby.dmaVa || !gDispStandby.dmaPa || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
+		return false;
+	}
+	const uint32_t pkt = baldur_dsi_pack_dcs_short(0U, cmd, false, 0U, true);
+	*reinterpret_cast<volatile uint32_t *>(gDispStandby.dmaVa) = pkt;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	for (unsigned i = 0; i < 2U; ++i) {
+		const uintptr_t dv = gDpu.dsi[i].va;
+		bool idle = false;
+		for (unsigned w = 0; w < 200U; ++w) {
+			const uint32_t st = rd(dv, BALDUR_DSI_V210_STATUS0);
+			if ((st & (BALDUR_DSI_STATUS_CMD_BUSY | BALDUR_DSI_STATUS_DMA_BUSY)) == 0U) {
+				idle = true;
+				break;
+			}
+			IODelay(100);
+		}
+		if (!idle) {
+			gDispStandby.dcsFail++;
+			snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr), "dcs%02x-dsi%u-busy", cmd, i);
+			return false;
+		}
+		const uint32_t trig = rd(dv, BALDUR_DSI_V210_TRIG_CTRL);
+		if ((trig & BALDUR_DSI_TRIG_DMA_MASK) != BALDUR_DSI_TRIG_DMA_SW) {
+			wr(dv, BALDUR_DSI_V210_TRIG_CTRL, (trig & ~BALDUR_DSI_TRIG_DMA_MASK) | BALDUR_DSI_TRIG_DMA_SW);
+		}
+		const uint32_t intr0 = rd(dv, BALDUR_DSI_V210_INTR_CTRL);
+		wr(dv, BALDUR_DSI_V210_INTR_CTRL, (intr0 & BALDUR_DSI_INTR_ENABLE_MASK) | BALDUR_DSI_INTR_CMD_DMA_DONE);
+		wr(dv, BALDUR_DSI_V210_DMA_BASE, static_cast<uint32_t>(gDispStandby.dmaPa));
+		wr(dv, BALDUR_DSI_V210_DMA_LEN, 4U);
+		wr(dv, BALDUR_DSI_V210_TRIG_DMA, 1U);
+
+		bool done = false;
+		for (unsigned w = 0; w < 500U; ++w) {
+			const uint32_t intr = rd(dv, BALDUR_DSI_V210_INTR_CTRL);
+			if ((intr & BALDUR_DSI_INTR_CMD_DMA_DONE) != 0U) {
+				wr(dv, BALDUR_DSI_V210_INTR_CTRL, (intr & BALDUR_DSI_INTR_ENABLE_MASK) | BALDUR_DSI_INTR_CMD_DMA_DONE);
+				done = true;
+				break;
+			}
+			IODelay(100);
+		}
+		if (!done) {
+			gDispStandby.dcsFail++;
+			snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr), "dcs%02x-dsi%u-to", cmd, i);
+			return false;
+		}
+	}
+	gDispStandby.dcsOk++;
+	return true;
+}
+
+static void dispStandbyRestoreDsiRegsLocked(void)
+{
+	for (unsigned i = 0; i < 2U; ++i) {
+		if (!gDpu.dsi[i].va) continue;
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_TRIG_CTRL, gDispStandby.dsiTrigSaved[i]);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL, gDispStandby.dsiCmdDmaSaved[i]);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_LANE_CTRL, gDispStandby.dsiLaneCtrlSaved[i]);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_CTRL, gDispStandby.dsiClkCtrlSaved[i]);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL, gDispStandby.dsiCtrlSaved[i]);
+	}
+}
+
+static void dispStandbyUngateClocksLocked(void)
+{
+	const uintptr_t cc = gDpu.dispCc.va;
+	if (!cc) return;
+	if (gDispStandby.gatedMask != 0U) {
+		for (int i = (int)BALDUR_DISP_STANDBY_GATE_COUNT - 1; i >= 0; --i) {
+			if ((gDispStandby.gatedMask & (1U << i)) == 0U) continue;
+			const uint32_t off = baldur_disp_standby_cbcrs[i].offset;
+			const uint32_t v = rd(cc, off);
+			wr(cc, off, v | BALDUR_DISPCC_CBCR_ENABLE);
+			for (unsigned w = 0; w < 100U; ++w) {
+				if (!baldur_disp_cbcr_halted(rd(cc, off))) break;
+				IODelay(50);
+			}
+		}
+		gDispStandby.gatedMask = 0U;
+		gDispStandby.clkUngates++;
+		IODelay(500);
+	}
+}
+
+static void dispStandbyRecordFaultLocked(const char *why)
+{
+	if (why) snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr), "%s", why);
+	gDispStandby.consecFaults++;
+	if (gDispStandby.consecFaults >= BALDUR_DISP_STANDBY_MAX_FAULTS) {
+		__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_FAULTED, __ATOMIC_RELEASE);
+		baldur_boot_log("baldur-dpu: standby FAULTED after %u strikes (%s) -> fallback 30Hz DFPS\r\n",
+		                gDispStandby.consecFaults, gDispStandby.lastErr);
+	} else {
+		__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_AWAKE, __ATOMIC_RELEASE);
+		baldur_boot_log("baldur-dpu: standby fault #%u (%s)\r\n",
+		                gDispStandby.consecFaults, gDispStandby.lastErr);
+	}
+}
+
+static bool dispStandbyEnterHwLocked(uint32_t mode)
+{
+	if (mode < BALDUR_DISP_STANDBY_DCS ||
+	    __atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) != BALDUR_DISP_FSM_AWAKE ||
+	    !gDispStandby.baselineCaptured || !gDispStandby.dmaVa ||
+	    !mdssClocksAlive() || !gDpu.mdss.va || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
+		return false;
+	}
+	for (unsigned i = 0; i < 2U; ++i) {
+		if ((rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_STATUS) & BALDUR_DSI_CLK_STATUS_PLL_UNLOCK) != 0U) {
+			dispStandbyRecordFaultLocked("pll-unlocked");
+			return false;
+		}
+	}
+	__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_SLEEPING, __ATOMIC_RELEASE);
+
+	/* Snapshot current live DSI registers before mutating CMD_DMA_CTRL / CTRL. */
+	for (unsigned i = 0; i < 2U; ++i) {
+		gDispStandby.dsiCtrlSaved[i]     = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL);
+		gDispStandby.dsiCmdDmaSaved[i]   = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL);
+		gDispStandby.dsiTrigSaved[i]     = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_TRIG_CTRL);
+		gDispStandby.dsiClkCtrlSaved[i]  = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_CTRL);
+		gDispStandby.dsiLaneCtrlSaved[i] = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_LANE_CTRL);
+	}
+	for (unsigned i = 0; i < 2U; ++i) {
+		const uint32_t dmaCfg = (gDispStandby.dsiCmdDmaSaved[i] &
+		    ~(BALDUR_DSI_DMA_FROM_FB | BALDUR_DSI_DMA_BROADCAST)) | BALDUR_DSI_DMA_LOW_POWER;
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL, dmaCfg);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL,
+		   gDispStandby.dsiCtrlSaved[i] | BALDUR_DSI_CTRL_ENABLE | BALDUR_DSI_CTRL_CMD_EN);
+	}
+
+	/* 1. LP DCS 0x28 (Display Off) + 50 ms NT36523 wait */
+	if (!dispStandbySendDcsLocked(0x28U)) {
+		dispStandbyRestoreDsiRegsLocked();
+		dispStandbyRecordFaultLocked(nullptr);
+		return false;
+	}
+	IOSleep(BALDUR_PANEL_DELAY_OFF_28_MS);
+
+	/* 2. LP DCS 0x10 (Enter Sleep) + 120 ms NT36523 wait */
+	if (!dispStandbySendDcsLocked(0x10U)) {
+		(void)dispStandbySendDcsLocked(0x29U);
+		IOSleep(BALDUR_PANEL_DELAY_ON_29_MS);
+		dispStandbyRestoreDsiRegsLocked();
+		dispStandbyRecordFaultLocked(nullptr);
+		return false;
+	}
+	IOSleep(BALDUR_PANEL_DELAY_OFF_10_MS);
+
+	/* 3. Stop DPU timing engines slave-before-master (tb323fu-linux patch 0097: INTF2 -> INTF1). */
+	uint32_t intfOrder[2] = {};
+	baldur_disp_standby_intf_order(intfOrder);
+	wr(gDpu.mdss.va, intfOrder[0] + BALDUR_DPU_INTF_TIMING_EN, 0U);
+	wr(gDpu.mdss.va, intfOrder[1] + BALDUR_DPU_INTF_TIMING_EN, 0U);
+	bool intfStopped = false;
+	for (unsigned w = 0; w < 35U; ++w) {
+		const uint32_t s2 = rd(gDpu.mdss.va, intfOrder[0] + BALDUR_DPU_INTF_STATUS);
+		const uint32_t s1 = rd(gDpu.mdss.va, intfOrder[1] + BALDUR_DPU_INTF_STATUS);
+		if (((s2 | s1) & 1U) == 0U) {
+			intfStopped = true;
+			break;
+		}
+		IOSleep(1);
+	}
+	if (!intfStopped) {
+		/* Rollback: restart INTF2->INTF1 and wake panel cleanly. */
+		(void)dispStandbySendDcsLocked(0x11U);
+		IOSleep(BALDUR_PANEL_DELAY_ON_11_MS);
+		(void)dispStandbySendDcsLocked(0x29U);
+		IOSleep(BALDUR_PANEL_DELAY_ON_29_MS);
+		dispStandbyRestoreDsiRegsLocked();
+		wr(gDpu.mdss.va, intfOrder[0] + BALDUR_DPU_INTF_TIMING_EN, 1U);
+		wr(gDpu.mdss.va, intfOrder[1] + BALDUR_DPU_INTF_TIMING_EN, 1U);
+		dispStandbyRecordFaultLocked("intf-stop-to");
+		return false;
+	}
+
+	/* 4. Wait for DSI video idle and pause DSI0/1 controllers. */
+	for (unsigned i = 0; i < 2U; ++i) {
+		for (unsigned w = 0; w < 200U; ++w) {
+			if ((rd(gDpu.dsi[i].va, BALDUR_DSI_V210_STATUS0) & BALDUR_DSI_STATUS_VID_BUSY) == 0U) break;
+			IODelay(100);
+		}
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL,
+		   gDispStandby.dsiCtrlSaved[i] & ~(BALDUR_DSI_CTRL_ENABLE | BALDUR_DSI_CTRL_VID_EN | BALDUR_DSI_CTRL_CMD_EN));
+	}
+
+	/* 5. Stage 1D (mode == 3): gate running Kaanapali DISP_CC leaf branches (never AON 0x8010/GDSC/AHB). */
+	if (mode >= BALDUR_DISP_STANDBY_DCS_CLK && gDpu.dispCc.va) {
+		const uintptr_t cc = gDpu.dispCc.va;
+		const uint32_t misc = rd(cc, BALDUR_DISPCC_MISC_CMD);
+		if ((misc & BALDUR_DISPCC_MISC_MDP_HW_CG) == 0U) {
+			wr(cc, BALDUR_DISPCC_MISC_CMD, misc | BALDUR_DISPCC_MISC_MDP_HW_CG);
+			gDispStandby.miscCgApplied = true;
+		}
+		const bool dpActive =
+		    (__atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0U) ||
+		    (__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U);
+		const uint32_t wantMask = baldur_disp_standby_gate_mask(gDispStandby.cbcrBaseline, dpActive);
+		uint32_t gated = 0U;
+		bool gateOk = true;
+		for (unsigned i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) {
+			if ((wantMask & (1U << i)) == 0U) continue;
+			const uint32_t off = baldur_disp_standby_cbcrs[i].offset;
+			const uint32_t cur = rd(cc, off);
+			if (!baldur_disp_cbcr_running(cur)) continue;
+			wr(cc, off, cur & ~BALDUR_DISPCC_CBCR_ENABLE);
+			bool halted = false;
+			for (unsigned w = 0; w < 100U; ++w) {
+				if (baldur_disp_cbcr_halted(rd(cc, off))) {
+					halted = true;
+					break;
+				}
+				IODelay(50);
+			}
+			gated |= (1U << i);
+			if (!halted) {
+				gateOk = false;
+				snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr), "cbcr-%s-to",
+				         baldur_disp_standby_cbcrs[i].name);
+				break;
+			}
+		}
+		gDispStandby.gatedMask = gated;
+		if (!gateOk) {
+			/* Revert partial clock gates immediately; stay cleanly in Stage 1C sleep. */
+			gDispStandby.clkGateFails++;
+			dispStandbyUngateClocksLocked();
+		} else if (gated != 0U) {
+			gDispStandby.clkGates++;
+		}
+	}
+
+	gDispStandby.consecFaults = 0U;
+	gDispStandby.sleeps++;
+	__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_ASLEEP, __ATOMIC_RELEASE);
+	baldur_boot_log("baldur-dpu: standby HW SLEEP ok mode=%u gated=0x%x sleeps=%u\r\n",
+	                mode, gDispStandby.gatedMask, gDispStandby.sleeps);
+	return true;
+}
+
+static bool dispStandbyWakeHwLocked(void)
+{
+	if (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) != BALDUR_DISP_FSM_ASLEEP) {
+		return true;
+	}
+	__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_WAKING, __ATOMIC_RELEASE);
+
+	/* 1. Reverse-order ungate DISP_CC clocks before touching DSI0/1. */
+	dispStandbyUngateClocksLocked();
+
+	/* 2. Enable DSI0/1 in LP command-only mode (VID_EN=0) for clean 0x11 -> 0x29 wake. */
+	for (unsigned i = 0; i < 2U; ++i) {
+		if (!gDpu.dsi[i].va) continue;
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_CTRL, gDispStandby.dsiClkCtrlSaved[i]);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_LANE_CTRL, gDispStandby.dsiLaneCtrlSaved[i]);
+		const uint32_t dmaCfg = (gDispStandby.dsiCmdDmaSaved[i] &
+		    ~(BALDUR_DSI_DMA_FROM_FB | BALDUR_DSI_DMA_BROADCAST)) | BALDUR_DSI_DMA_LOW_POWER;
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL, dmaCfg);
+		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL,
+		   (gDispStandby.dsiCtrlSaved[i] & ~BALDUR_DSI_CTRL_VID_EN) | BALDUR_DSI_CTRL_ENABLE | BALDUR_DSI_CTRL_CMD_EN);
+	}
+	IODelay(500);
+
+	/* 3. LP DCS 0x11 (Exit Sleep, 120 ms) -> 0x29 (Display On, 40 ms per patch 0020). */
+	const bool ok11 = dispStandbySendDcsLocked(0x11U);
+	IOSleep(BALDUR_PANEL_DELAY_ON_11_MS);
+	const bool ok29 = dispStandbySendDcsLocked(0x29U);
+	IOSleep(BALDUR_PANEL_DELAY_ON_29_MS);
+
+	/* 4. Restore full video+cmd DSI0/1 control and start INTF2 -> INTF1 (slave-before-master). */
+	dispStandbyRestoreDsiRegsLocked();
+	IODelay(200);
+	uint32_t intfOrder[2] = {};
+	baldur_disp_standby_intf_order(intfOrder);
+	const uint32_t f0_1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	const uint32_t f0_2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	wr(gDpu.mdss.va, intfOrder[0] + BALDUR_DPU_INTF_TIMING_EN, 1U);
+	wr(gDpu.mdss.va, intfOrder[1] + BALDUR_DPU_INTF_TIMING_EN, 1U);
+
+	bool framesOk = false;
+	for (unsigned w = 0; w < 40U; ++w) {
+		IOSleep(2);
+		const uint32_t s1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_STATUS);
+		const uint32_t s2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_STATUS);
+		const uint32_t f1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+		const uint32_t f2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+		if ((s1 & 1U) != 0U && (s2 & 1U) != 0U && f1 != f0_1 && f2 != f0_2) {
+			framesOk = true;
+			break;
+		}
+	}
+	uint32_t smmuFsr = 0U;
+	if (gDpu.extSmmuLive && gDpu.cbVa) {
+		smmuFsr = rd(gDpu.cbVa, 0x58U);
+	}
+	gDispStandby.wakes++;
+	if (!ok11 || !ok29 || !framesOk || (smmuFsr & BALDUR_DPU_SMMU_FSR_FAULT) != 0U) {
+		snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr),
+		         "wake(11=%u,29=%u,f=%u,fsr=%x)", (unsigned)ok11, (unsigned)ok29, (unsigned)framesOk, smmuFsr);
+		dispStandbyRecordFaultLocked(nullptr);
+		return false;
+	}
+	__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_AWAKE, __ATOMIC_RELEASE);
+	baldur_boot_log("baldur-dpu: standby HW WAKE ok wakes=%u fsr=%x\r\n", gDispStandby.wakes, smmuFsr);
+	return true;
+}
+
 void probeLiveTimingAndRefresh(void)
 {
 	if (!gDpu.mdss.va) {
@@ -2251,6 +2722,7 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	__atomic_store_n(&gDpu.censusLen, (uint32_t)strlen(gDpu.census), __ATOMIC_RELEASE);
 
 	capturePanelTiming();
+	dispStandbyInitOnce();
 	ensureVsyncIrqAttached();
 	probeLiveTimingAndRefresh();
 
@@ -3165,17 +3637,47 @@ extern "C" void baldur_pm_state_notify(void) __attribute__((weak_import));
 extern "C" void
 sheng_display_standby_notify(bool off)
 {
+	dispStandbyInitOnce();
 	const uint32_t slp = off ? 1U : 0U;
 	const bool wasAsleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
 	bool blHandled = false;
+	const uint32_t sbMode = __atomic_load_n(&gDispStandby.mode, __ATOMIC_ACQUIRE);
+	const bool wantHwStandby =
+	    (sbMode >= BALDUR_DISP_STANDBY_DCS) &&
+	    gDispStandby.baselineCaptured &&
+	    (gDispStandby.dmaVa != 0) &&
+	    (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) != BALDUR_DISP_FSM_FAULTED);
 
-	/* Before entering sleep: blank backlight immediately, then drop DPU scanout
-	 * from 165/144/120/90/60 Hz down to 30 Hz while MDSS clocks are still awake.
-	 * Keep notify_gop=false so WindowServer's CoreGraphics mode stays untouched. */
+	/* Before entering sleep: blank backlight immediately, tear down multi-layers,
+	 * and apply either patch-0065 pre-sleep 120 Hz guard (mode >= 2) or R171 30 Hz DFPS (mode < 2). */
 	if (off && !wasAsleep) {
 		(void)baldur_backlight_power(false);
 		blHandled = true;
-		if (sleepDfpsEnabled() && baldur_dpu_dfps_ready() && panelAwake() && mdssClocksAlive()) {
+		(void)baldur_dpu_layers_disable();
+		if (gDpu.dfpsLock) {
+			IOLockLock(gDpu.dfpsLock);
+			gDpu.dfpsWatchActive = false;
+			if (gDpu.dfpsWatchCall) {
+				(void)thread_call_cancel(gDpu.dfpsWatchCall);
+			}
+			IOLockUnlock(gDpu.dfpsLock);
+			setDfpsWatchIrq(false);
+		}
+		if (wantHwStandby) {
+			const uint32_t curHz = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+			__atomic_store_n(&gDispStandby.preHwSleepHz, curHz, __ATOMIC_RELEASE);
+			const uint32_t preHz = baldur_disp_standby_pre_sleep_hz(sbMode, curHz);
+			if (preHz != 0U && baldur_dpu_dfps_ready() && panelAwake() && mdssClocksAlive()) {
+				(void)baldur_dpu_refresh_set_ex(preHz, false);
+				if (gDpu.dfpsLock) {
+					IOLockLock(gDpu.dfpsLock);
+					gDpu.dfpsWatchActive = false;
+					if (gDpu.dfpsWatchCall) (void)thread_call_cancel(gDpu.dfpsWatchCall);
+					IOLockUnlock(gDpu.dfpsLock);
+					setDfpsWatchIrq(false);
+				}
+			}
+		} else if (sleepDfpsEnabled() && baldur_dpu_dfps_ready() && panelAwake() && mdssClocksAlive()) {
 			const uint32_t curHz = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
 			if (curHz > 30U) {
 				if (baldur_dpu_refresh_set_ex(30U, false) == 0) {
@@ -3194,6 +3696,18 @@ sheng_display_standby_notify(bool off)
 				}
 			}
 		}
+	}
+
+	/* On wake from HW standby: restore clocks, LP DCS 0x11/0x29, DSI and INTF2->INTF1
+	 * BEFORE exposing panelAwake() or unblanking backlight. */
+	bool hwWoke = false;
+	if (!off && wasAsleep && gDispStandby.lock) {
+		IOLockLock(gDispStandby.lock);
+		if (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) == BALDUR_DISP_FSM_ASLEEP) {
+			(void)dispStandbyWakeHwLocked();
+			hwWoke = true;
+		}
+		IOLockUnlock(gDispStandby.lock);
 	}
 
 	uint32_t prior = slp;
@@ -3229,26 +3743,39 @@ sheng_display_standby_notify(bool off)
 		if (baldur_pacing_wake_standby) {
 			baldur_pacing_wake_standby();
 		}
+		if (wantHwStandby && prior != slp && gDispStandby.lock) {
+			IOLockLock(gDispStandby.lock);
+			(void)dispStandbyEnterHwLocked(sbMode);
+			IOLockUnlock(gDispStandby.lock);
+		}
 		if (baldur_memlat_hint) {
 			baldur_memlat_hint(0);
 		}
 		baldur_cpufreq_wake_now();
 	} else {
-		/* Restore pre-sleep scanout Hz before unblanking backlight so wake is glitch-free.
-		 * Always restore out of 30 Hz even in Low Power Mode (target 60 Hz in LPM). */
+		/* Restore pre-sleep scanout Hz before unblanking backlight so wake is glitch-free. */
 		if (prior != slp) {
 			const bool inLowPower = baldur_power_mode_get() == 1;
-			const uint32_t restoreHz = __atomic_exchange_n(&gDpu.preSleepHz, 0U, __ATOMIC_ACQ_REL);
-			if (sleepDfpsEnabled() && baldur_dpu_dfps_ready()) {
+			if (hwWoke) {
+				const uint32_t preHz = __atomic_exchange_n(&gDispStandby.preHwSleepHz, 0U, __ATOMIC_ACQ_REL);
 				const uint32_t curLive = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
-				uint32_t wakeHz = 0U;
-				if (curLive == 30U) {
-					wakeHz = inLowPower ? 60U : (restoreHz > 30U ? restoreHz : 120U);
-				} else if (!inLowPower && curLive == 60U && restoreHz > 60U) {
-					wakeHz = restoreHz;
-				}
-				if (wakeHz != 0U && wakeHz != curLive) {
+				const uint32_t wakeHz = inLowPower ? 60U : (preHz >= 60U ? preHz : curLive);
+				if (wakeHz != 0U && wakeHz != curLive && baldur_dpu_dfps_ready()) {
 					(void)baldur_dpu_refresh_set_ex(wakeHz, false);
+				}
+			} else {
+				const uint32_t restoreHz = __atomic_exchange_n(&gDpu.preSleepHz, 0U, __ATOMIC_ACQ_REL);
+				if (sleepDfpsEnabled() && baldur_dpu_dfps_ready()) {
+					const uint32_t curLive = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+					uint32_t wakeHz = 0U;
+					if (curLive == 30U) {
+						wakeHz = inLowPower ? 60U : (restoreHz > 30U ? restoreHz : 120U);
+					} else if (!inLowPower && curLive == 60U && restoreHz > 60U) {
+						wakeHz = restoreHz;
+					}
+					if (wakeHz != 0U && wakeHz != curLive) {
+						(void)baldur_dpu_refresh_set_ex(wakeHz, false);
+					}
 				}
 			}
 			(void)baldur_backlight_power(true);
@@ -3908,51 +4435,117 @@ baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us, uint32_t left, uint3
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
+extern "C" int
+baldur_dpu_standby_mode_get(void)
+{
+	dispStandbyInitOnce();
+	return (int)__atomic_load_n(&gDispStandby.mode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int
+baldur_dpu_standby_mode_set(int mode)
+{
+	if (mode < BALDUR_DISP_STANDBY_OFF || mode > BALDUR_DISP_STANDBY_DCS_CLK) {
+		return EINVAL;
+	}
+	dispStandbyInitOnce();
+	if (!gDispStandby.lock) return ENOMEM;
+	IOLockLock(gDispStandby.lock);
+	__atomic_store_n(&gDispStandby.mode, (uint32_t)mode, __ATOMIC_RELEASE);
+	if (mode <= BALDUR_DISP_STANDBY_AUDIT) {
+		/* Clear fault latch when user explicitly resets mode, and wake if currently HW-asleep. */
+		if (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) == BALDUR_DISP_FSM_ASLEEP) {
+			(void)dispStandbyWakeHwLocked();
+		} else if (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) == BALDUR_DISP_FSM_FAULTED) {
+			gDispStandby.consecFaults = 0U;
+			__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_AWAKE, __ATOMIC_RELEASE);
+		}
+	}
+	IOLockUnlock(gDispStandby.lock);
+	baldur_boot_log("baldur-dpu: standby mode -> %d (fsm=%u dma_pa=0x%llx)\r\n",
+	                mode, __atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE),
+	                (unsigned long long)gDispStandby.dmaPa);
+	return 0;
+}
+
+extern "C" void
+baldur_dpu_sleep_quiesce(bool entering)
+{
+	dispStandbyInitOnce();
+	if (entering) {
+		const bool alreadyOff = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
+		if (!alreadyOff) {
+			gDispStandby.sleptBySystem = true;
+			sheng_display_standby_notify(true);
+		}
+	} else {
+		if (gDispStandby.sleptBySystem) {
+			gDispStandby.sleptBySystem = false;
+			sheng_display_standby_notify(false);
+		}
+	}
+}
+
 extern "C" size_t
 baldur_dpu_format_standby_audit(char *buf, size_t cap)
 {
 	if (!buf || cap < 64U) return 0U;
+	dispStandbyInitOnce();
 	const uintptr_t cc = __atomic_load_n(&gDpu.dispCc.va, __ATOMIC_ACQUIRE);
 	const bool awake = panelAwake();
 	const bool clks = mdssClocksAlive();
-	uint32_t gdsc = 0U, int2 = 0U, ahb = 0U, mdp = 0U, dpLink = 0U, dpAux = 0U;
+	uint32_t gdsc = 0U, int2 = 0U, ahb = 0U, mdp = 0U, dpLink = 0U, dpAux = 0U, misc = 0U;
+	uint32_t cbcr[BALDUR_DISP_STANDBY_GATE_COUNT] = {};
 	if (cc) {
-		gdsc   = rd(cc, 0x9000U);
-		int2   = rd(cc, BALDUR_DPU_DISPCC_INT2_GDSCR);
-		ahb    = rd(cc, 0x80C4U);
-		mdp    = rd(cc, 0x8010U);
-		dpLink = rd(cc, 0x805CU);
-		dpAux  = rd(cc, 0x8074U);
+		gdsc   = rd(cc, BALDUR_DISPCC_MDSS_GDSC);
+		int2   = rd(cc, BALDUR_DISPCC_INT2_GDSC);
+		ahb    = rd(cc, BALDUR_DISPCC_AHB_CBCR);
+		mdp    = rd(cc, BALDUR_DISPCC_MDP_CBCR);
+		dpLink = rd(cc, BALDUR_DISPCC_DP0_LINK_CBCR);
+		dpAux  = rd(cc, BALDUR_DISPCC_DP0_AUX_CBCR);
+		misc   = rd(cc, BALDUR_DISPCC_MISC_CMD);
+		for (unsigned i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) {
+			cbcr[i] = rd(cc, baldur_disp_standby_cbcrs[i].offset);
+		}
 	}
-	uint32_t dsiCtrl[2] = {}, dsiSt[2] = {}, dsiDma[2] = {}, dsiLaneSt[2] = {}, dsiLane[2] = {};
-	uint32_t dsiIntr[2] = {}, dsiClk[2] = {}, dsiClkSt[2] = {};
+	uint32_t dsiCtrl[2] = {}, dsiSt[2] = {}, dsiDma[2] = {}, dsiTrig[2] = {}, dsiClk[2] = {}, dsiClkSt[2] = {};
 	uint32_t i1En = 0U, i1St = 0U, i2En = 0U, i2St = 0U;
-	if (awake && clks && gDpu.mdss.va) {
+	const uint32_t fsm = __atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE);
+	if (awake && clks && fsm == BALDUR_DISP_FSM_AWAKE && gDpu.mdss.va) {
 		i1En = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + 0x000U);
 		i1St = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + 0x26CU);
 		i2En = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + 0x000U);
 		i2St = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + 0x26CU);
 		for (unsigned i = 0U; i < 2U; ++i) {
 			if (!gDpu.dsi[i].va) continue;
-			dsiCtrl[i]   = rd(gDpu.dsi[i].va, 0x004U);
-			dsiSt[i]     = rd(gDpu.dsi[i].va, 0x008U);
-			dsiDma[i]    = rd(gDpu.dsi[i].va, 0x03CU);
-			dsiLaneSt[i] = rd(gDpu.dsi[i].va, 0x0A8U);
-			dsiLane[i]   = rd(gDpu.dsi[i].va, 0x0ACU);
-			dsiIntr[i]   = rd(gDpu.dsi[i].va, 0x110U);
-			dsiClk[i]    = rd(gDpu.dsi[i].va, 0x11CU);
-			dsiClkSt[i]  = rd(gDpu.dsi[i].va, 0x120U);
+			dsiCtrl[i]  = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL);
+			dsiSt[i]    = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_STATUS0);
+			dsiDma[i]   = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CMD_DMA_CTRL);
+			dsiTrig[i]  = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_TRIG_CTRL);
+			dsiClk[i]   = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_CTRL);
+			dsiClkSt[i] = rd(gDpu.dsi[i].va, BALDUR_DSI_V210_CLK_STATUS);
 		}
 	}
+	uint32_t runMask = 0U;
+	for (unsigned i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) {
+		if (baldur_disp_cbcr_running(cbcr[i])) runMask |= (1U << i);
+	}
 	int n = snprintf(buf, cap,
-	    "stage1b awake=%u clks=%u live=%uHz dispcc(gdsc=%x int2=%x ahb=%x mdp=%x dplink=%x dpaux=%x) "
-	    "intf1(en=%x st=%x) intf2(en=%x st=%x) "
-	    "dsi0(ctrl=%x st=%x dma=%x lst=%x lctl=%x intr=%x clk=%x clkst=%x) "
-	    "dsi1(ctrl=%x st=%x dma=%x lst=%x lctl=%x intr=%x clk=%x clkst=%x)",
+	    "mode=%u fsm=%u awake=%u clks=%u live=%uHz dma=%llx gated=%x run=%x "
+	    "slp=%u/%u dcs=%u/%u cg=%u/%u/%u err=%s "
+	    "dispcc(gdsc=%x int2=%x ahb=%x mdp=%x misc=%x dpl=%x dpa=%x pclk=%x/%x b=%x/%x bi=%x/%x esc=%x/%x vs=%x lut=%x) "
+	    "intf=%x/%x,%x/%x dsi0(c=%x s=%x d=%x t=%x k=%x/%x) dsi1(c=%x s=%x d=%x t=%x k=%x/%x)",
+	    __atomic_load_n(&gDispStandby.mode, __ATOMIC_ACQUIRE), fsm,
 	    (unsigned)awake, (unsigned)clks, __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE),
-	    gdsc, int2, ahb, mdp, dpLink, dpAux, i1En, i1St, i2En, i2St,
-	    dsiCtrl[0], dsiSt[0], dsiDma[0], dsiLaneSt[0], dsiLane[0], dsiIntr[0], dsiClk[0], dsiClkSt[0],
-	    dsiCtrl[1], dsiSt[1], dsiDma[1], dsiLaneSt[1], dsiLane[1], dsiIntr[1], dsiClk[1], dsiClkSt[1]);
+	    (unsigned long long)gDispStandby.dmaPa, gDispStandby.gatedMask, runMask,
+	    gDispStandby.sleeps, gDispStandby.wakes, gDispStandby.dcsOk, gDispStandby.dcsFail,
+	    gDispStandby.clkGates, gDispStandby.clkUngates, gDispStandby.clkGateFails,
+	    gDispStandby.lastErr,
+	    gdsc, int2, ahb, mdp, misc, dpLink, dpAux,
+	    cbcr[0], cbcr[1], cbcr[4], cbcr[5], cbcr[2], cbcr[3], cbcr[6], cbcr[7], cbcr[11], cbcr[12],
+	    i1En, i1St, i2En, i2St,
+	    dsiCtrl[0], dsiSt[0], dsiDma[0], dsiTrig[0], dsiClk[0], dsiClkSt[0],
+	    dsiCtrl[1], dsiSt[1], dsiDma[1], dsiTrig[1], dsiClk[1], dsiClkSt[1]);
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 

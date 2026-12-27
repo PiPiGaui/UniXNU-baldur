@@ -1,0 +1,345 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Native macOS System Sleep Phase 1 Coordinator (`platform-sleep=1`):
+ *   - Registers IOPMrootDomain sleep/wake interest to quiesce/restore Display
+ *     (LP DCS + DISP_CC clock gate), Adreno 840 GPU (IFPC OOB release), and CPUFreq.
+ *   - Registers ArmCpu platform-sleep board callbacks + lock-free 500 ms wake poll
+ *     on PMK8850 PON_HLOS (0x013 reg 0x10 bit 7) and TLMM GPIO 65 (Hall lid sensor),
+ *     without enabling forbidden TLMM summary GIC INTID 240.
+ *   - Exposes hw.baldur_sleep_stats, hw.baldur_sleep_wake_after, hw.baldur_sleep_psci.
+ */
+#include <stdint.h>
+#include <string.h>
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+
+#include "BaldurHardware.h"
+#include "BaldurPlatformIpc.h"
+#include "../BaldurArmCpu/ArmCpuSleep.h"
+
+extern "C" {
+extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS] __attribute__((weak_import));
+extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
+int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
+int armcpu_sleep_register_poll(int (*poll_wake)(void), uint32_t poll_ms) __attribute__((weak_import));
+int armcpu_sleep_wake_after_control(int set, uint32_t seconds) __attribute__((weak_import));
+int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
+int armcpu_sleep_is_enabled(void) __attribute__((weak_import));
+
+void baldur_dpu_sleep_quiesce(bool entering) __attribute__((weak_import));
+void baldur_a840_sleep_quiesce(bool entering) __attribute__((weak_import));
+}
+
+namespace {
+
+constexpr uint32_t kPonPpid       = 0x013U;
+constexpr uint8_t  kPonIntRtSts   = 0x10U;
+constexpr uint8_t  kPonKeyMask    = 0x80U;
+constexpr uint32_t kHallGpioPin   = 65U;
+
+struct SleepWakePollHw {
+	IOMemoryMap      *ponMap;
+	volatile uint8_t *ponChVa;
+	int               ponApid;
+	IOMemoryMap      *hallMap;
+	volatile uint8_t *hallPinVa;
+	uint8_t           basePonRt;
+	uint8_t           baseHallIn;
+	uint32_t          lastWakeSrc; /* 0=none/timer, 1=PON key, 2=Hall lid */
+};
+
+static SleepWakePollHw gWakeHw = { nullptr, nullptr, -1, nullptr, nullptr, 0U, 0U, 0U };
+static IONotifier     *gSleepNotifier = nullptr;
+static thread_call_t   gSleepRetryCall = nullptr;
+static uint32_t        gSleepStarted = 0U;
+static volatile uint32_t gWillSleepCount = 0U;
+static volatile uint32_t gDidWakeCount = 0U;
+static uint64_t        gCntFrqHz = 19200000ULL;
+
+inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off)
+{
+	const uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+inline void mmioWr32(volatile uint8_t *base, uint32_t off, uint32_t v)
+{
+	__asm__ volatile("dsb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(base + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Lock-free, IRQ-masked-safe single-byte SPMI Observer read for sleepBootWait(). */
+bool spmiObsRead8Raw(volatile uint8_t *ch, uint8_t reg, uint8_t *out)
+{
+	if (!ch || !out) return false;
+	mmioWr32(ch, 0x00U, (1U << 27) | ((uint32_t)reg << 4));
+	for (unsigned i = 0; i < 4000U; ++i) {
+		const uint32_t st = mmioRd32(ch, 0x08U);
+		if (st & 1U) {
+			if (st & 0xEU) return false;
+			*out = static_cast<uint8_t>(mmioRd32(ch, 0x18U) & 0xFFU);
+			return true;
+		}
+	}
+	return false;
+}
+
+void baldurSleepBoardPrepare(void)
+{
+	gWakeHw.lastWakeSrc = 0U;
+	uint8_t rt = 0U;
+	if (gWakeHw.ponChVa && spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt)) {
+		gWakeHw.basePonRt = rt;
+	} else {
+		gWakeHw.basePonRt = 0U;
+	}
+	if (gWakeHw.hallPinVa) {
+		gWakeHw.baseHallIn = static_cast<uint8_t>(mmioRd32(gWakeHw.hallPinVa, 0x04U) & 1U);
+	}
+}
+
+void baldurSleepBoardRestore(void)
+{
+	/* Nothing to restore in IRQ-masked context; IOPMrootDomain callback restores peripherals. */
+}
+
+int baldurSleepPollWake(void)
+{
+	if (gWakeHw.ponChVa) {
+		uint8_t rt = 0U;
+		if (spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt)) {
+			if ((rt & kPonKeyMask) == 0U) {
+				gWakeHw.basePonRt &= static_cast<uint8_t>(~kPonKeyMask);
+			} else if ((gWakeHw.basePonRt & kPonKeyMask) == 0U) {
+				gWakeHw.lastWakeSrc = 1U;
+				return 1;
+			}
+		}
+	}
+	if (gWakeHw.hallPinVa) {
+		const uint8_t cur = static_cast<uint8_t>(mmioRd32(gWakeHw.hallPinVa, 0x04U) & 1U);
+		if (cur != gWakeHw.baseHallIn) {
+			gWakeHw.lastWakeSrc = 2U;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static const struct armcpu_sleep_board gBaldurSleepBoard = {
+	.prepare        = &baldurSleepBoardPrepare,
+	.should_wake    = nullptr,
+	.restore        = &baldurSleepBoardRestore,
+	.wake_spis      = nullptr,
+	.wake_spi_count = 0U,
+	.tick           = nullptr,
+	.tick_s         = 0U,
+};
+
+IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
+                                 IOService *provider, void *messageArgument, vm_size_t argSize)
+{
+	(void)target; (void)refCon; (void)provider; (void)argSize;
+	switch (messageType) {
+	case kIOMessageCanSystemSleep:
+		acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	case kIOMessageSystemWillSleep:
+		__atomic_fetch_add(&gWillSleepCount, 1U, __ATOMIC_RELAXED);
+		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(true);
+		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(true);
+		baldur_cpufreq_wake_now();
+		acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	case kIOMessageSystemHasPoweredOn:
+		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELAXED);
+		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(false);
+		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(false);
+		baldur_cpufreq_wake_now();
+		acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	default:
+		acknowledgeSleepWakeNotification(messageArgument);
+		return kIOReturnSuccess;
+	}
+}
+
+void prepareWakePollHardware(void)
+{
+	uint64_t frq = 0ULL;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+	if (frq >= 1000000ULL) gCntFrqHz = frq;
+
+	/* Pre-map SPMI Observer channel for PMK8850 PON_HLOS (bus 0, PPID 0x013). */
+	uint32_t apid = 0U, owner = 0xFFU;
+	uint8_t ptype = 0U, psub = 0U;
+	if (baldur_spmi_probe_channel(0U, kPonPpid, &apid, &owner, &ptype, &psub) == 0) {
+		uint32_t stride = 0x20U;
+		if (IODeviceMemory *cm = IODeviceMemory::withRange(BALDUR_SPMI_CORE_PA, 0x1000ULL)) {
+			if (IOMemoryMap *cmap = cm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
+				const uint32_t ver = mmioRd32(reinterpret_cast<volatile uint8_t *>(cmap->getVirtualAddress()), 0x00U);
+				stride = (ver >= 0x80000000U) ? 0x20U : 0x1000U;
+				cmap->release();
+			}
+			cm->release();
+		}
+		const uint64_t off = (uint64_t)apid * stride;
+		const uint64_t pageBase = BALDUR_SPMI_OBSRVR_PA + (off & ~0x3FFFULL);
+		const uint32_t pageOff  = static_cast<uint32_t>(off & 0x3FFFULL);
+		if (IODeviceMemory *pm = IODeviceMemory::withRange(pageBase, 0x4000ULL)) {
+			gWakeHw.ponMap = pm->map(kIOMapAnywhere | kIOMapInhibitCache);
+			pm->release();
+			if (gWakeHw.ponMap) {
+				gWakeHw.ponChVa = reinterpret_cast<volatile uint8_t *>(gWakeHw.ponMap->getVirtualAddress()) + pageOff;
+				gWakeHw.ponApid = static_cast<int>(apid);
+			}
+		}
+	}
+
+	/* Pre-map TLMM GPIO 65 (Hall magnetic lid sensor), 16 KiB-aligned for VM16K. */
+	const uint64_t hallOff  = (uint64_t)kHallGpioPin * BALDUR_TLMM_PIN_STRIDE;
+	const uint64_t hallBase = BALDUR_TLMM_PA + (hallOff & ~0x3FFFULL);
+	const uint32_t hallSub  = static_cast<uint32_t>(hallOff & 0x3FFFULL);
+	if (IODeviceMemory *hm = IODeviceMemory::withRange(hallBase, 0x4000ULL)) {
+		gWakeHw.hallMap = hm->map(kIOMapAnywhere | kIOMapInhibitCache);
+		hm->release();
+		if (gWakeHw.hallMap) {
+			gWakeHw.hallPinVa = reinterpret_cast<volatile uint8_t *>(gWakeHw.hallMap->getVirtualAddress()) + hallSub;
+		}
+	}
+}
+
+void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
+{
+	prepareWakePollHardware();
+	if (!gSleepNotifier) {
+		gSleepNotifier = registerSleepWakeInterest(&baldurSleepWakeInterest, nullptr, nullptr);
+	}
+	if (armcpu_sleep_is_enabled && armcpu_sleep_is_enabled() != 0) {
+		if (armcpu_sleep_register) (void)armcpu_sleep_register(&gBaldurSleepBoard);
+		if (armcpu_sleep_register_poll && (gWakeHw.ponChVa || gWakeHw.hallPinVa)) {
+			(void)armcpu_sleep_register_poll(&baldurSleepPollWake, 500U);
+		}
+	}
+	baldur_boot_log("BALDUR-SLEEP: ready=%u notifier=%u pon_apid=%d hall=%u\n",
+	                (armcpu_sleep_is_enabled && armcpu_sleep_is_enabled()) ? 1U : 0U,
+	                gSleepNotifier ? 1U : 0U, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U);
+}
+
+static int
+sleep_stats_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	const int en = armcpu_sleep_is_enabled ? armcpu_sleep_is_enabled() : 0;
+	struct armcpu_sleep_stats st = {};
+	uint32_t deep[ARMCPU_SLEEP_DEEP_SLOTS] = {};
+	int32_t offRc = 0;
+	if (&armcpu_sleep_stats != nullptr) {
+		st.phase            = armcpu_sleep_stats.phase;
+		st.entries          = armcpu_sleep_stats.entries;
+		st.spurious         = armcpu_sleep_stats.spurious;
+		st.last_intid       = armcpu_sleep_stats.last_intid;
+		st.last_reason      = armcpu_sleep_stats.last_reason;
+		st.cpu_off_failures = armcpu_sleep_stats.cpu_off_failures;
+		st.asleep_ticks     = armcpu_sleep_stats.asleep_ticks;
+		st.masked           = armcpu_sleep_stats.masked;
+		st.ticks            = armcpu_sleep_stats.ticks;
+		st.unarmed          = armcpu_sleep_stats.unarmed;
+	}
+	if (&armcpu_sleep_deep != nullptr) {
+		for (unsigned i = 0; i < ARMCPU_SLEEP_DEEP_SLOTS; ++i) deep[i] = armcpu_sleep_deep[i];
+	}
+	if (&armcpu_sleep_last_cpu_off_rc != nullptr) {
+		offRc = armcpu_sleep_last_cpu_off_rc;
+	}
+	const uint64_t asleepMs = gCntFrqHz ? (st.asleep_ticks * 1000ULL) / gCntFrqHz : 0ULL;
+	const int wakeAfter = armcpu_sleep_wake_after_control ? armcpu_sleep_wake_after_control(0, 0U) : 0;
+	char buf[512];
+	int n = snprintf(buf, sizeof(buf),
+	    "enabled=%d notifier=%u will=%u woke=%u phase=%u entries=%u reason=%u last_intid=%u "
+	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d "
+	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u",
+	    en, gSleepNotifier ? 1U : 0U,
+	    __atomic_load_n(&gWillSleepCount, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDidWakeCount, __ATOMIC_RELAXED),
+	    st.phase, st.entries, st.last_reason, st.last_intid,
+	    (unsigned long long)asleepMs, st.ticks, st.spurious, st.masked, st.unarmed,
+	    st.cpu_off_failures, offRc,
+	    deep[ArmcpuDeepState], deep[ArmcpuDeepAttempts], deep[ArmcpuDeepPowerdowns],
+	    deep[ArmcpuDeepInline], deep[ArmcpuDeepErrors], (int32_t)deep[ArmcpuDeepLastRc],
+	    deep[ArmcpuDeepLastSource],
+	    wakeAfter, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U, gWakeHw.lastWakeSrc);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
+}
+
+static int
+sleep_wake_after_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	int v = armcpu_sleep_wake_after_control ? armcpu_sleep_wake_after_control(0, 0U) : 0;
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (!armcpu_sleep_wake_after_control) return ENOTSUP;
+	if (v < 0 || v > 86400) return EINVAL;
+	int rc = armcpu_sleep_wake_after_control(1, static_cast<uint32_t>(v));
+	return rc < 0 ? -rc : 0;
+}
+
+static int
+sleep_psci_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	uint32_t v = 0U;
+	if (armcpu_sleep_psci_control) {
+		int cur = armcpu_sleep_psci_control(0, 0U);
+		if (cur > 0) v = static_cast<uint32_t>(cur);
+	}
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (!armcpu_sleep_psci_control) return ENOTSUP;
+	int rc = armcpu_sleep_psci_control(1, v);
+	if (rc == -1) return ENOTSUP;
+	if (rc < 0) return -rc;
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_stats_read, "A", "Baldur platform-sleep (S2Idle/PSCI) phase, wake and deep-wait counters");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_wake_after, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_wake_after_ctl, "I", "Auto-wake deadline in seconds for platform-sleep=1 (0 disables)");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_psci_ctl, "IU", "PSCI CPU_SUSPEND power_state for boot core during platform-sleep=1 (0=WFI)");
+
+} /* namespace */
+
+extern "C" void
+baldur_sleep_start(void)
+{
+	if (__atomic_exchange_n(&gSleepStarted, 1U, __ATOMIC_ACQ_REL) != 0U) {
+		return;
+	}
+	gSleepRetryCall = thread_call_allocate(&sleepInterestRetryWorker, nullptr);
+	if (gSleepRetryCall) {
+		uint64_t dl = 0ULL;
+		clock_interval_to_deadline(2000U, NSEC_PER_MSEC, &dl);
+		(void)thread_call_enter_delayed(gSleepRetryCall, dl);
+	}
+}

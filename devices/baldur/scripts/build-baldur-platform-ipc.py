@@ -64,6 +64,7 @@ def main() -> None:
         "BaldurPowerMgr.cpp",
         "BaldurScmiCpufreq.cpp",
         "BaldurScmiMemlat.cpp",
+        "BaldurSleep.cpp",
     ]
 
     objects: list[Path] = []

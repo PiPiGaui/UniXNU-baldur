@@ -1778,6 +1778,179 @@ int main(void)
 }
 """
 
+A840_IFPC_TEST = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "BaldurA840Ifpc.h"
+
+struct mock_gpu {
+    uint32_t aperture;
+    uint32_t aperture_writes;
+    uint32_t reads;
+};
+
+static uint32_t mock_rd(void *ctx, uint32_t reg) {
+    struct mock_gpu *g = (struct mock_gpu *)ctx;
+    g->reads++;
+    return 0xA0000000u ^ (g->aperture & 0x0007f000u) ^ reg;
+}
+
+static void mock_wr(void *ctx, uint32_t reg, uint32_t val) {
+    struct mock_gpu *g = (struct mock_gpu *)ctx;
+    assert(reg == BALDUR_A840_CP_APERTURE_CNTL_HOST);
+    g->aperture = val;
+    g->aperture_writes++;
+}
+
+int main(void) {
+    assert(BALDUR_A840_GMU_KEEPALIVE == 0x1f7e4u);
+    assert(BALDUR_A840_GMU_PWR_CLK_STATUS == 0x1f7e8u);
+    assert(BALDUR_A840_GMU_RPMH_POWER_STATE == 0x1f7e9u);
+    assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L == 0x1f840u);
+    assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_H == 0x1f841u);
+    assert(BALDUR_A840_GMU_AO_AHB_FENCE_CTRL == 0x23b10u);
+    assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 1852u);
+    assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x800u);
+
+    uint8_t buf[2048];
+    memset(buf, 0xCC, sizeof(buf));
+    struct mock_gpu g = { 0xdeadbeefu, 0u, 0u };
+    size_t written = 0;
+
+    /* Reject undersized buffer cleanly */
+    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x7u, buf, 1851u, &written) == -1);
+
+    /* Pack with slice_mask=0x6 (first active slice = 1) */
+    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x6u, buf, sizeof(buf), &written) == 0);
+    assert(written == BALDUR_A840_PWRUP_TOTAL_BYTES);
+    assert(g.aperture == 0u);
+    assert(g.reads == 84u + 48u + 65u);
+
+    const uint32_t *w = (const uint32_t *)(const void *)buf;
+    assert(w[0] == 0u && w[1] == 0u && w[2] == 0u);
+    assert(w[3] == (84u | (48u << 8) | (65u << 16)));
+    /* First IFPC entry (0x0440) and last CP_PROTECT_GLOBAL (0x088f) */
+    assert(w[4] == 0x0440u && w[5] == (0xA0000000u ^ 0x0440u));
+    assert(w[4 + 83 * 2] == 0x088fu && w[4 + 83 * 2 + 1] == (0xA0000000u ^ 0x088fu));
+    /* First pwrup fixed (0xae6b) and last bicubic (0xb619) */
+    const uint32_t *pw = w + 4 + 84 * 2;
+    assert(pw[0] == 0xae6bu && pw[47 * 2] == 0xb619u);
+    /* Dynamic triplets: word[0] MUST be (pipe << 12) WITHOUT slice bit; value read WITH slice 1 (1<<16) */
+    const uint32_t *dyn = pw + 48 * 2;
+    assert(dyn[0] == (1u << 12) && dyn[1] == 0x8600u);
+    assert(dyn[2] == (0xA0000000u ^ ((1u << 12) | (1u << 16)) ^ 0x8600u));
+    /* Tail bytes untouched */
+    assert(buf[BALDUR_A840_PWRUP_TOTAL_BYTES] == 0xCCu);
+
+    /* Load-gated OOB pause policy */
+    assert(!baldur_a840_ifpc_should_pause(10u, 900u, true, true, 0u, 1000u, true));  /* screen off => ALWAYS release */
+    assert(!baldur_a840_ifpc_should_pause(10u, 900u, true, false, 0u, 20u, false));  /* 50ms debounce */
+    assert(baldur_a840_ifpc_should_pause(5u, 200u, true, false, 0u, 60u, false));    /* OPP >= 5 pauses */
+    assert(baldur_a840_ifpc_should_pause(2u, 400u, false, false, 0u, 60u, false));   /* busy >= 35% pauses */
+    assert(baldur_a840_ifpc_should_pause(1u, 0u, false, false, 100u, 500u, true));   /* <150ms quiet stays paused */
+    assert(!baldur_a840_ifpc_should_pause(1u, 0u, false, false, 150u, 500u, true));  /* >=150ms quiet resumes IFPC */
+
+    puts("PASS R172 A840 GMU IFPC offsets, 84/48/65 pwrup_reglist (1852 B), and load-gate policy");
+    return 0;
+}
+"""
+
+DISP_STANDBY_TEST = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "BaldurDisplayStandbyProto.h"
+
+int main(void) {
+    /* 1. Verify exact LP DCS 0-param & 1-param little-endian short-write packets */
+    assert(baldur_dsi_pack_dcs_short(0u, 0x28u, false, 0u, true) == 0x80050028u);
+    assert(baldur_dsi_pack_dcs_short(0u, 0x10u, false, 0u, true) == 0x80050010u);
+    assert(baldur_dsi_pack_dcs_short(0u, 0x11u, false, 0u, true) == 0x80050011u);
+    assert(baldur_dsi_pack_dcs_short(0u, 0x29u, false, 0u, true) == 0x80050029u);
+    assert(baldur_dsi_pack_dcs_short(0u, 0x51u, true, 0xFFu, true) == 0x8015FF51u);
+
+    /* 2. Verify NO gateable Kaanapali CBCR is ever a forbidden AON/AHB/GDSC/RSCC register */
+    for (uint32_t i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) {
+        assert(!baldur_disp_cbcr_is_forbidden(baldur_disp_standby_cbcrs[i].offset));
+    }
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_MDP_CBCR));
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_AHB_CBCR));
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_MDSS_GDSC));
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_INT2_GDSC));
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_RSCC_AHB_CBCR));
+    assert(baldur_disp_cbcr_is_forbidden(BALDUR_DISPCC_XO_CBCR));
+
+    /* 3. Verify baseline-filtered & DP-aware gate mask */
+    uint32_t base[BALDUR_DISP_STANDBY_GATE_COUNT];
+    for (uint32_t i = 0; i < BALDUR_DISP_STANDBY_GATE_COUNT; ++i) base[i] = 0x00000001u; /* running */
+    base[8] = 0x80000000u; /* esync0 halted at baseline -> must NOT gate */
+    const uint32_t no_dp = baldur_disp_standby_gate_mask(base, false);
+    const uint32_t wi_dp = baldur_disp_standby_gate_mask(base, true);
+    assert((no_dp & (1u << 8)) == 0u);
+    assert((no_dp & (1u << 11)) != 0u && (no_dp & (1u << 12)) != 0u);
+    assert((wi_dp & (1u << 11)) == 0u && (wi_dp & (1u << 12)) == 0u); /* DP active protects VSYNC + MDP_LUT */
+    assert((wi_dp & 0xFFu) == 0xFFu); /* DSI0/1 private clocks still gated */
+
+    /* 4. Verify patch 0065 pre-sleep 120 Hz guard & patch 0097 slave-before-master order */
+    assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_AUDIT, 60u) == 0u);
+    assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_DCS, 60u) == 120u);
+    assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_DCS_CLK, 30u) == 120u);
+    assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_DCS_CLK, 120u) == 0u);
+    assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_DCS_CLK, 165u) == 0u);
+    uint32_t order[2] = { 0, 0 };
+    baldur_disp_standby_intf_order(order);
+    assert(order[0] == 0x00190000u && order[1] == 0x0018F000u);
+
+    /* 5. Verify DSI CMD DMA PA is VM16K-aligned and disjoint from BaldurAudio [0xD0000000, 0xD0020000) */
+    assert((BALDUR_DSI_CMD_DMA_PA_DEFAULT & 0x3FFFULL) == 0ULL);
+    assert(BALDUR_DSI_CMD_DMA_PA_DEFAULT >= 0xD0020000ULL);
+    assert(BALDUR_DSI_CMD_DMA_PA_DEFAULT + BALDUR_DSI_CMD_DMA_MAP_SIZE <= 0xD0080000ULL);
+    assert(BALDUR_PANEL_DELAY_ON_29_MS == 40u);
+
+    puts("PASS R172 SM8850P Display Standby LP DCS, Kaanapali 13-CBCR DP-safe mask, patch 0065/0097 & DMA PA");
+    return 0;
+}
+"""
+
+ARMCPU_SLEEP_TEST = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "ArmCpuSleep.h"
+
+int main(void) {
+    uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = { 0 };
+    uint32_t keep[ARMCPU_SLEEP_SPI_WORDS] = { 0 };
+    saved[1] = (1u << 5) | (1u << 9);
+    const uint32_t wake[2] = { 32u + 5u, 32u + 7u };
+    armcpu_sleep_keep(saved, wake, 2u, keep);
+    assert(keep[1] == (1u << 5));
+    assert(armcpu_sleep_armed(keep) == 1);
+
+    uint32_t pend[ARMCPU_SLEEP_SPI_WORDS] = { 0 };
+    pend[1] = (1u << 5) | (1u << 9);
+    assert(armcpu_sleep_pending_source(pend, keep) == 37u);
+
+    uint64_t tick_at = 1000u;
+    assert(armcpu_sleep_timer(999u, 5000u, &tick_at, 1000u) == ArmcpuTimerNothing);
+    assert(armcpu_sleep_timer(1000u, 5000u, &tick_at, 1000u) == ArmcpuTimerTick && tick_at == 2000u);
+    assert(armcpu_sleep_timer(5000u, 5000u, &tick_at, 1000u) == ArmcpuTimerWake);
+
+    assert(armcpu_sleep_deep_state(0x0200c354u, 0x80001000ULL, 0, 0) == 0x0200c354u);
+    assert(armcpu_sleep_deep_state(0x0200c354u, 0x80001000ULL, 1, 0) == 0u);
+    assert(armcpu_sleep_deep_state(0x0200c354u, 0x80001000ULL, 1, 1) == 0x0200c354u);
+    assert(armcpu_sleep_deep_after_inline(0x0200c354u, 0) == 0x0200c354u);
+    assert(armcpu_sleep_deep_after_inline(0x0200c354u, -2) == 0u);
+
+    puts("PASS R172 ArmCpuSleep wake-mask, timer, and PSCI deep-state helpers");
+    return 0;
+}
+"""
+
 
 def gpuss_source() -> str:
     core = (ROOT / "package/BaldurA840/BaldurA840Core.c").read_text(encoding="utf-8")
@@ -1879,6 +2052,36 @@ def main():
         [str(touch / "BaldurNt36536.c")],
         [*san, "-I", str(touch)],
         stdin_src=TOUCH_TEST,
+    )
+
+    # 8. R172 Adreno 840 GMU IFPC offsets, 84/48/65 pwrup_reglist packer, and load-gate policy
+    run_test(
+        "a840_ifpc",
+        "cc",
+        "-std=gnu11",
+        [],
+        [*san, "-I", str(ROOT / "package/BaldurA840")],
+        stdin_src=A840_IFPC_TEST,
+    )
+
+    # 9. R172 SM8850P Dual-DSI v2.10 LP DCS, Kaanapali 13-CBCR DP-safe gate mask, patch 0065/0097 & DMA PA
+    run_test(
+        "disp_standby",
+        "cc",
+        "-std=gnu11",
+        [],
+        [*san, "-I", str(ROOT / "package/BaldurDpuDisplay")],
+        stdin_src=DISP_STANDBY_TEST,
+    )
+
+    # 10. R172 ArmCpuSleep wake-mask, virtual timer & PSCI deep-state helpers
+    run_test(
+        "armcpu_sleep",
+        "cc",
+        "-std=gnu11",
+        [],
+        [*san, "-I", str(ROOT / "package/BaldurArmCpu")],
+        stdin_src=ARMCPU_SLEEP_TEST,
     )
 
 

@@ -1,0 +1,246 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * SM8850P (Kaanapali / TB323FU) Adreno 840v2 GMU IFPC (Inter-Frame Power Collapse)
+ * register tables, pwrup_reglist packer, and load-gated OOB pause policy.
+ *
+ * Register offsets and lists derived verbatim from torvalds/linux @ c03c1a14507d
+ * (tb323fu-linux patch 0080 verified working on TB323FU with ~20% active power
+ * savings and 0 GPU/GMU errors):
+ *   - drivers/gpu/drm/msm/adreno/a6xx_catalog.c (a840_ifpc_reglist_regs,
+ *     a8xx_pwrup_reglist_regs, a8xx_dyn_pwrup_reglist_regs)
+ *   - drivers/gpu/drm/msm/adreno/a8xx_gpu.c (a8xx_patch_pwrup_reglist)
+ *   - drivers/gpu/drm/msm/registers/adreno/{a6xx.xml,a6xx_gmu.xml} (A8XX)
+ */
+#ifndef BALDUR_A840_IFPC_H
+#define BALDUR_A840_IFPC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
+#define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
+#define BALDUR_A840_GMU_PWR_CLK_STATUS       0x1f7e8u
+#define BALDUR_A840_GMU_RPMH_POWER_STATE     0x1f7e9u
+#define BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L  0x1f840u
+#define BALDUR_A840_GMU_ALWAYS_ON_COUNTER_H  0x1f841u
+#define BALDUR_A840_GMU_AO_AHB_FENCE_CTRL    0x23b10u
+#define BALDUR_A840_GMU_AHB_FENCE_STATUS     0x23b13u
+#define BALDUR_A840_GMU_AHB_FENCE_STATUS_CLR 0x23b14u
+#define BALDUR_A840_GMU_RBBM_INT_UNMASKED    0x23b15u
+
+#define BALDUR_A840_GMU_OOB_GPU_SET_REQ      (1u << 30)
+#define BALDUR_A840_GMU_OOB_GPU_SET_ACK      (1u << 31)
+#define BALDUR_A840_GMU_OOB_GPU_SET_CLR      (1u << 31)
+#define BALDUR_A840_GMU_GX_OFF_MASK          0x3u
+
+#define BALDUR_A840_HFI_MSG_FEATURE_CTRL     11u
+#define BALDUR_A840_HFI_FEATURE_IFPC         9u
+#define BALDUR_A840_IFPC_LONG_HYST           0x1680u /* 5760 XO ticks = 300 us */
+
+#define BALDUR_A840_CP_APERTURE_CNTL_HOST    0x081cu
+
+/* pwrup_reglist counts & exact byte size (1852 B <= 2048 B scratch+0x800 slot). */
+#define BALDUR_A840_IFPC_GLOBAL_COUNT        20u
+#define BALDUR_A840_IFPC_PROTECT_COUNT       64u
+#define BALDUR_A840_IFPC_REG_COUNT           (BALDUR_A840_IFPC_GLOBAL_COUNT + BALDUR_A840_IFPC_PROTECT_COUNT) /* 84 */
+#define BALDUR_A840_PWRUP_FIXED_COUNT        28u
+#define BALDUR_A840_PWRUP_BICUBIC_COUNT      20u
+#define BALDUR_A840_PWRUP_REG_COUNT          (BALDUR_A840_PWRUP_FIXED_COUNT + BALDUR_A840_PWRUP_BICUBIC_COUNT) /* 48 */
+#define BALDUR_A840_DYN_ENTRY_COUNT          31u
+#define BALDUR_A840_DYN_TRIPLET_COUNT        65u
+#define BALDUR_A840_PWRUP_HEADER_BYTES       16u
+#define BALDUR_A840_PWRUP_TOTAL_BYTES \
+	(BALDUR_A840_PWRUP_HEADER_BYTES + \
+	 (BALDUR_A840_IFPC_REG_COUNT + BALDUR_A840_PWRUP_REG_COUNT) * 8u + \
+	 BALDUR_A840_DYN_TRIPLET_COUNT * 12u) /* 16 + 1056 + 780 = 1852 B */
+
+static const uint32_t baldur_a840_ifpc_globals[BALDUR_A840_IFPC_GLOBAL_COUNT] = {
+	0x0440u, /* RBBM_NC_MODE_CNTL */
+	0x05ecu, /* RBBM_SLICE_NC_MODE_CNTL */
+	0xae02u, /* SP_NC_MODE_CNTL */
+	0xae03u, /* SP_CHICKEN_BITS */
+	0xae05u, /* SP_SS_CHICKEN_BITS_0 */
+	0xae08u, /* SP_CHICKEN_BITS_1 */
+	0xae09u, /* SP_CHICKEN_BITS_2 */
+	0xae0au, /* SP_CHICKEN_BITS_3 */
+	0xae0bu, /* SP_CHICKEN_BITS_4 */
+	0xae0fu, /* SP_PERFCTR_SHADER_MASK */
+	0x0500u, /* RBBM_SLICE_PERFCTR_CNTL */
+	0x058fu, /* RBBM_SLICE_INTERFACE_HANG_INT_CNTL */
+	0xae6cu, /* SP_HLSQ_DBG_ECO_CNTL */
+	0xae73u, /* SP_HLSQ_DBG_ECO_CNTL_1 */
+	0xae74u, /* SP_HLSQ_DBG_ECO_CNTL_2 */
+	0xae76u, /* SP_HLSQ_DBG_ECO_CNTL_3 */
+	0xae12u, /* SP_HLSQ_LPAC_GMEM_RANGE_MIN lo */
+	0xae13u, /* SP_HLSQ_LPAC_GMEM_RANGE_MIN hi */
+	0x08b6u, /* CP_INTERRUPT_STATUS_MASK_GLOBAL */
+	0x0460u, /* RBBM_PERFCTR_CNTL */
+};
+
+static const uint32_t baldur_a840_pwrup_fixed[BALDUR_A840_PWRUP_FIXED_COUNT] = {
+	0xae6bu,          /* SP_HLSQ_TIMEOUT_THRESHOLD_DP */
+	0xae6du,          /* SP_READ_SEL */
+	0x0e01u,          /* UCHE_MODE_CNTL */
+	0x0e10u,          /* UCHE_VARB_IDLE_TIMEOUT */
+	0x0e12u,          /* UCHE_GBIF_GX_CONFIG */
+	0x0f01u,          /* UCHE_CCHE_MODE_CNTL */
+	0x0f02u,          /* UCHE_CCHE_CACHE_WAYS */
+	0x0e04u,          /* UCHE_CACHE_WAYS */
+	0x0f08u, 0x0f09u, /* UCHE_CCHE_GC_GMEM_RANGE_MIN */
+	0x0f0au, 0x0f0bu, /* UCHE_CCHE_LPAC_GMEM_RANGE_MIN */
+	0x0f06u, 0x0f07u, /* UCHE_CCHE_TRAP_BASE */
+	0x0f04u, 0x0f05u, /* UCHE_CCHE_WRITE_THRU_BASE */
+	0x0e16u,          /* UCHE_HW_DBG_CNTL */
+	0x0e06u, 0x0e07u, /* UCHE_WRITE_THRU_BASE */
+	0x0e08u, 0x0e09u, /* UCHE_TRAP_BASE */
+	0x0e11u,          /* UCHE_CLIENT_PF */
+	0x8f00u,          /* RB_CMP_NC_MODE_CNTL */
+	0xae10u, 0xae11u, /* SP_HLSQ_GC_GMEM_RANGE_MIN */
+	0xb604u,          /* TPL1_NC_MODE_CNTL */
+	0xb600u,          /* TPL1_DBG_ECO_CNTL */
+	0xb602u,          /* TPL1_DBG_ECO_CNTL1 */
+};
+
+struct baldur_a840_dyn_reg {
+	uint32_t reg;
+	uint8_t  pipe_mask; /* bit p -> pipe_id p (1=BR,2=BV,3=LPAC,4=AQE0,5=AQE1,6=DDE_BR,7=DDE_BV) */
+};
+
+static const struct baldur_a840_dyn_reg baldur_a840_dyn_regs[BALDUR_A840_DYN_ENTRY_COUNT] = {
+	{ 0x8600u, 0x06u }, /* GRAS_TSEFE_DBG_ECO_CNTL */
+	{ 0x8700u, 0x06u }, /* GRAS_NC_MODE_CNTL */
+	{ 0x8702u, 0x06u }, /* GRAS_DBG_ECO_CNTL */
+	{ 0x9e0au, 0x06u }, /* PC_AUTO_VERTEX_STRIDE */
+	{ 0x9e50u, 0x06u }, /* PC_CHICKEN_BITS_1 */
+	{ 0x9f20u, 0x06u }, /* PC_CHICKEN_BITS_2 */
+	{ 0x9e22u, 0x06u }, /* PC_CHICKEN_BITS_3 */
+	{ 0x9e23u, 0x06u }, /* PC_CHICKEN_BITS_4 */
+	{ 0x9e64u, 0x06u }, /* PC_CONTEXT_SWITCH_STABILIZE_CNTL_1 */
+	{ 0x9e0du, 0x06u }, /* PC_VIS_STREAM_CNTL */
+	{ 0x8e07u, 0x02u }, /* RB_CCU_CNTL */
+	{ 0x8e06u, 0x02u }, /* RB_CCU_DBG_ECO_CNTL */
+	{ 0x8e08u, 0x02u }, /* RB_CCU_NC_MODE_CNTL */
+	{ 0x8f00u, 0x02u }, /* RB_CMP_NC_MODE_CNTL */
+	{ 0x8e01u, 0x06u }, /* RB_RBP_CNTL */
+	{ 0x8f01u, 0x02u }, /* RB_RESOLVE_PREFETCH_CNTL */
+	{ 0x8e04u, 0x06u }, /* RB_DBG_ECO_CNTL */
+	{ 0x8f02u, 0x02u }, /* RB_CMP_DBG_ECO_CNTL */
+	{ 0xa600u, 0x06u }, /* VFD_DBG_ECO_CNTL */
+	{ 0xa639u, 0x06u }, /* VFD_CB_BV_THRESHOLD */
+	{ 0xa63au, 0x06u }, /* VFD_CB_BR_THRESHOLD */
+	{ 0xa63bu, 0x06u }, /* VFD_CB_BUSY_REQ_CNT */
+	{ 0xa63cu, 0x06u }, /* VFD_CB_LP_REQ_CNT */
+	{ 0x9741u, 0x06u }, /* VPC_FLATSHADE_MODE_CNTL */
+	{ 0x08b4u, 0xfeu }, /* CP_HW_FAULT_STATUS_MASK_PIPE */
+	{ 0x08b8u, 0xfeu }, /* CP_INTERRUPT_STATUS_MASK_PIPE */
+	{ 0x084eu, 0x0eu }, /* CP_PROTECT_CNTL_PIPE */
+	{ 0x08afu, 0x0eu }, /* CP_PROTECT_PIPE(15) */
+	{ 0x8e09u, 0x02u }, /* RB_GC_GMEM_PROTECT */
+	{ 0x8e0au, 0x02u }, /* RB_LPAC_GMEM_PROTECT */
+	{ 0x8e50u, 0x02u }, /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_EN */
+};
+
+/* Pack A840 CP_ME_INIT pwrup_reglist into `out` (at least 1852 B, 4-byte aligned).
+ * Matches Linux a8xx_patch_pwrup_reglist(): reads live GX state with aperture=0
+ * for ifpc/pwrup lists and (pipe<<12)|(first_slice<<16) for dynamic triplets,
+ * then writes pipe<<12 (broadcast across active slices) into triplet word[0]. */
+static inline int
+baldur_a840_ifpc_pack_pwrup(
+    uint32_t (*read_gpu)(void *ctx, uint32_t reg),
+    void (*write_gpu)(void *ctx, uint32_t reg, uint32_t val),
+    void *ctx,
+    uint32_t slice_mask,
+    uint8_t *out,
+    size_t capacity,
+    size_t *written_out)
+{
+	if (!read_gpu || !write_gpu || !out || capacity < BALDUR_A840_PWRUP_TOTAL_BYTES) {
+		return -1;
+	}
+	const uint32_t first_slice = slice_mask ? (uint32_t)__builtin_ctz(slice_mask) : 0u;
+	uint32_t *w = (uint32_t *)(void *)out;
+	w[0] = 0u; /* gpu_req */
+	w[1] = 0u; /* cpu_req */
+	w[2] = 0u; /* turn */
+	w[3] = (uint32_t)BALDUR_A840_IFPC_REG_COUNT |
+	    ((uint32_t)BALDUR_A840_PWRUP_REG_COUNT << 8) |
+	    ((uint32_t)BALDUR_A840_DYN_TRIPLET_COUNT << 16);
+
+	uint32_t *cur = w + 4;
+	write_gpu(ctx, BALDUR_A840_CP_APERTURE_CNTL_HOST, 0u);
+
+	/* 1. ifpc_reglist (20 globals + 64 CP_PROTECT_GLOBAL 0x0850..0x088f = 84 pairs) */
+	for (uint32_t i = 0; i < BALDUR_A840_IFPC_GLOBAL_COUNT; ++i) {
+		const uint32_t reg = baldur_a840_ifpc_globals[i];
+		*cur++ = reg;
+		*cur++ = read_gpu(ctx, reg);
+	}
+	for (uint32_t i = 0; i < BALDUR_A840_IFPC_PROTECT_COUNT; ++i) {
+		const uint32_t reg = 0x0850u + i;
+		*cur++ = reg;
+		*cur++ = read_gpu(ctx, reg);
+	}
+
+	/* 2. pwrup_reglist (28 fixed + 20 TPL1_BICUBIC_WEIGHTS_TABLE 0xb606..0xb619 = 48 pairs) */
+	for (uint32_t i = 0; i < BALDUR_A840_PWRUP_FIXED_COUNT; ++i) {
+		const uint32_t reg = baldur_a840_pwrup_fixed[i];
+		*cur++ = reg;
+		*cur++ = read_gpu(ctx, reg);
+	}
+	for (uint32_t i = 0; i < BALDUR_A840_PWRUP_BICUBIC_COUNT; ++i) {
+		const uint32_t reg = 0xb606u + i;
+		*cur++ = reg;
+		*cur++ = read_gpu(ctx, reg);
+	}
+
+	/* 3. dynamic_reglist (65 triplets grouped by pipe_id 1..7, matching Linux outer loop) */
+	uint32_t dyn_count = 0u;
+	for (uint32_t pipe = 1u; pipe <= 7u; ++pipe) {
+		const uint32_t pbit = 1u << pipe;
+		write_gpu(ctx, BALDUR_A840_CP_APERTURE_CNTL_HOST, (pipe << 12) | (first_slice << 16));
+		for (uint32_t i = 0; i < BALDUR_A840_DYN_ENTRY_COUNT; ++i) {
+			if ((baldur_a840_dyn_regs[i].pipe_mask & pbit) == 0u) continue;
+			const uint32_t reg = baldur_a840_dyn_regs[i].reg;
+			*cur++ = (pipe << 12);
+			*cur++ = reg;
+			*cur++ = read_gpu(ctx, reg);
+			++dyn_count;
+		}
+	}
+	write_gpu(ctx, BALDUR_A840_CP_APERTURE_CNTL_HOST, 0u);
+	if (dyn_count != BALDUR_A840_DYN_TRIPLET_COUNT) {
+		return -2;
+	}
+	const size_t total = (size_t)((uint8_t *)cur - out);
+	if (total != BALDUR_A840_PWRUP_TOTAL_BYTES) {
+		return -3;
+	}
+	if (written_out) *written_out = total;
+	return 0;
+}
+
+/* Load-gated OOB pause decision: hold OOB_GPU_SET during sustained active rendering
+ * to avoid 300 us IFPC hysteresis thrash, and release immediately when panel is off
+ * or after >= 150 ms of quiet low-OPP idle. */
+static inline bool
+baldur_a840_ifpc_should_pause(
+    uint32_t cur_opp,
+    uint32_t busy_pm,
+    bool queued,
+    bool panel_asleep,
+    uint64_t quiet_ms,
+    uint64_t since_resume_ms,
+    bool currently_paused)
+{
+	if (panel_asleep) return false;
+	if (!currently_paused) {
+		if (since_resume_ms < 50u) return false;
+		return (queued || busy_pm > 0u) && (cur_opp >= 5u || busy_pm >= 350u);
+	}
+	if (!queued && cur_opp <= 2u && busy_pm < 100u && quiet_ms >= 150u) {
+		return false;
+	}
+	return true;
+}
+
+#endif /* BALDUR_A840_IFPC_H */

@@ -229,7 +229,9 @@ static void initFlightRecorderOnce() {
 	memset(&prev, 0, sizeof(prev));
 	const uint32_t mag = rec->magic;
 	const uint32_t ver = rec->version;
-	if ((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) {
+	const bool maybePanic = (mag == kFlightMagicPanic) || ((mag & 0x00FFFFFFU) == 0x004C504EU) ||
+	    (rec->panic_flag == 1U && rec->panic_len > 0U && rec->panic_len <= kFlightPanicCap);
+	if (((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) || maybePanic) {
 		const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(rec);
 		uint8_t *dst = reinterpret_cast<uint8_t *>(&prev);
 		for (size_t i = 0; i < sizeof(prev); ++i) dst[i] = src[i];
@@ -245,6 +247,23 @@ static void initFlightRecorderOnce() {
 			if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
 			    prev.panic_flag && prev.panic_len > 0U) {
 				off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");
+				uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
+				uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
+				for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
+					char ch = prev.panic_text[i];
+					if (ch == '\r' || ch == '\n') ch = ' ';
+					else if (ch < 0x20 || ch > 0x7e) ch = '.';
+					gLastFlightSummary[off++] = ch;
+				}
+				gLastFlightSummary[off] = '\0';
+			}
+			baldur_boot_log("BALDUR-FLIGHT: %s\n", gLastFlightSummary);
+		} else if (maybePanic && prev.panic_len > 0U && prev.panic_len <= kFlightPanicCap) {
+			/* Tolerate single-bit DRAM retention flips on hard panic reset so we never lose the backtrace. */
+			int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
+			    "prev=panic-raw magic=0x%08x ver=%u seq=%u up_ms=%llu plen=%u | ",
+			    mag, ver, prev.seq, (unsigned long long)prev.uptime_ms, prev.panic_len);
+			if (off > 0 && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary)) {
 				uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
 				uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
 				for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
@@ -1072,12 +1091,13 @@ baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring
 		h ^= ch;
 		h *= 0x01000193U;
 	}
-	rec->magic      = kFlightMagicPanic;
 	rec->version    = kFlightVersion;
 	rec->seq        = seq;
 	rec->panic_flag = 1U;
 	rec->panic_len  = n;
 	rec->checksum   = h;
+	__asm__ volatile("dsb sy" ::: "memory");
+	rec->magic      = kFlightMagicPanic;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -1399,6 +1419,9 @@ baldur_platform_ipc_start(void)
 	baldur_cpufreq_schedule_start();
 	baldur_c4_prepare();
 	baldur_memlat_schedule_start();
+#ifdef KERNEL
+	baldur_sleep_start();
+#endif
 }
 
 /* ---- Refcounted WCN7860 Power Manager ---- */
