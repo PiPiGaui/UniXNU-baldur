@@ -1262,7 +1262,15 @@ struct Parser {
         }
     }
 
-    Mil run() {
+    void finishInputs() {
+        if (!dynamicInput) return;
+        if (m.nodes.empty())
+            m.nodes.push_back({"$input", {}, {}, {}, {}, "dynamic graph input"});
+        else if (m.nodes.front().unsupported.empty())
+            m.nodes.front().unsupported = "dynamic graph input";
+    }
+
+    Mil run(std::vector<Mil> *program = nullptr) {
         l.expect("program");
         l.expect("(");
         S ver = l.take();
@@ -1286,7 +1294,7 @@ struct Parser {
                 l.expect(">");
             }
 
-            bool wantThis = !parsedOne && (targetFunc.empty() || fnName == targetFunc);
+            bool wantThis = program || (!parsedOne && (targetFunc.empty() || fnName == targetFunc));
             if (!wantThis) {
                 skipBalanced("(", ")");
                 if (l.at("[")) skipBalanced("[", "]");
@@ -1297,6 +1305,13 @@ struct Parser {
                 continue;
             }
 
+            if (program) {
+                for (const auto& prior : *program)
+                    require(prior.funcName != fnName, "duplicate MIL function: " + fnName);
+                symbols.clear();
+                dynamicInput = false;
+                m = {};
+            }
             m.funcName = std::move(fnName);
             l.expect("(");
             if (!l.eat(")")) {
@@ -1329,19 +1344,13 @@ struct Parser {
 
             l.expect(")");
             l.expect(";");
+            finishInputs();
+            if (program) program->push_back(std::move(m));
             parsedOne = true;
         }
         require(parsedOne, targetFunc.empty() ? "missing MIL function" : "target MIL function not found: " + S(targetFunc));
         l.expect("}");
         require(l.token.empty() && !l.quoted, "trailing MIL content");
-
-        if (dynamicInput) {
-            if (m.nodes.empty())
-                m.nodes.push_back({"$input", {}, {}, {}, {},
-                                   "dynamic graph input"});
-            else if (m.nodes.front().unsupported.empty())
-                m.nodes.front().unsupported = "dynamic graph input";
-        }
 
         return std::move(m);
     }
@@ -1376,6 +1385,24 @@ bool parseMil(std::string_view text, const B& weights,
     }
 
     out = {};
+    return false;
+}
+
+bool parseMilProgram(std::string_view text, const B& weights,
+                     std::vector<Mil>& functions, std::string& error,
+                     bool allowMissingWeights) {
+    functions.clear();
+    error.clear();
+    try {
+        Parser p(text, weights, allowMissingWeights);
+        p.run(&functions);
+        return true;
+    } catch (const Unsupported& e) {
+        error = e.reason;
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    functions.clear();
     return false;
 }
 
