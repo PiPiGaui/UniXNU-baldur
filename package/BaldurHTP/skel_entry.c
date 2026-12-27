@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Baldur HTP v81 freestanding FastRPC skel entry (zero Hexagon SDK build dependency).
+ * Baldur HTP v81 freestanding FastRPC skel entry. Multi-worker builds
+ * use the compute v81 QuRT headers and dynamically resolved QuRT APIs.
  * Exposes `baldur_htp_skel_handle_invoke` over standard Qualcomm FastRPC ABI:
  *   - open  (sc=0x00020001): returns handle=1
  *   - close (sc=0x01000010): closes handle=1
@@ -103,7 +104,127 @@ uint16_t __truncsfhf2(float f)
 }
 #endif
 
-static uint8_t g_scratch[SLICE] __attribute__((aligned(128)));
+#ifndef BH_WORKERS
+#define BH_WORKERS 1
+#endif
+
+_Static_assert(BH_WORKERS >= 1 && BH_WORKERS <= 8, "HVX context count");
+static uint8_t g_scratch[BH_WORKERS][SLICE] __attribute__((aligned(128)));
+static U workers = 1U;
+
+#if BH_WORKERS > 1
+#include <qurt_thread.h>
+#include <qurt_sem.h>
+
+__attribute__((visibility("hidden")))
+void *memset(void *dst, int c, size_t n)
+{
+    B *p = (B *)dst;
+    for (size_t i = 0; i < n; ++i) p[i] = (B)c;
+    return dst;
+}
+
+/* The invoking FastRPC thread executes partition 0. A worker owns its
+ * stack, scratch banks and two counting semaphores until joined on close.
+ * No worker holds an HVX context while waiting for more work. */
+typedef struct __attribute__((aligned(128))) {
+    qurt_thread_t tid;
+    qurt_sem_t go, done;
+    const Job *job;
+    U id, count;
+    int status;
+} Worker;
+
+static Worker pool[BH_WORKERS - 1];
+static B stacks[BH_WORKERS - 1][16384] __attribute__((aligned(128)));
+static U busy;
+
+static void worker_main(void *ptr)
+{
+    Worker *w = (Worker *)ptr;
+    for (;;) {
+        qurt_sem_down(&w->go);
+        const Job *job = w->job;
+        if (!job) break;
+        int rc = qurt_hvx_lock(1);
+        if (!rc) {
+            rc = run(*job, w->id, w->count, g_scratch[w->id]);
+            int unlock = qurt_hvx_unlock();
+            if (!rc) rc = unlock;
+        }
+        w->status = rc;
+        qurt_sem_up(&w->done);
+    }
+    qurt_thread_exit(0);
+}
+
+static void start_workers(void)
+{
+    const int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    while (workers < BH_WORKERS) {
+        Worker *w = &pool[workers - 1];
+        qurt_thread_attr_t attr;
+        qurt_thread_attr_init(&attr);
+        qurt_thread_attr_set_stack_size(&attr, sizeof(stacks[0]));
+        qurt_thread_attr_set_stack_addr(&attr, stacks[workers - 1]);
+        qurt_thread_attr_set_detachstate(&attr, QURT_THREAD_ATTR_CREATE_JOINABLE);
+        qurt_thread_attr_set_priority(&attr, prio > 0 && prio < 255 ? prio : 192);
+        w->id = workers;
+        qurt_sem_init_val(&w->go, 0);
+        qurt_sem_init_val(&w->done, 0);
+        if (qurt_thread_create(&w->tid, &attr, worker_main, w)) {
+            qurt_sem_destroy(&w->done);
+            qurt_sem_destroy(&w->go);
+            break;
+        }
+        ++workers;
+    }
+}
+
+static int stop_workers(void)
+{
+    while (workers > 1) {
+        Worker *w = &pool[workers - 2];
+        w->job = NULL;
+        qurt_sem_up(&w->go);
+        int status = 0;
+        if (qurt_thread_join(w->tid, &status)) return BAD;
+        qurt_sem_destroy(&w->done);
+        qurt_sem_destroy(&w->go);
+        --workers;
+    }
+    return 0;
+}
+#endif
+
+static int run_partitioned(const Job *job)
+{
+    U count = 1;
+#if BH_WORKERS > 1
+    const Op *d = &job->d;
+    U tiles = d->op <= I8 ? (d->n + 7U) / 8U :
+        d->op <= AVGP ? job->z.oh * job->z.ow :
+        d->op >= ATTN ? (d->m + 15U) / 16U : d->m;
+    count = tiles < workers ? tiles : workers;
+    for (U i = 1; i < count; ++i) {
+        Worker *w = &pool[i - 1];
+        w->job = job;
+        w->count = count;
+        qurt_sem_up(&w->go);
+    }
+#endif
+    int rc = run(*job, 0U, count, g_scratch[0]);
+#if BH_WORKERS > 1
+    /* Every producer must finish before the next op consumes its slice.
+     * Also drain on error, before the caller can unmap RPC buffers. */
+    for (U i = 1; i < count; ++i) {
+        Worker *w = &pool[i - 1];
+        qurt_sem_down(&w->done);
+        if (!rc) rc = w->status;
+    }
+#endif
+    return rc;
+}
 
 static int exec_plan(const Op *plan, U cnt,
                      const B *x, U nx,
@@ -138,7 +259,7 @@ static int exec_plan(const Op *plan, U cnt,
 #endif
     int rc = 0;
     for (U i = 0U; i < cnt && !rc; ++i) {
-        rc = run(jobs[i], 0U, 1U, g_scratch);
+        rc = run_partitioned(&jobs[i]);
     }
 #ifdef __hexagon__
     int urc = qurt_hvx_unlock();
@@ -153,18 +274,29 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     if (!p) return BAD;
     /* Standard FastRPC multi-domain open/close */
     if (sc == 0x00020001U) {
+#if BH_WORKERS > 1
+        start_workers();
+#endif
         p[2].h64 = 1ULL;
         return 0;
     }
     if (sc == 0x01000010U) {
-        return (p[0].h64 == 1ULL) ? 0 : BAD;
+        if (p[0].h64 != 1ULL) return BAD;
+#if BH_WORKERS > 1
+        if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
+        int rc = stop_workers();
+        __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
+        return rc;
+#else
+        return 0;
+#endif
     }
     if (h != 1ULL) return BAD;
 
     /* Method 2: get_caps (0 in, 1 out) */
     if (sc == 0x02000100U) {
         if (!p[0].buf.pv || p[0].buf.nLen != sizeof(BhCaps)) return BAD;
-        BhCaps caps = { 1U, 81U, 128U, 1U, SLICE, 0U, 8192U, 64U };
+        BhCaps caps = { 1U, 81U, 128U, workers, SLICE, 0U, 8192U, 64U };
         __builtin_memcpy(p[0].buf.pv, &caps, sizeof(caps));
         return 0;
     }
@@ -173,10 +305,17 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     if (sc == 0x03030100U) {
         if (!p[0].buf.pv || !p[0].buf.nLen || (p[0].buf.nLen % sizeof(Op)) != 0U) return BAD;
         U cnt = (U)(p[0].buf.nLen / sizeof(Op));
-        return exec_plan((const Op *)p[0].buf.pv, cnt,
+#if BH_WORKERS > 1
+        if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
+#endif
+        int rc = exec_plan((const Op *)p[0].buf.pv, cnt,
                          (const B *)p[1].buf.pv, (U)p[1].buf.nLen,
                          (const B *)p[2].buf.pv, (U)p[2].buf.nLen,
                          (B *)p[3].buf.pv, (U)p[3].buf.nLen);
+#if BH_WORKERS > 1
+        __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
+#endif
+        return rc;
     }
 
     /* Method 4: xor_smoke (2 in: hdr[4], src; 2 out: dst, receipt[5]) */

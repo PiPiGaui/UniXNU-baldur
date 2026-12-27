@@ -434,6 +434,14 @@ program(1.3)
     assert(parseMil(llmMil, {}, mv, err, true, "infer"));
     assert(mv.funcName == "infer");
 
+    std::vector<Mil> program;
+    assert(parseMilProgram(llmMil, wb, program, err));
+    assert(program.size() == 2 && program[0].funcName == "infer" && program[1].funcName == "prefill");
+    assert(program[0].inputNames == m.inputNames && program[1].outputNames == mp.outputNames);
+    supported(program[1]);
+    assert(!parseMilProgram(std::string(llmMil) + "!", wb, program, err));
+    assert(program.empty() && !err.empty());
+
     std::puts("PASS LUT4 + multi-func + state + expand/squeeze/tile/slice_mask/reduce_max");
 }
 

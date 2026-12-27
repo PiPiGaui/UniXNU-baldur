@@ -15,6 +15,12 @@ bool parseMil(std::string_view text, const B& weights,
               bool allowMissingWeights = false,
               std::string_view targetFunc = "");
 
+// Parse every procedure in declaration order, with per-function symbols
+// and one shared weight-file index. No partial program on failure.
+bool parseMilProgram(std::string_view text, const B& weights,
+                     std::vector<Mil>& functions, std::string& error,
+                     bool allowMissingWeights = false);
+
 bool parseMilFiles(const std::string& modelPath,
                    const std::string& weightPath,
                    Mil& out, std::string& error);

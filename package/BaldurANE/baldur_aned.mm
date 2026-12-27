@@ -292,15 +292,18 @@ struct HtpBackend {
 
 /* ---- Compiled MIL Model Store ---- */
 
+struct Procedure {
+    baldur::Mil mil;
+    baldur::BaldurHtpGraph graph;
+    std::vector<uint32_t> inputs, outputs; // indices into model-wide symbol tables
+};
+
 struct CompiledModel {
     uint64_t               programHandle = 0;
     uint64_t               intermediateHandle = 0;
     std::string            cacheKey;
-    baldur::Mil            mil;
-    baldur::BaldurHtpGraph graph;
-    bool                   htpSupported = false;
-    std::vector<uint32_t>  mappedInputs;
-    std::vector<uint32_t>  mappedOutputs;
+    std::vector<Procedure> procedures;
+    std::vector<std::string> inputSymbols, outputSymbols;
 };
 
 struct DaemonState {
@@ -327,7 +330,8 @@ struct ActiveReqCtx {
 
 thread_local ActiveReqCtx gActiveReq;
 
-bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out) {
+bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out,
+                        size_t offset = 0, bool allowOOL = false) {
     out.clear();
     if (!iosid) return false;
 
@@ -337,11 +341,12 @@ bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out
         kern_return_t kr = IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr);
         if (kr == KERN_SUCCESS) {
             const size_t allocSz = IOSurfaceGetAllocSize(surf);
-            const size_t n = (maxLen > 0 && maxLen <= allocSz) ? maxLen : allocSz;
+            const size_t available = offset < allocSz ? allocSz - offset : 0;
+            const size_t n = maxLen ? std::min(maxLen, available) : available;
             const void *base = IOSurfaceGetBaseAddress(surf);
             if (base && n > 0) {
                 out.resize(n);
-                memcpy(out.data(), base, n);
+                memcpy(out.data(), static_cast<const uint8_t *>(base) + offset, n);
             }
             IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
         }
@@ -364,14 +369,16 @@ bool readIOSurfaceBytes(uint32_t iosid, size_t maxLen, std::vector<uint8_t> &out
         }
         return false;
     }
-    const size_t want = (maxLen > 0 && maxLen <= totalSz) ? maxLen : static_cast<size_t>(totalSz);
+    if (offset >= totalSz) return false;
+    const size_t available = static_cast<size_t>(totalSz) - offset;
+    const size_t want = maxLen ? std::min(maxLen, available) : available;
     if (want == 0 || want > 1024ULL * 1024ULL * 1024ULL) return false;
     out.resize(want);
-    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB (avoids IOKit OOL MACH_RCV_TOO_LARGE) */
+    const size_t kSurfChunk = allowOOL ? 256U * 1024U : 4096U;
     size_t done = 0;
     while (done < want) {
         const size_t chunk = (want - done > kSurfChunk) ? kSurfChunk : (want - done);
-        uint64_t rIn[6] = { gActiveReq.reqId, gActiveReq.slotIdx, iosid, BAN_SURF_READ, done, chunk };
+        uint64_t rIn[6] = { gActiveReq.reqId, gActiveReq.slotIdx, iosid, BAN_SURF_READ, offset + done, chunk };
         uint64_t rTotal = 0;
         uint32_t rCnt = 1;
         size_t outSz = chunk;
@@ -757,7 +764,7 @@ static std::vector<size_t> computeStrides(const baldur::D &shape) {
 
 /* ---- Execute lowered BaldurHtpGraph on Hexagon HTP v81 (or exact fallback) ---- */
 
-bool executeCompiledModel(const CompiledModel &model,
+bool executeProcedure(const Procedure &model,
                           const std::vector<uint32_t> &inSurfaces,
                           const std::vector<uint32_t> &outSurfaces,
                           bool *outRanOnHtp = nullptr) {
@@ -859,6 +866,10 @@ bool executeCompiledModel(const CompiledModel &model,
         }
     }
 
+    /* E5RT passes the shared KV state to each layer. If every consumer
+     * takes a contiguous range of whole leading slices, read only those
+     * ranges when consumed. Keep a normal materialized input otherwise. */
+    std::vector<uint32_t> slicedInputs(g.tensors.size());
     for (size_t i = 0; i < g.inputs.size(); ++i) {
         const uint32_t tid = g.inputs[i];
         const auto &t = g.tensors[tid];
@@ -866,6 +877,26 @@ bool executeCompiledModel(const CompiledModel &model,
         baldur::D strides;
         const size_t span = stridedSpan(t, inSurfaces[i], strides);
         const size_t eb = baldur::baldur_mil_element_bytes(t.type);
+        if (t.type == baldur::F16 && strides.empty() && t.shape.size() > 1 &&
+            n >= (1U << 20) && std::find(g.outputs.begin(), g.outputs.end(), tid) == g.outputs.end()) {
+            bool sliceOnly = true;
+            const size_t rank = t.shape.size();
+            for (const auto &st : g.steps) {
+                if (std::find(st.x.begin(), st.x.end(), tid) == st.x.end()) continue;
+                if (st.code != baldur::SliceIndex || st.x[0] != tid || st.y.size() != 1 ||
+                    st.a.size() < 3 * rank || st.a[0] < 0) { sliceOnly = false; break; }
+                const auto &shape = g.tensors[st.y[0]].shape;
+                if (shape.size() != rank || st.a[0] + shape[0] > t.shape[0]) { sliceOnly = false; break; }
+                for (size_t d = 0; d < rank; ++d) {
+                    if (st.a[2 * rank + d] != 1 || (d && (shape[d] != t.shape[d] || st.a[d])))
+                        sliceOnly = false;
+                }
+            }
+            if (sliceOnly) {
+                slicedInputs[tid] = inSurfaces[i];
+                continue;
+            }
+        }
         std::vector<uint8_t> raw;
         if (!readIOSurfaceBytes(inSurfaces[i], span * eb, raw) || raw.size() < span * eb) {
             return false;
@@ -1377,6 +1408,15 @@ bool executeCompiledModel(const CompiledModel &model,
         } else if ((st.code == baldur::SliceIndex || st.code == baldur::SliceSize) && !st.x.empty()) {
             const auto &tx = g.tensors[st.x[0]];
             const auto &ty = g.tensors[yid];
+            if (uint32_t sid = slicedInputs[st.x[0]]) {
+                const size_t begin = static_cast<size_t>(st.a[0]) * (elemCount(tx) / tx.shape[0]);
+                std::vector<uint8_t> raw;
+                if (!readIOSurfaceBytes(sid, yn * 2, raw, begin * 2, true) || raw.size() != yn * 2)
+                    return false;
+                const auto *data = reinterpret_cast<const uint16_t *>(raw.data());
+                for (size_t k = 0; k < yn; ++k) vals[yid][k] = fp16ToFp32(data[k]);
+                continue;
+            }
             const auto &xv = ensureFloatConst(st.x[0]);
             const size_t rx = tx.shape.size();
             const bool hasSq = (st.code == baldur::SliceIndex && st.a.size() == rx * 4U);
@@ -1586,66 +1626,75 @@ NSDictionary *makeLiveTensorDesc(const baldur::Tensor &t, NSString *symName) {
     };
 }
 
+bool executeCompiledModel(const CompiledModel &model, uint32_t index,
+                          const std::vector<uint32_t> &inputs,
+                          const std::vector<uint32_t> &outputs, bool *ran) {
+    if (index >= model.procedures.size()) return false;
+    const auto &p = model.procedures[index];
+    auto select = [](const auto &all, const auto &indices) {
+        std::vector<uint32_t> selected;
+        const bool local = all.size() == indices.size() &&
+                           std::find(all.begin(), all.end(), 0U) == all.end();
+        for (size_t i = 0; i < indices.size(); ++i) {
+            size_t j = local ? i : indices[i];
+            if (j >= all.size() || !all[j]) return std::vector<uint32_t>{};
+            selected.push_back(all[j]);
+        }
+        return selected;
+    };
+    if (gVerbose && model.procedures.size() > 1)
+        fprintf(stderr, "baldur-aned: procedure=%u %s inputs=%zu outputs=%zu\n",
+                index, p.mil.funcName.c_str(), p.inputs.size(), p.outputs.size());
+    return executeProcedure(p, select(inputs, p.inputs), select(outputs, p.outputs), ran);
+}
+
 uint64_t writeCompiledModelAttributes(const CompiledModel &cm, uint32_t attrSid, uint64_t fallbackLen) {
     if (!attrSid) return fallbackLen;
 
-    NSString *procName = cm.mil.funcName.empty()
-        ? @"main"
-        : ([NSString stringWithUTF8String:cm.mil.funcName.c_str()] ?: @"main");
-
     NSMutableArray *inSyms = [NSMutableArray array];
-    NSMutableArray *inIdx  = [NSMutableArray array];
-    NSMutableArray *inAlign = [NSMutableArray array];
-    NSMutableArray *liveIn = [NSMutableArray array];
-    for (size_t i = 0; i < cm.graph.inputs.size(); ++i) {
-        NSString *sym = (i < cm.mil.inputNames.size() && !cm.mil.inputNames[i].empty())
-            ? ([NSString stringWithUTF8String:cm.mil.inputNames[i].c_str()] ?: [NSString stringWithFormat:@"in%zu", i])
-            : [NSString stringWithFormat:@"in%zu", i];
-        [inSyms addObject:sym];
-        [inIdx addObject:@(i)];
-        [inAlign addObject:@(0)];
-        [liveIn addObject:makeLiveTensorDesc(cm.graph.tensors[cm.graph.inputs[i]], sym)];
-    }
-
     NSMutableArray *outSyms = [NSMutableArray array];
-    NSMutableArray *outIdx  = [NSMutableArray array];
+    NSMutableArray *inAlign = [NSMutableArray array];
     NSMutableArray *outAlign = [NSMutableArray array];
-    NSMutableArray *liveOut = [NSMutableArray array];
-    for (size_t i = 0; i < cm.graph.outputs.size(); ++i) {
-        NSString *raw = (i < cm.mil.outputNames.size() && !cm.mil.outputNames[i].empty())
-            ? ([NSString stringWithUTF8String:cm.mil.outputNames[i].c_str()] ?: [NSString stringWithFormat:@"out%zu", i])
-            : [NSString stringWithFormat:@"out%zu", i];
-        NSString *sym = [raw hasSuffix:@"@output"] ? raw : [raw stringByAppendingString:@"@output"];
-        [outSyms addObject:sym];
-        [outIdx addObject:@(i)];
-        [outAlign addObject:@(0)];
-        [liveOut addObject:makeLiveTensorDesc(cm.graph.tensors[cm.graph.outputs[i]], sym)];
+    NSMutableArray *procs = [NSMutableArray array];
+    NSMutableArray *networks = [NSMutableArray array];
+    NSMutableDictionary *ids = [NSMutableDictionary dictionary];
+    for (const auto &s : cm.inputSymbols) {
+        [inSyms addObject:[NSString stringWithUTF8String:s.c_str()]];
+        [inAlign addObject:@0];
     }
-
+    for (const auto &s : cm.outputSymbols) {
+        [outSyms addObject:[NSString stringWithUTF8String:s.c_str()]];
+        [outAlign addObject:@0];
+    }
+    for (size_t i = 0; i < cm.procedures.size(); ++i) {
+        const auto &p = cm.procedures[i];
+        NSString *name = [NSString stringWithUTF8String:p.mil.funcName.c_str()];
+        NSMutableArray *ins = [NSMutableArray array], *outs = [NSMutableArray array];
+        NSMutableArray *liveIn = [NSMutableArray array], *liveOut = [NSMutableArray array];
+        for (size_t j = 0; j < p.inputs.size(); ++j) {
+            [ins addObject:@(p.inputs[j])];
+            [liveIn addObject:makeLiveTensorDesc(p.graph.tensors[p.graph.inputs[j]], inSyms[p.inputs[j]])];
+        }
+        for (size_t j = 0; j < p.outputs.size(); ++j) {
+            [outs addObject:@(p.outputs[j])];
+            [liveOut addObject:makeLiveTensorDesc(p.graph.tensors[p.graph.outputs[j]], outSyms[p.outputs[j]])];
+        }
+        ids[name] = @(i);
+        [procs addObject:@{@"ANEFModelInputSymbolIndexArray": ins,
+                           @"ANEFModelOutputSymbolIndexArray": outs,
+                           @"ANEFModelProcedureID": @(i)}];
+        [networks addObject:@{@"LiveInputList": liveIn, @"LiveOutputList": liveOut, @"Name": name}];
+    }
     NSDictionary *attrs = @{
         @"ANEFModelDescription": @{
             @"ANEFModelInput16KAlignmentArray": inAlign,
             @"ANEFModelOutput16KAlignmentArray": outAlign,
-            @"ANEFModelProcedures": @[
-                @{
-                    @"ANEFModelInputSymbolIndexArray": inIdx,
-                    @"ANEFModelOutputSymbolIndexArray": outIdx,
-                    @"ANEFModelProcedureID": @(0),
-                }
-            ],
+            @"ANEFModelProcedures": procs,
             @"kANEFModelInputSymbolsArrayKey": inSyms,
             @"kANEFModelOutputSymbolsArrayKey": outSyms,
-            @"kANEFModelProcedureNameToIDMapKey": @{
-                procName: @(0),
-            },
+            @"kANEFModelProcedureNameToIDMapKey": ids,
         },
-        @"NetworkStatusList": @[
-            @{
-                @"LiveInputList": liveIn,
-                @"LiveOutputList": liveOut,
-                @"Name": procName,
-            }
-        ],
+        @"NetworkStatusList": networks
     };
 
     NSError *jerr = nil;
@@ -1653,8 +1702,8 @@ uint64_t writeCompiledModelAttributes(const CompiledModel &cm, uint32_t attrSid,
     if (!json || json.length == 0) return fallbackLen;
     if (writeIOSurfaceBytes(attrSid, json.bytes, json.length)) {
         if (gVerbose) {
-            fprintf(stderr, "baldur-aned:   wrote modelAttributes JSON (%lu B) to ioSID=%u (proc=%s)\n",
-                    static_cast<unsigned long>(json.length), attrSid, procName.UTF8String);
+            fprintf(stderr, "baldur-aned:   wrote modelAttributes JSON (%lu B) to ioSID=%u (procedures=%zu)\n",
+                    static_cast<unsigned long>(json.length), attrSid, cm.procedures.size());
             fflush(stderr);
         }
         return static_cast<uint64_t>(json.length);
@@ -1872,7 +1921,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
             return makeErrorDict(2);
         }
         bool ranOnHtp = false;
-        if (executeCompiledModel(it->second, inIds, outIds, &ranOnHtp)) {
+        if (executeCompiledModel(it->second, [req[@"procedureIndex"] unsignedIntValue], inIds, outIds, &ranOnHtp)) {
             gState.evalOk++;
             fprintf(stderr, "baldur-aned: EVALUATE(0x10) OK! handle=0x%llx in=%zu out=%zu htp_live=%d ran_on_htp=%d\n",
                     static_cast<unsigned long long>(it->first), inIds.size(), outIds.size(),
@@ -1911,7 +1960,8 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         }
         CompiledModel cm;
         std::string parseErr;
-        if (!baldur::parseMil(milText, weightBytes, cm.mil, parseErr)) {
+        std::vector<baldur::Mil> functions;
+        if (!baldur::parseMilProgram(milText, weightBytes, functions, parseErr)) {
             fprintf(stderr, "baldur-aned: parseMil failed: %s\n", parseErr.c_str());
             fflush(stderr);
             std::lock_guard<std::mutex> lk(gState.mu);
@@ -1919,17 +1969,38 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
             return makeErrorDict(4);
         }
         const baldur::Caps caps = makeBaldurHtpCaps();
-        baldur::Report issues;
-        if (!baldur::baldur_mil_lower(cm.mil, caps, cm.graph, issues)) {
-            fprintf(stderr, "baldur-aned: MIL lowering fallback (%zu issues, first: %s %s)\n",
-                    issues.size(),
-                    issues.empty() ? "" : issues[0].op.c_str(),
-                    issues.empty() ? "" : issues[0].reason.c_str());
-            fflush(stderr);
-            std::lock_guard<std::mutex> lk(gState.mu);
-            gState.compiledFallback++;
-            return makeErrorDict(5);
+        std::vector<uint8_t>().swap(weightBytes);
+        size_t nSteps = 0;
+        auto symbol = [](std::vector<std::string> &table, std::string name) -> uint32_t {
+            auto it = std::find(table.begin(), table.end(), name);
+            if (it != table.end()) return static_cast<uint32_t>(it - table.begin());
+            table.push_back(std::move(name));
+            return static_cast<uint32_t>(table.size() - 1);
+        };
+        cm.procedures.reserve(functions.size());
+        for (auto &mil : functions) {
+            auto &p = cm.procedures.emplace_back();
+            baldur::Report issues;
+            if (!baldur::baldur_mil_lower(mil, caps, p.graph, issues)) {
+                fprintf(stderr, "baldur-aned: MIL lowering fallback %s (%zu issues, first: %s %s)\n",
+                        mil.funcName.c_str(), issues.size(),
+                        issues.empty() ? "" : issues[0].op.c_str(),
+                        issues.empty() ? "" : issues[0].reason.c_str());
+                std::lock_guard<std::mutex> lk(gState.mu);
+                gState.compiledFallback++;
+                return makeErrorDict(5);
+            }
+            nSteps += p.graph.steps.size();
+            if (mil.inputNames.size() != p.graph.inputs.size() ||
+                mil.outputNames.size() != p.graph.outputs.size()) return makeErrorDict(5);
+            for (const auto &name : mil.inputNames)
+                p.inputs.push_back(symbol(cm.inputSymbols, name));
+            for (const auto &name : mil.outputNames)
+                p.outputs.push_back(symbol(cm.outputSymbols, name.ends_with("@output") ? name : name + "@output"));
+            p.mil.funcName = std::move(mil.funcName);
+            mil = {}; // the lowered graph owns this procedure's constants
         }
+        if (cm.procedures.empty()) return makeErrorDict(5);
 
         std::lock_guard<std::mutex> lk(gState.mu);
         uint64_t ph = 0ULL;
@@ -1941,15 +2012,8 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         cm.programHandle = ph;
         cm.intermediateHandle = ph | 0x80000000ULL;
         cm.cacheKey = uuidStr;
-        cm.htpSupported = true;
-        /* Drop duplicate raw MIL tensor payloads now that cm.graph owns the lowered constants */
-        cm.mil.tensors.clear();
-        cm.mil.tensors.shrink_to_fit();
-        cm.mil.nodes.clear();
-        cm.mil.nodes.shrink_to_fit();
-        const size_t nSteps = cm.graph.steps.size();
-        const size_t nIn    = cm.graph.inputs.size();
-        const size_t nOut   = cm.graph.outputs.size();
+        const size_t nIn = cm.inputSymbols.size();
+        const size_t nOut = cm.outputSymbols.size();
         const uint64_t outAttrLen = writeCompiledModelAttributes(cm, attrSid, inAttrLen);
         if (gState.models.size() >= 256U && gState.models.find(ph) == gState.models.end()) {
             uint64_t oldestPh = UINT64_MAX;
@@ -2262,6 +2326,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
          *   +0x038 uint32_t qos
          *   +0x03c uint32_t inputArrayCount
          *   +0x044 uint32_t outputArrayCount
+         *   +0x050 uint32_t procedureIndex
          *   +0x060 uint32_t inputArray[64]   (IOSurfaceIDs)
          *   +0x260 uint32_t outputArray[64]  (IOSurfaceIDs)
          * Reply is a 48-byte (0x30) struct:
@@ -2275,6 +2340,8 @@ kern_return_t dispatchSlot(uint64_t clientID,
             uint64_t ph = 0ULL;
             uint32_t inCnt = 0U, outCnt = 0U;
             memcpy(&ph, slot.input + 0x000U, sizeof(ph));
+            uint32_t procedureIndex = 0U;
+            memcpy(&procedureIndex, slot.input + 0x050U, sizeof(procedureIndex));
             memcpy(&inCnt, slot.input + 0x03cU, sizeof(inCnt));
             memcpy(&outCnt, slot.input + 0x044U, sizeof(outCnt));
             if (inCnt > 64U) inCnt = 64U;
@@ -2340,7 +2407,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 std::lock_guard<std::mutex> lk(gState.mu);
                 auto it = gState.models.find(ph);
                 if (it != gState.models.end()) {
-                    ok = executeCompiledModel(it->second, inIds, outIds, &ranOnHtp);
+                    ok = executeCompiledModel(it->second, procedureIndex, inIds, outIds, &ranOnHtp);
                 }
                 if (ok) gState.evalOk++;
                 else gState.evalErr++;
