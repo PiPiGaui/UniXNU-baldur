@@ -96,8 +96,11 @@ static const struct baldur_disp_cbcr_spec baldur_disp_standby_cbcrs[BALDUR_DISP_
 #define BALDUR_DSI_V210_CLK_CTRL          0x11CU
 #define BALDUR_DSI_V210_CLK_STATUS        0x120U
 #define BALDUR_DSI_V210_TPG_CTRL          0x15CU
+#define BALDUR_DSI_V210_TPG_DMA_DATA      0x17CU
+#define BALDUR_DSI_TPG_SHORT_FIFO         ((3U << 16) | 6U)
 #define BALDUR_DSI_V210_DMA_FIFO_RESET    0x1ECU
-#define BALDUR_DSI_CLK_FORCE_ON           0x00200BFFU
+#define BALDUR_DSI_V210_CMD_CFG           0x390U
+#define BALDUR_DSI_CLK_FORCE_ON           0x00200B3FU
 #define BALDUR_DSI_FIFO_ERRORS_W1C        0xCCCC0480U
 #define BALDUR_DSI_WAKE_STATUS_BAD        ((1U << 31) | (1U << 13))
 
