@@ -21,3 +21,10 @@ clang++ -std=c++20 -arch arm64 -O2 -fobjc-arc -Wall -Wextra \
 
 codesign -f -s - --pagesize 16384 "$OUT_DIR/baldur-aned"
 echo "Built $OUT_DIR/baldur-aned"
+
+clang++ -std=c++20 -arch arm64 -O2 -fobjc-arc -Wall -Wextra \
+    "$ANE_DIR/BaldurANESession.mm" "$ANE_DIR/baldur_ane_compare.mm" \
+    -framework Foundation -framework CoreML -framework IOKit -framework IOSurface \
+    -o "$OUT_DIR/baldur-ane-compare"
+codesign -f -s - --pagesize 16384 "$OUT_DIR/baldur-ane-compare"
+echo "Built $OUT_DIR/baldur-ane-compare"

@@ -35,6 +35,7 @@
 #include "BaldurMilLowering.h"
 #include "BaldurMilParser.h"
 #include "BaldurVirtAne.h"
+#include "BaldurANESession.h"
 #include "../BaldurHTP/bh.h"
 
 namespace {
@@ -93,6 +94,8 @@ struct HtpBackend {
     struct Resident {
         const baldur::Tensor *tensor = nullptr;
         void *ptr = nullptr;
+        size_t width = 0;
+        bool compact = false;
     };
     Resident resident[8] = {};
 
@@ -189,18 +192,40 @@ struct HtpBackend {
         finishBurst();
         for (auto &slot : resident) {
             if (slot.ptr) rpcFree(slot.ptr);
+            if (slot.compact) free(slot.ptr);
             slot = {};
         }
     }
 
-    void *mapConstant(const baldur::Tensor &t, size_t bytes) {
+    void *mapConstant(const baldur::Tensor &t, size_t n, size_t k, bool &compact) {
+        const size_t bytes=n*k*2;
         if (!importInput || !rpcFree || bytes < (8U << 20) || bytes > (96U << 20) || t.data.size() != bytes)
             return nullptr;
         for (auto &slot : resident) {
-            if (slot.tensor == &t) return slot.ptr;
+            if (slot.tensor == &t) {
+                if (slot.width != k) return nullptr;
+                compact=slot.compact;
+                return slot.ptr;
+            }
             if (slot.tensor) continue;
             slot.tensor = &t;
+            slot.width = k;
             const auto *src = t.data.data();
+            const size_t reduced = bytes/4*3;
+            if ((features & BH_FEATURE_MM12) && !(n%4) && !(k%64) && !(reduced%16384)) {
+                void *buf=nullptr;
+                if (!posix_memalign(&buf,16384,reduced)) {
+                    if (bh_pack12(static_cast<uint8_t *>(buf),
+                                  reinterpret_cast<const uint16_t *>(src),n,k) &&
+                        !importInput(buf,reduced)) {
+                        compact=slot.compact=true;
+                        slot.ptr=buf;
+                        fprintf(stderr,"baldur-aned: resident MM12 %zu x %zu bytes=%zu\n",n,k,reduced);
+                        return buf;
+                    }
+                    free(buf);
+                }
+            }
             int rc = importInput(src, bytes);
             if (!rc) slot.ptr = const_cast<uint8_t *>(src);
             if (gVerbose) fprintf(stderr, "baldur-aned: import fp16 bytes=%zu page_offset=%zu rc=%d\n",
@@ -443,6 +468,7 @@ struct ActiveReqCtx {
     uint64_t     reqId = 0;
     uint64_t     slotIdx = 0;
     BanPayload  *packet = nullptr;
+    const BanSessionEval *session = nullptr;
 };
 
 thread_local ActiveReqCtx gActiveReq;
@@ -766,12 +792,14 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         ls[0] == static_cast<int64_t>(N / 8) && ls[ls.size() - 2] == 16 && ls.back() == 1 &&
         std::all_of(ls.begin() + 1, ls.end() - 2, [](auto d) { return d == 1; }) &&
         lut.indices.size() >= N * K / 2 && lut.lut.size() >= N * 4;
-    const size_t rowBytes = packed ? K / 2 + 4 : K * 2;
+    size_t rowBytes = packed ? K / 2 + 4 : K * 2;
     const size_t maxRows = (48U * 1024U * 1024U) / rowBytes;
     size_t tileN = std::min<size_t>(N, packed ? (maxRows & ~size_t(7)) : maxRows);
     void *mapped = nullptr;
+    bool compact = false;
     if (M == 1 && N <= 32768 && transB && tw.type == baldur::F16 && !tw.lut.valid() && !(N * rowBytes % 128))
-        mapped = gState.htp.mapConstant(tw, N * rowBytes);
+        mapped = gState.htp.mapConstant(tw, N, K, compact);
+    if (compact) rowBytes=K*3/2;
     if (mapped) tileN = N;
     if (tileN == 0) tileN = 1;
 
@@ -844,7 +872,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         }
 
         Op op = {};
-        op.op = packed ? ::LUT4 : ::MM;
+        op.op = packed ? ::LUT4 : compact ? ::MM12 : ::MM;
         op.m = static_cast<uint32_t>(M);
         op.n = static_cast<uint32_t>(curN);
         op.k = static_cast<uint32_t>(K);
@@ -988,6 +1016,8 @@ bool executeProcedure(const Procedure &model,
             BhSparse hdr;
             memcpy(&hdr,model.sparse.data(),sizeof(hdr));
             const size_t nx=BH_LINE*hdr.k, ny=BH_LINE*hdr.n[hdr.layers-1];
+            if (auto *s=gActiveReq.session; s && (s->inputBytes!=nx || s->outputBytes!=ny))
+                return false;
             model.input.resize(nx);
             auto transfer=[&](uint32_t sid, uint32_t op, void *ptr, size_t bytes) {
                 uint64_t args[6]={gActiveReq.reqId,gActiveReq.slotIdx,sid,op,0,bytes}, total=0;
@@ -1002,6 +1032,7 @@ bool executeProcedure(const Procedure &model,
             auto *packet=gActiveReq.packet;
             const bool direct=packet && packet->inputSid==inSurfaces[0] &&
                 packet->inputSize>=nx && ny<=BAN_PAYLOAD_CAP;
+            if (gActiveReq.session && !direct) return false;
             if (direct || transfer(inSurfaces[0],BAN_SURF_READ,model.input.data(),nx)) {
                 uint64_t begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 const void *result=backend.runSparse(model.sparse,direct?packet->input:model.input.data(),nx,ny);
@@ -1023,6 +1054,7 @@ bool executeProcedure(const Procedure &model,
         }
     }
     backend.finishBurst();
+    if (gActiveReq.session) return false;
 
     /* Decode inputs and small constants into FP32 tensor table; keep large FP16/LUT4
      * weight matrices compact and stream directly into zero-copy HTP DMA buffers! */
@@ -2840,12 +2872,24 @@ kern_return_t dispatchSlot(uint64_t clientID,
 
             bool ok = false;
             bool ranOnHtp = false;
+            BanSessionEval request;
+            if (inLen==sizeof(request)) {
+                memcpy(&request,slot.input,sizeof(request));
+                if (request.tag==BAN_SESSION_TAG) gActiveReq.session=&request;
+            }
+            static const uint32_t generation=arc4random()|1U;
+            const bool session=gActiveReq.session!=nullptr;
             {
                 std::lock_guard<std::mutex> lk(gState.mu);
                 auto it = gState.models.find(ph);
-                if (it != gState.models.end()) {
+                if (it != gState.models.end() && (!session ||
+                    (it->second.procedures.size()==1 && !procedureIndex &&
+                     inIds.size()==1 && outIds.size()==1 &&
+                     (!request.generation || request.generation==generation)))) {
                     ok = executeCompiledModel(it->second, procedureIndex, inIds, outIds, &ranOnHtp);
                 }
+                gActiveReq.session=nullptr;
+                if (session && !ranOnHtp) ok=false;
                 if (ok) gState.evalOk++;
                 else gState.evalErr++;
             }
@@ -2870,6 +2914,10 @@ kern_return_t dispatchSlot(uint64_t clientID,
                 uint64_t perfStatsMask;
             } rep = { ok ? 1ULL : 0ULL, ok ? 0ULL : 3ULL, 0ULL, 100ULL, 0ULL, 0ULL };
             static_assert(sizeof(rep) == 48U, "sel 0x13 reply ABI");
+            if (session && ok) {
+                rep.perfStatsLength=BAN_SESSION_TAG;
+                rep.perfStatsMask=generation;
+            }
             if (sizeof(rep) > *outLen) return kIOReturnNoSpace;
             memcpy(slot.output, &rep, sizeof(rep));
             *outLen = sizeof(rep);

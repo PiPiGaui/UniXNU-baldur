@@ -37,10 +37,43 @@ enum {
     LN, RMS, SM,
     SILU, GELU, RELU,
     ADD, MUL,
-    ATTN, CAUSAL, LUT4, FUSED_MM
+    ATTN, CAUSAL, LUT4, FUSED_MM, MM12
 };
 
-enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U };
+enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U,
+       BH_FEATURE_MM12 = 8U };
+
+/* Lossless subset of binary16. Scale by eight in the exponent, including
+ * subnormals. Require one free exponent bit and three zero fraction bits.
+ * Each group contains two byte vectors and one shared nibble vector. */
+static inline U bh_scaled(U h)
+{
+    U m = h & 0x7fff;
+    U v = m >= 1024 ? m+3072 : m >= 512 ? 2*m+2048 :
+          m >= 256 ? 4*m+1024 : 8*m;
+    return v | (h & 0x8000);
+}
+
+static inline int bh_pack12(B *out, const uint16_t *w, U n, U k)
+{
+    if (!n || n%4 || !k || k%64) return 0;
+    U invalid=0;
+    for (U row=0; row<n; row+=4) {
+        for (U col=0; col<k; col+=64, out+=384) {
+            for (U j=0; j<128; ++j) {
+                const uint16_t *p=w+(row+j/64)*k+col+j%64;
+                U a=bh_scaled(*p), b=bh_scaled(p[2*k]);
+                invalid |= (a | b) & 0x4007;
+                invalid |= (*p & 0x7fff) >= 0x3400 || (p[2*k] & 0x7fff) >= 0x3400;
+                out[j]=(B)((a>>7 & 127) | (a>>8 & 128));
+                out[128+j]=(B)((b>>7 & 127) | (b>>8 & 128));
+                out[256+j]=(B)((a<<1 & 240) | (b>>3 & 15));
+            }
+        }
+        if (invalid) return 0;
+    }
+    return 1;
+}
 
 /* A sparse linear chain shares one vector of 64 batch elements per
  * channel. Keep the schedule and packed constants in a single buffer. */
