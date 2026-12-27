@@ -14,8 +14,12 @@ enum {
     LN, RMS, SM,
     SILU, GELU, RELU,
     ADD, MUL,
-    ATTN, CAUSAL
+    ATTN, CAUSAL, LUT4, FUSED_MM
 };
+
+enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U };
+/* FUSED_MM uses d.r for post-ops. N FP16 biases follow the matrix. */
+enum { BH_BIAS = 1U, BH_RELU = 2U };
 
 enum {
     BAD=14,

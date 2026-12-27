@@ -67,6 +67,67 @@ static inline V load128(const void *p)
 }
 #endif
 
+#ifdef __HVX__
+static inline void madd(V a, V b, V *x, V *y)
+{
+    HVX_VectorPair p=Q6_Wqf32_vmpy_VhfVhf(a,b);
+    *x=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(p),*x));
+    *y=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(p),*y));
+}
+
+static inline float reduce_fp32(V x,V y)
+{
+    x=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(x,y));
+    for(int r=64;r>=4;r>>=1)
+        x=Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_VsfVsf(x,Q6_V_vror_VR(x,r)));
+    float s;
+    cp(&s,&x,4);
+    return s;
+}
+
+/* vlut16 takes even and odd bytes to separate registers. Undo that
+ * split so reduction follows the same FP32 lane order as dense MM. */
+static inline void lut128(V ids,V table,const H *a,V *x,V *y)
+{
+    HVX_VectorPair h=Q6_Wh_vlut16_VbVhI(ids,table,0);
+    HVX_VectorPair v=Q6_W_vshuff_VVR(Q6_V_hi_W(h),Q6_V_lo_W(h),-2);
+    madd(load128(a),Q6_V_lo_W(v),x,y);
+    madd(load128(a+64),Q6_V_hi_W(v),x,y);
+}
+#endif
+
+/* One 16-entry FP16 palette per eight rows. Packed indices, low
+ * nibble first, followed by the palettes in increasing group order. */
+static void lut_tile(const H *a,const B *idx,const H *tab,U k,H *y)
+{
+#ifdef __HVX__
+    V entries=Q6_V_vzero();
+    cp(&entries,tab,32);
+    V table=Q6_V_lo_W(Q6_Wuw_vunpack_Vuh(entries));
+    V mask=Q6_V_vsplat_R(0x0f0f0f0f);
+    for(U r=0;r<8;r++,idx+=k/2) {
+        V x=Q6_V_vzero(),h=x;
+        for(U i=0;i<k;i+=256) {
+            V codes=load128(idx+i/2);
+            V lo=Q6_V_vand_VV(codes,mask);
+            V hi=Q6_V_vand_VV(Q6_Vuh_vlsr_VuhR(codes,4),mask);
+            HVX_VectorPair ids=Q6_W_vshuff_VVR(hi,lo,-1);
+            lut128(Q6_V_lo_W(ids),table,a+i,&x,&h);
+            lut128(Q6_V_hi_W(ids),table,a+i+128,&x,&h);
+        }
+        y[r]=reduce_fp32(x,h);
+    }
+#else
+    for(U r=0;r<8;r++,idx+=k/2) {
+        float sum=0;
+        for(U i=0;i<k;++i)
+            sum+=(float)a[i]*(float)tab[(idx[i/2]>>((i&1)*4))&15];
+        y[r]=sum;
+    }
+#endif
+}
+
 static float dot(const H *a,const H *b,U k)
 {
     U i=0;
@@ -77,29 +138,9 @@ static float dot(const H *a,const H *b,U k)
         V x=Q6_V_vzero();
         V y=x;
 
-        for(;i+64<=k;i+=64) {
-            HVX_VectorPair p=
-                Q6_Wqf32_vmpy_VhfVhf(
-                    load128(a+i),load128(b+i));
-
-            x=Q6_Vsf_equals_Vqf32(
-                Q6_Vqf32_vadd_Vqf32Vsf(
-                    Q6_V_lo_W(p),x));
-
-            y=Q6_Vsf_equals_Vqf32(
-                Q6_Vqf32_vadd_Vqf32Vsf(
-                    Q6_V_hi_W(p),y));
-        }
-
-        x=Q6_Vsf_equals_Vqf32(
-            Q6_Vqf32_vadd_VsfVsf(x,y));
-
-        for(int r=64;r>=4;r>>=1)
-            x=Q6_Vsf_equals_Vqf32(
-                Q6_Vqf32_vadd_VsfVsf(
-                    x,Q6_V_vror_VR(x,r)));
-
-        cp(&s,&x,4);
+        for(;i+64<=k;i+=64)
+            madd(load128(a+i),load128(b+i),&x,&y);
+        s=reduce_fp32(x,y);
     }
 #endif
 
@@ -197,7 +238,7 @@ int shape(Op d,Shape *z)
 {
     U o=d.op,m=d.m,n=d.n,k=d.k;
 
-    if(!o||o>CAUSAL) return UNSUP;
+    if(!o||o>FUSED_MM) return UNSUP;
 
     if(!k||k>8192||!m||m>65536||
        !n||n>65536||!__builtin_isfinite(d.a))
@@ -206,7 +247,20 @@ int shape(Op d,Shape *z)
     L a=2ull*m*k,b=0,c=a;
     *z=(Shape){0};
 
-    if(o<=I8) {
+    if(o==FUSED_MM) {
+        if(d.r & ~(BH_BIAS|BH_RELU)) return BAD;
+        z->dx=z->dw=2*k;
+        b=2ull*n*(k+!!(d.r&BH_BIAS));
+        c=2ull*m*n;
+    }
+    else if(o==LUT4) {
+        if(n%8 || k%256) return BAD;
+        z->dx=2*k;
+        z->dw=k/2;
+        b=(L)n*z->dw+4ull*n;
+        c=2ull*m*n;
+    }
+    else if(o<=I8) {
         if(o>=Q4 && k%32) return BAD;
 
         z->dx=o<=MM32?2*k:o==I8?k:k/32*34;
@@ -489,6 +543,19 @@ static int finish(Desc *q)
 #endif
 }
 
+static inline void store_mm(Op d,const H *w,B *dst,U i,U c,float f)
+{
+    if(d.op==MM32) {
+        ((float*)dst)[i*d.n+c]=f;
+        return;
+    }
+    if(d.op==FUSED_MM) {
+        if(d.r & BH_BIAS) f+=(float)w[d.n*d.k+c];
+        if((d.r & BH_RELU) && f<0) f=0;
+    }
+    ((H*)dst)[i*d.n+c]=f;
+}
+
 int run(Job j,U id,U nt,B *v)
 {
     Op d=j.d;
@@ -498,6 +565,53 @@ int run(Job j,U id,U nt,B *v)
     const H *w=(const H*)j.w;
     H *y=(H*)j.y;
 
+    if(d.op==LUT4) {
+        const H *pal=(const H *)(j.w+d.n*z.dw);
+        for(U c=8*id;c<d.n;c+=8*nt)
+            for(U i=0;i<d.m;i++)
+                lut_tile(x+i*d.k,j.w+c*z.dw,pal+2*c,d.k,y+i*d.n+c);
+        return 0;
+    }
+    /* RPC weights are already mapped. Do not bounce each row through
+     * scratch in system memory when there is no VTCM DMA transfer. */
+    if(d.op==FUSED_MM
+#if defined(__HVX__) && !defined(BH_DMA)
+        || d.op<=MM32
+#endif
+    ) {
+        for(U c=8*id;c<d.n;c+=8*nt) {
+#ifdef __HVX__
+            U next=c+8*nt;
+            if(next<d.n && z.dw>=128)
+                Q6_l2fetch_AP((void*)(j.w+next*z.dw),
+                    (128ull<<32)|(128ull<<16)|(mn(8,d.n-next)*z.dw/128));
+#endif
+            for(U i=0;i<d.m;i++) {
+                U t=c, end=mn(c+8,d.n);
+#ifdef __HVX__
+                /* Share one input vector across four output channels. */
+                if(!(d.k%64)) for(;t+4<=end;t+=4) {
+                    V a0=Q6_V_vzero(),b0=a0,a1=a0,b1=a0,a2=a0,b2=a0,a3=a0,b3=a0;
+                    const H *p=w+t*d.k;
+                    for(U k=0;k<d.k;k+=64) {
+                        V u=load128(x+i*d.k+k);
+                        madd(u,load128(p+k),&a0,&b0);
+                        madd(u,load128(p+d.k+k),&a1,&b1);
+                        madd(u,load128(p+2*d.k+k),&a2,&b2);
+                        madd(u,load128(p+3*d.k+k),&a3,&b3);
+                    }
+                    store_mm(d,w,j.y,i,t+0,reduce_fp32(a0,b0));
+                    store_mm(d,w,j.y,i,t+1,reduce_fp32(a1,b1));
+                    store_mm(d,w,j.y,i,t+2,reduce_fp32(a2,b2));
+                    store_mm(d,w,j.y,i,t+3,reduce_fp32(a3,b3));
+                }
+#endif
+                for(;t<end;t++)
+                    store_mm(d,w,j.y,i,t,dot(x+i*d.k,w+t*d.k,d.k));
+            }
+        }
+        return 0;
+    }
     if(d.op<=I8) {
         U step=8*nt;
         U c=8*id;

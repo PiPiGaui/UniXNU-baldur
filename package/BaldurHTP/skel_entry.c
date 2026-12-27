@@ -202,7 +202,7 @@ static int run_partitioned(const Job *job)
     U count = 1;
 #if BH_WORKERS > 1
     const Op *d = &job->d;
-    U tiles = d->op <= I8 ? (d->n + 7U) / 8U :
+    U tiles = (d->op <= I8 || d->op == LUT4 || d->op == FUSED_MM) ? (d->n + 7U) / 8U :
         d->op <= AVGP ? job->z.oh * job->z.ow :
         d->op >= ATTN ? (d->m + 15U) / 16U : d->m;
     count = tiles < workers ? tiles : workers;
@@ -298,6 +298,13 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
         if (!p[0].buf.pv || p[0].buf.nLen != sizeof(BhCaps)) return BAD;
         BhCaps caps = { 1U, 81U, 128U, workers, SLICE, 0U, 8192U, 64U };
         __builtin_memcpy(p[0].buf.pv, &caps, sizeof(caps));
+        return 0;
+    }
+
+    /* Method 5: optional features, preserving the 32-byte v1 caps. */
+    if (sc == 0x05000100U) {
+        if (!p[0].buf.pv || p[0].buf.nLen != sizeof(U)) return BAD;
+        *(U *)p[0].buf.pv = BH_FEATURE_LUT4 | BH_FEATURE_FUSED_MM;
         return 0;
     }
 
