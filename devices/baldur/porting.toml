@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) VM16K with the R175m kernel, v81 eight-worker skel, 750 us sparse listener, five-second idle release, automatic scheduler, automatic MEMLAT, scratch depth 4, scratch remapping on, internal 165 Hz and standby mode 3.",
   "R175l (records/2026-12-27-r175l.md) R175l VM16K, stock MLModel, unchanged R175j daemon and R175i skel, five-second idle release, baldur_ane_scratch_depth=4 and internal mode 3.",
   "R175j (records/2026-12-27-r175j.md) R175j VM16K with daemon 2fc263ea and skel c1d838df uses the v3 mapping with an optional hot mailbox. The installed service releases HTP after five seconds.",
   "R175i (records/2026-12-27-r175i.md) Y700 uses the unchanged R175h VM16K kernel, daemon 66c47c8b, v81 skel c1d838df, libcdsprpc 1e82439c and five-second release. The optional session adapter works with the compiled CoreML model.",
@@ -191,6 +192,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) After successful native mapping destruction, at most eight private auxiliary backings can be remapped and cleared for the originating task, thread and connection. The extended run logged 32928 remaps, 32932 deliveries and zero preparation failures.",
   "R175l (records/2026-12-27-r175l.md) A task, thread and IOSurface connection may prepare up to four fresh named allocations of at most 4096 B, each delivered once. Observed 66756 deliveries out of 66822 advance allocations during the short runs and comparison groups.",
   "R175j (records/2026-12-27-r175j.md) The negotiated request and per-slot replies fit in the existing page padding. The payload, mapping size and normal IOKit wait path are unchanged.",
   "R175i (records/2026-12-27-r175i.md) Seven of eight FP16 matrices use lossless 12-bit packing. This cuts LM projection weight traffic by 21.875 percent and retains 517128192 extra bytes during the session. The eighth matrix stays in FP16.",
@@ -668,6 +670,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) Battery scheduling used during the default tests. An additional test with forced AC scheduling and maximum memory floor produced 28 of 32 MLP wins. Restored automatic scheduling, CPUFreq mode 3 and automatic MEMLAT.",
   "R175l (records/2026-12-27-r175l.md) An idle xHCI read timeout prompted a per-register read budget on the three IMAN words. Five internal standby cycles gated all nine clocks and resumed. No platform sleep claim.",
   "R175g (records/2026-12-27-r175g.md) The optional HAP build registers a compute client with core, bus and HVX votes for the session lifetime. Close releases the client.",
   "R175f (records/2026-12-27-r175f.md) Ten mode 3 wake cycles restored the gated 0x8ff clock set and 165 Hz.",
@@ -741,6 +744,7 @@ procedure = [
   "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) R175l idle reset left a damaged timeout record at the xHCI MFINDEX address. A dedicated 1200 us read diagnostic threshold covers this 4 B word alongside the previous three IMAN words. Write policy unchanged. Underlying latency still open.",
   "R175l (records/2026-12-27-r175l.md) R175j idle reboot evidence points to a timed out xHCI IMAN0 read. RTSOFF was 4096. A 1200 us XNU read diagnostic override covers only the three four-byte IMAN words on this layout. The driver reports mask 7. The latency source remains open.",
   "R175c (records/2026-12-27-r175c.md) A separate idle reboot after R175b left an I/O read timeout at 0x0a601020, the xHCI runtime IMAN0 address. Trace this separately from the CDSP close stress tests.",
   "R173 guards walkHostTreePower() in BaldurUsb.cpp against baldur_system_is_sleeping() so USB host tree walks cannot race platform sleep transitions, deployed live on TB323FU R173k. See records/2026-12-27-r173.md.",
@@ -881,6 +885,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) Unconfigured MLModel on battery beat CPUOnly for all 120 TestMlp256 and 36 standalone LM head rounds. Median paired speedups were 2.020x and 1.543x. Logs confirmed 12480 sparse HTP replies and 864 head evaluations. A validated diagonal plus permuted projection can stay in HVX registers. General sparse fallback retained.",
   "R175l (records/2026-12-27-r175l.md) Stock CoreML reached 12/12 and 11/12 wins on the LM head, 14/16 and 16/16 on TestMlp256 for varied and fixed input. All maximum indices matched. Full hybrid inference reproduced nine M4 Max IDs with 429 HTP evaluations at 809.6 ms per step. The fast CPU cases still need work.",
   "R175j (records/2026-12-27-r175j.md) Two stock CoreML runs gave the LM head 9 and 11 wins out of 12. TestMlp256 won 3 and 0. All maximum indices matched CPUOnly. The 28-layer hybrid run reproduced nine M4 Max IDs at 743.6 ms/step.",
   "R175i (records/2026-12-27-r175i.md) Twelve varied-input comparisons each favored the CoreML LM head and the opt-in sparse session with median paired speedups 1.435x and 1.811x. Default MLModel on TestMlp256 lost all twelve. All maximum indices matched CPUOnly. The 28-layer hybrid run matched nine M4 Max IDs at 762.9 ms per decode step.",
@@ -929,6 +934,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) The R175m VM16K image passed W01 and W04, header comparison, three AVB properties and 2368 B VBMeta. Boot B matched two separate 96 MiB reads both before and after the update.",
   "R175l (records/2026-12-27-r175l.md) R175k trial and R175l both passed VM16K, W01/W04, three AVB properties and 2368 B VBMeta. Two independent 96 MiB backups and two readbacks matched for each update.",
   "R175j (records/2026-12-27-r175j.md) Three AVB properties, 2368-byte VBMeta, W01/W04, VM16K and 263708 bytes of headroom verified. Independent 96 MiB reads matched in both pairs before and after the boot_b update.",
   "R175i (records/2026-12-27-r175i.md) The ANE build script produces a signed baldur-ane-compare for paired fixed and varied-input runs. The SDK-free one-worker and HAP eight-worker DSP builds passed QuRT ELF checks. No boot image change.",
@@ -985,6 +991,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175m (records/2026-12-27-r175m.md) Host and sanitizer suites, 1024 byte routing permutations and QuRT ELF checks for both builds passed. Twelve two-second idle pairs with 1260 HTP evaluations and 12 independent smoke passes. Added the default benchmark argument to test the stock CoreML loader with no explicit device selection.",
   "R175l (records/2026-12-27-r175l.md) Host and sanitizer suites passed. Twelve two-second idle pairs produced 1260 HTP evaluations and 12 standalone smoke passes. No relay failures or timeouts. Under startup load the first four MLP rounds lost to CPUOnly.",
   "R175j (records/2026-12-27-r175j.md) Sanitizer suites passed. Twelve two-second release and standalone smoke pairs completed. 8016 relays reported zero errors and timeouts, CDSP closed 33 sessions without failure and returned to zero mappings.",
   "R175i (records/2026-12-27-r175i.md) ASan, UBSan and W01/W04 passed. Following a failed stress pass, the session retries Busy before admission. Sixteen consecutive pairs produced 1664 DSP replies and 16 smoke passes with zero timeouts or residual maps. The kernel recorded eleven additional relay errors.",

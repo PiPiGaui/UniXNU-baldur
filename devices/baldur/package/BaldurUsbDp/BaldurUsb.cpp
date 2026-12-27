@@ -273,6 +273,13 @@ public:
 			}
 			setProperty("BaldurIMANReadMask", registeredIman, 32);
 			setProperty("BaldurIMANReadTimeoutUs", readUs, 32);
+			// A second idle trace identifies MFINDEX itself (RT + 0).
+			// Keep IMOD, ring bases and all writes on the system policy.
+			static bool mfindexRegistered = false;
+			if (!mfindexRegistered)
+				mfindexRegistered = ml_io_increase_timeouts_phys(
+					BALDUR_USB_DWC3_PA + rtsOff_, sizeof(uint32_t), readUs, 0) == 0;
+			setProperty("BaldurMFINDEXReadTimeoutUs", mfindexRegistered ? readUs : 0U, 32);
 		}
 		const uint32_t capLen = core[0] & 0xFFU;
 		op_ = (capLen >= 0x20U && capLen <= 0x100U && !(capLen & 3U))

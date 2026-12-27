@@ -3081,7 +3081,10 @@ int main(int argc, char **argv) {
         uint32_t cnt = 4U;
         bool posted=false;
         if (hot && box) {
-            const uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+300000;
+            // After a real sparse reply, allow one slow-core CoreML
+            // round trip. At idle CPU clocks the framework can spend
+            // more than 300 us preparing the next set of surfaces.
+            const uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+750000;
             __atomic_store_n(&box->port,BAN_PORT_LISTEN,__ATOMIC_RELEASE);
             while (__atomic_load_n(&box->port,__ATOMIC_ACQUIRE)==BAN_PORT_LISTEN &&
                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW)<end) { }

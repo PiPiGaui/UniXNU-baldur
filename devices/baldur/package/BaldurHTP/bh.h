@@ -97,6 +97,15 @@ static inline U bh_channel(U c) {
 
 int bh_sparse_check(const BhSparse *spec, U nw, U nx, U ny);
 int bh_sparse_run(const BhSparse *spec, const H *x, H *y, B *scratch);
+typedef struct __attribute__((aligned(128))) {
+    B route[BH_LINE];
+    U diag, weight, in, out, relu;
+    float bias;
+} BhProject;
+int bh_project_plan(const BhSparse *s, BhProject *p);
+#ifdef __HVX__
+void bh_project_run(const BhProject *p, U layers, const H *x, H *y, B *scratch);
+#endif
 /* FUSED_MM uses d.r for post-ops. N FP16 biases follow the matrix. */
 enum { BH_BIAS = 1U, BH_RELU = 2U };
 

@@ -38,6 +38,7 @@
 
 extern "C" {
 extern IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *);
+extern void (*baldur_ane_scratch_drop)(IOUserClient *, uint32_t);
 IOReturn baldur_ane_prepare_surface(IOUserClient *, IOExternalMethodArguments *);
 void          proc_selfname(char *, int);
 int           proc_selfpid(void);
@@ -109,6 +110,8 @@ static uint32_t gSurfIoOk;
 static uint32_t gSurfIoErr;
 static uint64_t gShortCalls, gShortTime, gShortRelay, gFastReplies, gLateReplies;
 static unsigned gScratchDepth=4;
+static unsigned gPoolEnabled=1;
+static uint32_t gPinned, gUnmapped, gRemapped;
 static uint32_t gPrepSeen, gPrepHit, gPrepNew, gPrepFail, gPrepArmed, gPrepNamed;
 
 static inline BanMailbox *mailbox(BanSharedSlot *q)
@@ -299,7 +302,7 @@ public:
         IOUserClient **handler) override;
 };
 
-/* A spare is a new allocation that has never been handed out. Its
+/* A spare is a fresh or newly mapped, cleared scratch allocation. Its
  * caller, connection and serialized name/size dictionary must match.
  * Issued IDs go through the normal release and map destruction traps. */
 struct AneScratch {
@@ -314,6 +317,7 @@ struct AneScratch {
     struct Seen {
         Key key;
         uint32_t id;
+        bool prepared;
     } last[4];
     unsigned cursor;
     uint64_t tid, until;
@@ -336,6 +340,91 @@ struct AneScratch {
             !memcmp(nm+6,"AppleNeuralEngine",17);
     }
 
+    // Two banks allow the next four mappings to be prepared while the
+    // current evaluation still owns its own four scratch surfaces.
+    enum : uint32_t { MAPPED=1, AVAILABLE=2, PREPARED=3 };
+    struct Backing {
+        Key key;
+        uint32_t id, state;
+    } held[8];
+    IOUserClient *pool;
+
+    void track(const Seen &use, unsigned which)
+    {
+        Backing *vacant=nullptr;
+        for (auto &b : held) {
+            if (b.id==use.id) {
+                b.state=MAPPED;
+                return;
+            }
+            if (!b.id && (&b-held)/2==which) vacant=&b;
+        }
+        if (!vacant || !pool) return;
+        uint64_t pair[2]={use.id,0}, port=0;
+        IOExternalMethodArguments a={};
+        a.version=kIOExternalMethodArgumentsCurrentVersion;
+        a.selector=kSurfSelCreatePort;
+        a.scalarInput=pair;
+        a.scalarInputCount=2;
+        a.scalarOutput=&port;
+        a.scalarOutputCount=1;
+        if (baldur_ane_prepare_surface(client,&a)!=kIOReturnSuccess || !port) return;
+        auto *buf=static_cast<uint8_t *>(IOMallocZeroData(kSurfLockResultBytes));
+        if (buf) {
+            IOReturn kr=aneSurfaceMethod(pool,kSurfSelLookupFromPort,&port,1,
+                                         nullptr,0,buf,kSurfLockResultBytes);
+            if (kr==kIOReturnSuccess) {
+                uint32_t id=0;
+                memcpy(&id,buf+0x18,4);
+                if (id==use.id) {
+                    *vacant={use.key,id,MAPPED};
+                    __atomic_fetch_add(&gPinned,1U,__ATOMIC_RELAXED);
+                } else if (id) aneReleaseSurface(pool,id);
+            }
+            IOFreeData(buf,kSurfLockResultBytes);
+        }
+        (void)mach_port_deallocate(get_task_ipcspace(current_task()),(mach_port_name_t)port);
+    }
+
+    bool remap(Spare &s)
+    {
+        static const uint8_t zeros[4096]={};
+        for (auto &b : held) {
+            if (b.state!=AVAILABLE || memcmp(&s.key,&b.key,sizeof(s.key))) continue;
+            uint64_t pair[2]={b.id,0}, port=0;
+            IOReturn kr=aneSurfaceMethod(pool,kSurfSelCreatePort,pair,2,&port,1,nullptr,0);
+            if (kr!=kIOReturnSuccess || !port) return false;
+            IOExternalMethodArguments a={};
+            a.version=kIOExternalMethodArgumentsCurrentVersion;
+            a.selector=kSurfSelLookupFromPort;
+            a.scalarInput=&port;
+            a.scalarInputCount=1;
+            a.structureOutput=s.result;
+            a.structureOutputSize=sizeof(s.result);
+            bzero(s.result,sizeof(s.result));
+            kr=baldur_ane_prepare_surface(client,&a);
+            (void)mach_port_deallocate(get_task_ipcspace(current_task()),(mach_port_name_t)port);
+            if (kr!=kIOReturnSuccess) return false;
+            uint64_t va=0,len=0,offset=0;
+            uint32_t id=0;
+            memcpy(&va,s.result,8);
+            memcpy(&id,s.result+0x18,4);
+            memcpy(&len,s.result+0x20,8);
+            memcpy(&offset,s.result+0x40,8);
+            const uint32_t size=s.key.words[s.key.words[2]==0x08000013 ? 9 : 20];
+            if (id!=b.id || !va || len!=size || !len || len>sizeof(zeros) || offset ||
+                a.structureOutputSize!=sizeof(s.result) ||
+                copyout(zeros,static_cast<user_addr_t>(va),len)!=0) {
+                if (id) aneReleaseSurface(client,id);
+                return false;
+            }
+            b.state=PREPARED;
+            s.id=id;
+            return true;
+        }
+        return false;
+    }
+
     void discard()
     {
         if (!client) return;
@@ -346,6 +435,11 @@ struct AneScratch {
             }
         }
         OSSafeReleaseNULL(client);
+        if (pool) {
+            for (auto &b : held) if (b.id) aneReleaseSurface(pool,b.id);
+            pool->clientClose();
+            OSSafeReleaseNULL(pool);
+        }
     }
 
     void prepare(const uint32_t *ids, const BanMailbox::Reply &reply, uint64_t end)
@@ -353,6 +447,14 @@ struct AneScratch {
         if (thread_tid(current_thread())!=tid || !client || client->isInactive() ||
             mach_absolute_time()>until) return;
         unsigned budget=__atomic_load_n(&gScratchDepth,__ATOMIC_RELAXED);
+        const bool recycle=__atomic_load_n(&gPoolEnabled,__ATOMIC_RELAXED)!=0;
+        if (recycle) {
+            if (!pool) pool=aneOpenSurfaceClient(current_task());
+            for (unsigned j=0; j<4; j++) {
+                for (const auto &entry : last)
+                    if (entry.prepared && entry.id==ids[j]) track(entry,j);
+            }
+        }
         for (unsigned i=0; i<4 && i<budget; ++i) {
             if (__atomic_load_n(&reply.state,__ATOMIC_ACQUIRE)!=BAN_REPLY_WAIT ||
                 mach_absolute_time()>=end) break;
@@ -363,6 +465,10 @@ struct AneScratch {
                 if (entry.id==ids[i]) prior=&entry;
             if (!prior) continue;
             s.key=prior->key;
+            if (recycle && pool && remap(s)) {
+                __atomic_fetch_add(&gRemapped,1U,__ATOMIC_RELAXED);
+                continue;
+            }
             IOExternalMethodArguments a={};
             uint64_t parent=0;
             a.version=kIOExternalMethodArgumentsCurrentVersion;
@@ -460,6 +566,25 @@ aneEnabled()
  * fills the four slots, during its own admitted ANE request. No other
  * process or thread may take an allocation. Never nest IOKit in gLock. */
 static AneUC *gScratchOwner;
+static void aneScratchDrop(IOUserClient *client, uint32_t id)
+{
+    if (!id || !__atomic_load_n(&gPoolEnabled,__ATOMIC_RELAXED) || !IOLockTryLock(gLock))
+        return;
+    AneUC *owner=gScratchOwner;
+    if (owner && owner->ownerTask==current_task() && !owner->closed) {
+        AneScratch *p=owner->scratch;
+        if (p && p->tid==thread_tid(current_thread()) && p->client==client) {
+            for (auto &b : p->held) {
+                if (b.id==id && b.state==AneScratch::MAPPED) {
+                    b.state=AneScratch::AVAILABLE;
+                    ++gUnmapped;
+                    break;
+                }
+            }
+        }
+    }
+    IOLockUnlock(gLock);
+}
 static IOReturn aneScratchCall(IOUserClient *client, IOExternalMethodArguments *a)
 {
     AneScratch::Key key;
@@ -489,7 +614,7 @@ static IOReturn aneScratchCall(IOUserClient *client, IOExternalMethodArguments *
     for (auto &s : p->slots) {
         if (!s.id || memcmp(&s.key,&key,sizeof(key))) continue;
         memcpy(a->structureOutput,s.result,sizeof(s.result));
-        p->last[p->cursor++ & 3U]={key,s.id};
+        p->last[p->cursor++ & 3U]={key,s.id,true};
         s.id=0;
         ++gPrepHit;
         IOLockUnlock(gLock);
@@ -502,7 +627,7 @@ static IOReturn aneScratchCall(IOUserClient *client, IOExternalMethodArguments *
         memcpy(&id,static_cast<uint8_t *>(a->structureOutput)+0x18,sizeof(id));
         IOLockLock(gLock);
         if (id && owner==gScratchOwner && owner->scratch==p && p->client==client)
-            p->last[p->cursor++ & 3U]={key,id};
+            p->last[p->cursor++ & 3U]={key,id,false};
         IOLockUnlock(gLock);
     }
     return rc;
@@ -1585,6 +1710,7 @@ publishAne()
         }
         gMetaState = 1U;
         __atomic_store_n(&baldur_ane_scratch_call,&aneScratchCall,__ATOMIC_RELEASE);
+        __atomic_store_n(&baldur_ane_scratch_drop,&aneScratchDrop,__ATOMIC_RELEASE);
     }
 
     IOService *resources = IOService::getResourceService();
@@ -1717,12 +1843,14 @@ aneStatusRead SYSCTL_HANDLER_ARGS
     fast=gFastReplies;
     late=gLateReplies;
     uint32_t seen=gPrepSeen, hit=gPrepHit, armed=gPrepArmed, named=gPrepNamed;
+    uint32_t drops=gUnmapped;
     IOLockUnlock(gLock);
     char buf[512];
     const int n = snprintf(buf, sizeof(buf),
         "enabled=%u daemon=%u ready=%u gen=%llu to_ms=%u calls00=%u calls0f=%u calls12=%u "
         "relay=%u ok=%u err=%u to=%u ws_rej=%u sio=%u/%u arch=%s "
-        "short=%llu total_ns=%llu relay_ns=%llu poll=%llu/%llu scratch=%u/%u/%u/%u arms=%u/%u",
+        "short=%llu total_ns=%llu relay_ns=%llu poll=%llu/%llu scratch=%u/%u/%u/%u arms=%u/%u "
+        "pool=%u/%u/%u",
         aneEnabled() ? 1U : 0U, daemonConn, daemonReady,
         static_cast<unsigned long long>(gen),
         __atomic_load_n(&gTimeoutMs, __ATOMIC_ACQUIRE),
@@ -1739,7 +1867,9 @@ aneStatusRead SYSCTL_HANDLER_ARGS
         arch, (unsigned long long)calls, (unsigned long long)ns,
         (unsigned long long)relay, (unsigned long long)fast, (unsigned long long)late,
         seen,__atomic_load_n(&gPrepNew,__ATOMIC_RELAXED),hit,
-        __atomic_load_n(&gPrepFail,__ATOMIC_RELAXED),armed,named);
+        __atomic_load_n(&gPrepFail,__ATOMIC_RELAXED),armed,named,
+        __atomic_load_n(&gPinned,__ATOMIC_RELAXED),drops,
+        __atomic_load_n(&gRemapped,__ATOMIC_RELAXED));
     if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1U);
 }
@@ -1754,8 +1884,10 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_timeout_ms,
     NULL, 0, aneTimeoutCtl, "I",
     "Baldur virtual ANE request timeout in milliseconds (50..60000)");
 
+SYSCTL_UINT(_hw, OID_AUTO, baldur_ane_scratch_pool, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gPoolEnabled, 0, "Remap cleared private ANE scratch after native release");
 SYSCTL_UINT(_hw, OID_AUTO, baldur_ane_scratch_depth, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &gScratchDepth, 0, "Maximum fresh ANE scratch allocations while waiting (0..4)");
+    &gScratchDepth, 0, "Maximum ANE scratch allocations while waiting (0..4)");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_ane_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
