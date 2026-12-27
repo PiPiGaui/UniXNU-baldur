@@ -5,21 +5,52 @@
 #include <time.h>
 #include <pthread.h>
 typedef struct {void *ptr; size_t len;} b_arg;
+/* Keep immutable packed weights in 4 KiB aligned subranges of larger
+ * mappings. Leave room for the loader and RPC buffers in the 32 slots. */
+enum { B_SLAB_BYTES=108U<<20, B_SLAB_COUNT=15, B_WEIGHTS=384 };
+typedef struct {
+    const void *source;
+    B *tile;
+    U n, k;
+} b_weight;
+static pthread_mutex_t b_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct {
     void *dl, *w;
     uint64_t handle, bytes, calls, elapsed;
+    uint64_t packed, hits, copied, pack_ns;
+    U features, used, slabs;
+    b_weight resident[B_WEIGHTS];
+    B *slab[B_SLAB_COUNT];
+    void *(*alloc)(int,uint32_t,int);
+    int (*import_input)(const void *,size_t);
     int (*invoke)(uint64_t,uint32_t,b_arg *);
     int (*close)(uint64_t);
     void (*release)(void *);
     void (*deinit)(void);
 } b_rpc;
 
-static void b_finish(void) {
+void baldur_ggml_drop(void);
+void baldur_ggml_drop(void) {
+    pthread_mutex_lock(&b_lock);
+    if (!b_rpc.handle) {
+        pthread_mutex_unlock(&b_lock);
+        return;
+    }
+    for (U i=0; i<b_rpc.slabs; ++i) {
+        b_rpc.release(b_rpc.slab[i]);
+        free(b_rpc.slab[i]);
+    }
     if (b_rpc.w) b_rpc.release(b_rpc.w);
     if (b_rpc.handle) b_rpc.close(b_rpc.handle);
     if (b_rpc.deinit) b_rpc.deinit();
     fprintf(stderr,"baldur: v81 Q4_0 completed=%llu weights=%llu rpc_ms=%.3f\n",
         (unsigned long long)b_rpc.calls,(unsigned long long)b_rpc.bytes,b_rpc.elapsed/1e6);
+    fprintf(stderr,"baldur: packed=%llu hits=%llu copied=%llu entries=%u slabs=%u setup_ms=%.3f\n",
+        (unsigned long long)b_rpc.packed,(unsigned long long)b_rpc.hits,
+        (unsigned long long)b_rpc.copied,b_rpc.used,b_rpc.slabs,b_rpc.pack_ns/1e6);
+    dlclose(b_rpc.dl);
+    memset(&b_rpc,0,sizeof(b_rpc));
+    pthread_mutex_unlock(&b_lock);
 }
 
 static void b_begin(void) {
@@ -27,34 +58,128 @@ static void b_begin(void) {
     if (!b_rpc.dl) GGML_ABORT("baldur: %s",dlerror());
     int (*ctrl)(uint32_t,void*,uint32_t) = dlsym(b_rpc.dl,"remote_session_control");
     int (*open64)(const char*,uint64_t*) = dlsym(b_rpc.dl,"remote_handle64_open");
-    void *(*alloc)(int,uint32_t,int) = dlsym(b_rpc.dl,"rpcmem_alloc");
+    b_rpc.alloc=dlsym(b_rpc.dl,"rpcmem_alloc");
+    b_rpc.import_input=dlsym(b_rpc.dl,"baldur_rpcmem_import_input");
     b_rpc.invoke=dlsym(b_rpc.dl,"remote_handle64_invoke");
     b_rpc.close=dlsym(b_rpc.dl,"remote_handle64_close");
     b_rpc.release=dlsym(b_rpc.dl,"rpcmem_free");
     b_rpc.deinit=dlsym(b_rpc.dl,"rpcmem_deinit");
-    GGML_ASSERT(ctrl && open64 && alloc && b_rpc.invoke && b_rpc.close && b_rpc.release && b_rpc.deinit);
+    GGML_ASSERT(ctrl && open64 && b_rpc.alloc && b_rpc.invoke && b_rpc.close && b_rpc.release && b_rpc.deinit);
     int cfg[2]={3,1};
     GGML_ASSERT(!ctrl(2,cfg,sizeof(cfg)));
     GGML_ASSERT(!open64("file:///libbaldur_htp_skel.so?baldur_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp",&b_rpc.handle));
-    atexit(b_finish);
+    static int registered;
+    if (!registered) {
+        GGML_ASSERT(atexit(baldur_ggml_drop)==0);
+        registered=1;
+    }
     BhCaps caps={0};
     b_arg arg={&caps,sizeof(caps)};
     GGML_ASSERT(!b_rpc.invoke(b_rpc.handle,0x02000100U,&arg));
     GGML_ASSERT(caps.abi==1 && caps.arch==81 && caps.hvx_bytes==128);
-    b_rpc.w=alloc(25,0,16<<20);
+    arg=(b_arg){&b_rpc.features,sizeof(b_rpc.features)};
+    if (b_rpc.invoke(b_rpc.handle,0x05000100U,&arg)) b_rpc.features=0;
+    b_rpc.w=b_rpc.alloc(25,0,16<<20);
     GGML_ASSERT(b_rpc.w);
     fprintf(stderr,"baldur: real HTP v%u workers=%u HVX=%u\n",caps.arch,caps.workers,caps.hvx_bytes);
 }
 
+/* Finish each slab in userspace before publishing it to the read-only
+ * IOVA. Never change the bytes of a slab after it has been imported. */
+void baldur_ggml_pack(struct ggml_tensor **weights,size_t count);
+void baldur_ggml_pack(struct ggml_tensor **weights,size_t count) {
+    pthread_mutex_lock(&b_lock);
+    if (!b_rpc.handle) b_begin();
+    if (!b_rpc.import_input || !(b_rpc.features&BH_FEATURE_Q4_TILE) || b_rpc.used) {
+        pthread_mutex_unlock(&b_lock);
+        return;
+    }
+    const uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    size_t cursor[B_SLAB_COUNT]={0};
+    b_weight plan[B_WEIGHTS];
+    U bucket[B_WEIGHTS];
+    U used=0,slabs=0;
+    for (size_t i=0;i<count && used<B_WEIGHTS;i++) {
+        const struct ggml_tensor *a=weights[i];
+        if (a->type!=GGML_TYPE_Q4_0 || !a->buffer || !a->data ||
+            ggml_backend_buffer_get_usage(a->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_backend_buffer_is_host(a->buffer) || !ggml_is_contiguous(a) ||
+            a->ne[0]<=0 || a->ne[0]>8192 || a->ne[0]%32 ||
+            a->ne[1]<=0 || a->ne[1]>8192 || a->ne[1]%64 || a->ne[2]!=1 || a->ne[3]!=1 ||
+            ggml_nbytes(a)>(16U<<20)) continue;
+        size_t span=(ggml_nbytes(a)+4095)&~(size_t)4095;
+        U s=0;
+        while (s<slabs && cursor[s]+span>B_SLAB_BYTES) ++s;
+        if (s==slabs) {
+            if (slabs==B_SLAB_COUNT) continue;
+            ++slabs;
+        }
+        bucket[used]=s;
+        plan[used++]=(b_weight){a->data,NULL,(U)a->ne[1],(U)a->ne[0]};
+        cursor[s]+=span;
+    }
+    for (U s=0;s<slabs;s++) {
+        const size_t len=(cursor[s]+16383)&~(size_t)16383;
+        void *base=NULL;
+        if (posix_memalign(&base,16384,len)) break;
+        size_t offset=0;
+        U start=b_rpc.used;
+        for (U j=0;j<used;j++) {
+            if (bucket[j]!=s) continue;
+            size_t size=plan[j].n*(plan[j].k/32)*18, span=(size+4095)&~(size_t)4095;
+            plan[j].tile=(B *)base+offset;
+            bh_tile_q4(plan[j].tile,plan[j].source,plan[j].n,plan[j].k);
+            b_rpc.resident[b_rpc.used++]=plan[j];
+            memset((B *)base+offset+size,0,span-size);
+            offset+=span;
+        }
+        memset((B *)base+offset,0,len-offset);
+        if (b_rpc.import_input(base,len)) {
+            b_rpc.used=start;
+            free(base);
+            break;
+        }
+        b_rpc.slab[b_rpc.slabs++]=base;
+        b_rpc.packed+=offset;
+    }
+    b_rpc.pack_ns+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t;
+    fprintf(stderr,"baldur: resident Q4_0 entries=%u slabs=%u bytes=%llu setup_ms=%.3f\n",
+        b_rpc.used,b_rpc.slabs,(unsigned long long)b_rpc.packed,b_rpc.pack_ns/1e6);
+    pthread_mutex_unlock(&b_lock);
+}
+
+static B *b_weight_tile(const struct ggml_tensor *a,U n,U k,size_t bytes) {
+    if (!(b_rpc.features&BH_FEATURE_Q4_TILE) || n%64) return NULL;
+    for (U i=0;i<b_rpc.used;i++) {
+        const b_weight *w=&b_rpc.resident[i];
+        if (w->source==a->data && w->n==n && w->k==k) {
+            ++b_rpc.hits;
+            return w->tile;
+        }
+    }
+    bh_tile_q4(b_rpc.w,a->data,n,k);
+    b_rpc.copied+=bytes;
+    return b_rpc.w;
+}
+
 static void b_q4(const struct ggml_tensor *a, const void *q8, float *y) {
-    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&b_lock);
     if (!b_rpc.handle) b_begin();
     Op op={.op=Q4,.m=1,.n=(U)a->ne[1],.k=(U)a->ne[0]};
     const size_t bytes=ggml_nbytes(a);
     GGML_ASSERT(bytes<=16U<<20 && bytes==op.n*(op.k/32)*18);
-    memcpy(b_rpc.w,a->data,bytes);
-    b_arg args[4]={{&op,sizeof(op)},{(void*)q8,(op.k/32)*34},{b_rpc.w,bytes},{y,op.n*sizeof(float)}};
+    B *w=b_weight_tile(a,op.n,op.k,bytes);
+    BhQ8Tile q[8192/32];
+    b_arg args[4]={{&op,sizeof(op)},{(void*)q8,(op.k/32)*34},{w,bytes},{y,op.n*sizeof(float)}};
+    if (w) {
+        op.op=Q4_TILE;
+        bh_tile_q8(q,q8,op.k);
+        args[1]=(b_arg){q,(op.k/32)*sizeof(*q)};
+    } else {
+        memcpy(b_rpc.w,a->data,bytes);
+        b_rpc.copied+=bytes;
+        args[2].ptr=b_rpc.w;
+    }
     const uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     int rc=b_rpc.invoke(b_rpc.handle,0x03030100U,args);
     if (rc) GGML_ABORT("baldur: Q4_0 invoke failed %d",rc);
@@ -72,5 +197,5 @@ static void b_q4(const struct ggml_tensor *a, const void *q8, float *y) {
     }
     b_rpc.bytes+=bytes;
     ++b_rpc.calls;
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&b_lock);
 }

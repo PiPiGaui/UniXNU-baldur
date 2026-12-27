@@ -48,6 +48,23 @@ def main():
     }
 '''
     cpu.write_text(s[:at] + hook + s[at:])
+    # Invalidate any packed copies before the source model can be freed
+    # and its addresses reused by a second model in the same process.
+    model = src / 'src/llama-model.cpp'
+    s = model.read_text()
+    destructor = 'llama_model::~llama_model() {'
+    at = s.index(destructor)
+    s = (s[:at] + 'extern "C" void baldur_ggml_drop(void);\n'
+         'extern "C" void baldur_ggml_pack(ggml_tensor **, size_t);\n' +
+         destructor + '\n    baldur_ggml_drop();' + s[at+len(destructor):])
+    at = s.index('\n', s.index('    load_tensors_hadamard();'))
+    model.write_text(s[:at] + '''
+    const char *b_on = getenv("BALDUR_GGML_HTP");
+    if (b_on && b_on[0]=='1') {
+        std::vector<ggml_tensor *> tensors;
+        for (auto &entry : tensors_by_name) tensors.push_back(entry.second);
+        baldur_ggml_pack(tensors.data(),tensors.size());
+    }''' + s[at:])
     simple = src / 'examples/simple/simple.cpp'
     s = simple.read_text()
     at = s.index('\n', s.index('model_params.n_gpu_layers = ngl;'))
