@@ -602,6 +602,133 @@ int bh_sparse_check(const BhSparse *s, U nw, U nx, U ny)
     return ny<k*BH_LINE ? BAD : 0;
 }
 
+/* Factor a diagonal plus a shared permuted projection across 64-column
+ * blocks. Check every edge and bias once per stream. Outputs of a block
+ * share the same projection, so the intermediate rows stay in HVX. */
+int bh_project_plan(const BhSparse *s, BhProject *p)
+{
+    U blocks=s->k/64;
+    const BhRow *rows=(const BhRow *)(s+1);
+    if (!blocks || blocks>=BH_DEGREE || s->k%64 || s->layers>BH_LAYERS) return 0;
+    for(U i=0;i<s->layers;i++) {
+        if(!s->n[i] || s->n[i]%64 || s->n[i]>blocks*64) return 0;
+        BhProject *l=p+i;
+        l->in=blocks;
+        l->out=s->n[i]/64;
+        l->relu=(s->relu>>i)&1;
+        l->bias=rows[0].bias;
+        B perm[64];
+        for(U j=0;j<s->n[i];j++) {
+            const BhRow *r=rows+bh_channel(j);
+            if(r->count!=blocks+1 || r->bias!=l->bias) return 0;
+            U seen=0, lane=64, diagonal=0;
+            for(U k=0;k<r->count;k++) {
+                U c=bh_channel(r->pairs[k].column);
+                U h=r->pairs[k].half;
+                if(c==j) {
+                    diagonal++;
+                    if(!j) l->diag=h;
+                    if(l->diag!=h) return 0;
+                } else {
+                    if(c>=blocks*64) return 0;
+                    if(!j && !seen) l->weight=h;
+                    if(l->weight!=h) return 0;
+                    if(lane==64) lane=c%64;
+                    if(lane!=c%64) return 0;
+                    seen |= 1U<<(c/64);
+                }
+            }
+            if(diagonal!=1 || seen!=(1U<<blocks)-1 || lane>=64) return 0;
+            if(j<64) perm[j]=(B)lane;
+            else if(perm[j%64]!=lane) return 0;
+        }
+        // Trace each destination backwards through the byte switches.
+        // A conflicting stage needs the regular transpose path instead.
+        for(U j=0;j<128;j++) l->route[j]=0;
+        for(U d=1;d<=64;d*=2) {
+            L used=0;
+            for(U j=0;j<64;j++) {
+                U v=(j&~(d-1))|(perm[j]&(d-1));
+                if(used&(1ULL<<v)) return 0;
+                used |= 1ULL<<v;
+                if((j^perm[j])&d) {
+                    l->route[v*2] |= (B)(d*2);
+                    l->route[v*2+1] |= (B)(d*2);
+                }
+            }
+        }
+        rows+=s->n[i];
+        blocks=l->out;
+    }
+    return s->layers!=0;
+}
+
+#ifdef __HVX__
+static inline V project_half(V lo,V hi,U relu)
+{
+    V z=Q6_V_vzero();
+    V h=Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+        Q6_Vqf32_vadd_VsfVsf(hi,z),Q6_Vqf32_vadd_VsfVsf(lo,z)));
+    return relu ? Q6_Vh_vmax_VhVh(h,z) : h;
+}
+void bh_project_run(const BhProject *p,U layers,const H *x,H *y,B *scratch)
+{
+    const V *src=(const V *)x;
+    V *dst=(V *)y, *a=(V *)scratch;
+    if(p->in==4 && p[layers-1].in==4) {
+        for(U m=0;m<BH_BATCH;m++) {
+            V a0=src[0],a1=src[1],a2=src[2],a3=src[3];
+            src+=4;
+            for(U i=0;i<layers;i++) {
+                const BhProject *l=p+i;
+                V route=*(const V *)l->route;
+                V w=Q6_Vh_vsplat_R(l->weight),d=Q6_Vh_vsplat_R(l->diag);
+                U bits;
+                cp(&bits,&l->bias,4);
+                V lo=Q6_V_vsplat_R(bits),hi=lo;
+                madd(Q6_V_vdelta_VV(a0,route),w,&lo,&hi);
+                madd(Q6_V_vdelta_VV(a1,route),w,&lo,&hi);
+                madd(Q6_V_vdelta_VV(a2,route),w,&lo,&hi);
+                madd(Q6_V_vdelta_VV(a3,route),w,&lo,&hi);
+                V u0=lo,v0=hi,u1=lo,v1=hi,u2=lo,v2=hi,u3=lo,v3=hi;
+                madd(a0,d,&u0,&v0); madd(a1,d,&u1,&v1);
+                madd(a2,d,&u2,&v2); madd(a3,d,&u3,&v3);
+                a0=project_half(u0,v0,l->relu);
+                a1=project_half(u1,v1,l->relu);
+                a2=project_half(u2,v2,l->relu);
+                a3=project_half(u3,v3,l->relu);
+            }
+            U n=p[layers-1].out;
+            *dst++=a0;
+            if(n>1) *dst++=a1;
+            if(n>2) *dst++=a2;
+            if(n>3) *dst++=a3;
+        }
+        return;
+    }
+    for(U m=0;m<BH_BATCH;m++) {
+        for(U j=0;j<p->in;j++) a[j]=*src++;
+        for(U i=0;i<layers;i++) {
+            const BhProject *l=p+i;
+            V route=*(const V *)l->route;
+            V w=Q6_Vh_vsplat_R(l->weight);
+            U bits;
+            cp(&bits,&l->bias,4);
+            V lo=Q6_V_vsplat_R(bits),hi=lo;
+            for(U k=0;k<l->in;k++)
+                madd(Q6_V_vdelta_VV(a[k],route),w,&lo,&hi);
+            V d=Q6_Vh_vsplat_R(l->diag);
+            for(U j=0;j<l->out;j++) {
+                V u=lo,v=hi;
+                madd(a[j],d,&u,&v);
+                a[j]=project_half(u,v,l->relu);
+            }
+        }
+        for(U j=0;j<p[layers-1].out;j++) *dst++=a[j];
+    }
+}
+#endif
+
 int bh_sparse_run(const BhSparse *s, const H *x, H *y, B *scratch)
 {
     const BhRow *rows=(const BhRow *)(s+1);

@@ -32,8 +32,10 @@ static bool readOutput(id<MLFeatureProvider> provider, bool head, std::vector<fl
 }
 
 int main(int argc, char **argv) {
-    if (argc<3 || (strcmp(argv[1],"head") && strcmp(argv[1],"mlp") && strcmp(argv[1],"session"))) {
-        fprintf(stderr,"usage: baldur-ane-compare head|mlp|session MODEL.mlmodelc [rounds] [fixed|scale|vary]\n");
+    const bool automatic=argc==6 && !strcmp(argv[5],"default");
+    if (argc<3 || (argc>5 && !automatic) || (automatic && !strcmp(argv[1],"session")) ||
+        (strcmp(argv[1],"head") && strcmp(argv[1],"mlp") && strcmp(argv[1],"session"))) {
+        fprintf(stderr,"usage: baldur-ane-compare head|mlp|session MODEL.mlmodelc [rounds] [fixed|scale|vary] [default]\n");
         return 1;
     }
     @autoreleasepool {
@@ -46,6 +48,9 @@ int main(int argc, char **argv) {
         id models[2];
         models[0]=openModel(url,MLComputeUnitsCPUOnly,&error);
         if (session) models[1]=[BaldurANESession sessionWithModelURL:url error:&error];
+        // Leave device selection entirely to CoreML. Confirm the actual
+        // backend separately using the device's evaluation counters.
+        else if (automatic) models[1]=[MLModel modelWithContentsOfURL:url error:&error];
         else models[1]=openModel(url,MLComputeUnitsCPUAndNeuralEngine,&error);
         if (!models[0] || !models[1]) { NSLog(@"load failed %@",error); return 2; }
         MLMultiArray *x=[[MLMultiArray alloc] initWithShape:head ? @[@1,@1,@3072] : @[@64,@256]
@@ -80,7 +85,7 @@ int main(int argc, char **argv) {
                 med[j]=t[samples/2];
                 auto peak=std::max_element(y[j].begin(),y[j].end());
                 printf("round=%d %s n=%d min=%.5f p50=%.5f p90=%.5f argmax=%td v=%.6f y0=%.6f\n",
-                       r,j ? (session ? "session" : "ANE") : "CPU",samples,t.front(),med[j],
+                       r,j ? (session ? "session" : automatic ? "default" : "ANE") : "CPU",samples,t.front(),med[j],
                        t[samples*9/10],peak-y[j].begin(),*peak,y[j].front());
             }
             float maxDiff=0;
@@ -90,12 +95,13 @@ int main(int argc, char **argv) {
                 maxDiff=std::max(maxDiff,d);
                 sum+=d*d;
             }
-            printf("pair=%d CPU=%.5f ANE=%.5f speed=%.3f count=%zu err=%.8f rms=%.8f\n",
-                   r,med[0],med[1],med[0]/med[1],y[0].size(),maxDiff,std::sqrt(sum/y[0].size()));
+            printf("pair=%d CPU=%.5f %s=%.5f speed=%.3f count=%zu err=%.8f rms=%.8f\n",
+                   r,med[0],automatic ? "default" : "ANE",med[1],med[0]/med[1],
+                   y[0].size(),maxDiff,std::sqrt(sum/y[0].size()));
             fflush(stdout);
             if (maxDiff>(head ? 0.004f : 0.002f)) return 5;
             wins+=med[1]<med[0];
         }
-        printf("%s %s wins=%d/%d\n",argv[1],pattern,wins,rounds);
+        printf("%s %s%s wins=%d/%d\n",argv[1],pattern,automatic ? " default" : "",wins,rounds);
     }
 }

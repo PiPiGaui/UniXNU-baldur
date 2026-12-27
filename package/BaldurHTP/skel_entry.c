@@ -317,6 +317,11 @@ static int sparse_stream(BhRpcArg *p)
     BhSparse *s=(BhSparse *)(g_scratch[0]+workspace);
     __builtin_memcpy(s,w,nw);
     if(bh_sparse_check(s,nw,nx-BH_LINE,ny-BH_LINE)) return BAD;
+#ifdef __HVX__
+    BhProject *plan=(BhProject *)g_scratch[0];
+    _Static_assert(sizeof(BhProject)*BH_LAYERS+BH_DEGREE*BH_LINE<=workspace,"projection scratch");
+    int project=bh_project_plan(s,plan);
+#endif
     U in=s->k*BH_LINE, out=s->n[s->layers-1]*BH_LINE;
     if(qurt_hvx_lock(1)) return BAD;
     U prev=0, start=timer_ticks(), active=start;
@@ -332,7 +337,13 @@ static int sparse_stream(BhRpcArg *p)
         if(seq==prev) continue;
         for(U i=0;i<in;i+=64) Q6_dcinva_A(x+BH_LINE+i);
         __asm__ volatile("barrier" ::: "memory");
-        rc=bh_sparse_run(s,(const H *)(x+BH_LINE),(H *)(y+BH_LINE),g_scratch[0]);
+#ifdef __HVX__
+        if(project)
+            bh_project_run(plan,s->layers,(const H *)(x+BH_LINE),(H *)(y+BH_LINE),
+                           (B *)(plan+BH_LAYERS));
+        else
+#endif
+            rc=bh_sparse_run(s,(const H *)(x+BH_LINE),(H *)(y+BH_LINE),g_scratch[0]);
         if(rc) break;
         for(U i=0;i<out;i+=64) Q6_dccleana_A(y+BH_LINE+i);
         __asm__ volatile("barrier" ::: "memory");
