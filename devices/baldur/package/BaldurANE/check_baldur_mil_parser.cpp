@@ -1,0 +1,311 @@
+#include "BaldurMilParser.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+using namespace baldur;
+
+static void put(B& b, size_t p, uint64_t v, unsigned n) {
+    assert(p + n <= b.size());
+    for (unsigned i = 0; i < n; ++i)
+        b[p + i] = uint8_t(v >> (8 * i));
+}
+
+static B makeWeights() {
+    B b(136, 0);
+
+    put(b, 0, 1, 4);              // storage_header.count
+    put(b, 4, 2, 4);              // version
+    put(b, 64, 0xDEADBEEF, 4);    // blob_metadata.sentinel
+    put(b, 68, 1, 4);             // Float16
+    put(b, 72, 8, 8);             // sizeInBytes
+    put(b, 80, 128, 8);           // payload offset
+
+    put(b, 128, 0x3c00, 2);
+    put(b, 130, 0x4000, 2);
+    put(b, 132, 0x4200, 2);
+    put(b, 134, 0x4400, 2);
+    return b;
+}
+
+static const Node& findOp(const Mil& m, const char* name) {
+    for (const auto& n : m.nodes)
+        if (n.op == name) return n;
+    std::fprintf(stderr, "missing op: %s\n", name);
+    std::abort();
+}
+
+static Mil parse(const std::string& source, const B& weights = {}) {
+    Mil m;
+    std::string error;
+
+    if (!parseMil(source, weights, m, error)) {
+        std::fprintf(stderr, "parse error: %s\n", error.c_str());
+        std::abort();
+    }
+    return m;
+}
+
+static void supported(const Mil& m) {
+    for (const auto& n : m.nodes) {
+        if (!n.unsupported.empty()) {
+            std::fprintf(stderr, "%s: %s\n",
+                         n.op.c_str(), n.unsupported.c_str());
+            std::abort();
+        }
+    }
+}
+
+static const char* convModel = R"MIL(
+program(1.3)
+{
+    func main<ios18>(
+        tensor<fp16, [1,2,4,4]> x
+    ) {
+        tensor<fp16, [2,2,1,1]> w = const()[
+            name=string("conv_weight"),
+            val=tensor<fp16, [2,2,1,1]>(
+                BLOBFILE(
+                    path=string("@model_path/weights/weight.bin"),
+                    offset=uint64(64)
+                )
+            )
+        ];
+
+        tensor<fp16, [2]> mean = const()[
+            val=tensor<fp16, [2]>([0.0, 0.0])
+        ];
+
+        tensor<fp16, [2]> variance = const()[
+            val=tensor<fp16, [2]>([1.0, 1.0])
+        ];
+
+        tensor<int32, [2]> stride = const()[
+            val=tensor<int32, [2]>([1,1])
+        ];
+
+        string padding = const()[val=string("same")];
+
+        tensor<fp16, [1,2,4,4]> c = conv(
+            weight=w, x=x, strides=stride, pad_type=padding
+        )[name=string("conv0")];
+
+        tensor<fp16, [1,2,4,4]> b = batch_norm(
+            variance=variance, mean=mean, x=c, epsilon=0.00001
+        );
+
+        tensor<fp16, [1,2,4,4]> y = relu(x=b);
+    } -> (y);
+}
+)MIL";
+
+static void testConv() {
+    Mil m = parse(convModel, makeWeights());
+    supported(m);
+
+    assert(m.inputs.size() == 1);
+    assert(m.outputs.size() == 1);
+
+    const Node& c = findOp(m, "conv");
+    const Node& b = findOp(m, "batch_norm");
+    const Node& r = findOp(m, "relu");
+
+    assert(c.x.size() == 2);
+    assert(c.a == D({1,1,1,1,1,1,0,0,0,0}));
+
+    const auto& w = m.tensors.at(c.x[1]);
+    assert(w.shape == D({2,2,1,1}));
+    assert(w.data == B({0,60,0,64,0,66,0,68}));
+
+    assert(b.x.size() == 5);
+    assert(b.x[0] == c.y[0]);
+    assert(b.f.size() == 1);
+    assert(std::fabs(b.f[0] - 1e-5f) < 1e-8f);
+
+    assert(m.tensors.at(b.x[3]).data == B({0,60,0,60}));
+    assert(m.tensors.at(b.x[4]).data == B({0,0,0,0}));
+
+    assert(r.x[0] == b.y[0]);
+    assert(m.outputs[0] == r.y[0]);
+
+    std::puts("PASS Conv + BN + ReLU + BLOBFILE");
+}
+
+static void testLinear() {
+    Mil m = parse(R"MIL(
+    program(1.3) {
+        func main<ios18>(tensor<fp16,[1,2]> x) {
+            tensor<fp16,[2,2]> w = const()[
+                val=tensor<fp16,[2,2]>([[1.0,2.0],[3.0,4.0]])
+            ];
+            tensor<fp16,[2]> b = const()[
+                val=tensor<fp16,[2]>([0.5,-0.5])
+            ];
+            tensor<fp16,[1,2]> z = linear(bias=b,weight=w,x=x);
+            tensor<fp16,[1,2]> y = gelu(
+                x=z,mode="TANH_APPROXIMATION"
+            );
+        } -> (y);
+    }
+    )MIL");
+
+    supported(m);
+    const auto& linear = findOp(m, "linear");
+    const auto& gelu = findOp(m, "gelu");
+
+    assert(linear.x.size() == 3);
+    assert(linear.a.empty() && linear.f.empty());
+    assert(gelu.a == D({1}));
+    assert(gelu.x == linear.y);
+
+    assert(m.tensors.at(linear.x[1]).data ==
+           B({0,60,0,64,0,66,0,68}));
+
+    std::puts("PASS Linear + GELU");
+}
+
+static void testAttention() {
+    Mil m = parse(R"MIL(
+    program(1.3) {
+        func main<ios18>(
+            tensor<fp16,[1,2,4,8]> q,
+            tensor<fp16,[1,2,4,8]> k,
+            tensor<fp16,[1,2,4,8]> v,
+            tensor<bool,[4,4]> mask
+        ) {
+            tensor<fp16,[1,2,4,8]> y =
+                scaled_dot_product_attention(
+                    value=v,attn_mask=mask,key=k,query=q
+                );
+        } -> (y);
+    }
+    )MIL");
+
+    supported(m);
+    const auto& a = findOp(m, "scaled_dot_product_attention");
+    assert(a.x == V({0,1,2,3}));
+    assert(a.a.empty() && a.f.empty());
+    assert(m.outputs == a.y);
+
+    std::puts("PASS SDPA");
+}
+
+static void testTuple() {
+    Mil m = parse(R"MIL(
+    program(1.3) {
+        func main<ios18>(tensor<fp16,[1,4]> x) {
+            (
+                tensor<fp16,[1,2]> a,
+                tensor<fp16,[1,2]> b
+            ) = split(x=x,axis=1,num_splits=2);
+        } -> (a,b);
+    }
+    )MIL");
+
+    supported(m);
+    const auto& n = findOp(m, "split");
+    assert(n.a == D({1,2,2}));
+    assert(n.y.size() == 2);
+    assert(n.y == m.outputs);
+
+    std::puts("PASS tuple outputs");
+}
+
+static void testFallback() {
+    Mil m = parse(R"MIL(
+    program(1.3) {
+        func main<ios18>(tensor<fp16,[1,4]> x) {
+            tensor<fp16,[1,4]> a = custom_attention(x=x);
+            tensor<fp16,[1,4]> b = relu(x=a,unknown_flag=true);
+        } -> (b);
+    }
+    )MIL");
+
+    assert(!m.nodes.at(0).unsupported.empty());
+    assert(!m.nodes.at(1).unsupported.empty());
+
+    Mil d = parse(R"MIL(
+    program(1.3) {
+        func main<ios18>(tensor<fp16,[1,?]> x) {
+            tensor<fp16,[1,?]> y = relu(x=x);
+        } -> (y);
+    }
+    )MIL");
+
+    assert(!d.nodes.at(0).unsupported.empty());
+    std::puts("PASS unknown op + attributes + dynamic shape");
+}
+
+static void testMalformed() {
+    auto reject = [](const std::string& text, const B& w) {
+        Mil m;
+        std::string error;
+        bool ok = parseMil(text, w, m, error);
+        assert(!ok);
+        assert(!error.empty());
+        assert(m.tensors.empty() && m.nodes.empty());
+    };
+
+    reject("", {});
+    reject("program(1.3){", {});
+    reject("program(1.3){func main<ios18>(", {});
+    reject("program(1.3){/*", {});
+    reject("program(1.3){func main<ios18>(){string a=const()["
+           "val=string(\"broken", {});
+
+    reject(R"MIL(
+        program(1.3) {
+            func main<ios18>() {
+                tensor<fp16,[4]> a = const()[
+                    val=tensor<fp16,[4]>([1.0,2.0])
+                ];
+            } -> (a);
+        }
+    )MIL", {});
+
+    reject(R"MIL(
+        program(1.3) {
+            func main<ios18>(tensor<fp16,[1]> x) {
+                tensor<fp16,[1]> y = relu(x=missing);
+            } -> (y);
+        }
+    )MIL", {});
+
+    B w = makeWeights();
+    for (size_t n = 0; n < w.size(); ++n)
+        reject(convModel, B(w.begin(), w.begin() + n));
+
+    for (size_t p : {size_t(4),size_t(64),size_t(68),
+                     size_t(72),size_t(80)}) {
+        B bad = w;
+        bad[p] ^= 0xff;
+        reject(convModel, bad);
+    }
+
+    B overflow = w;
+    put(overflow, 80, UINT64_MAX, 8);
+    reject(convModel, overflow);
+
+    const std::string text = convModel;
+    for (size_t n = 0; n < text.size(); ++n) {
+        Mil m;
+        std::string error;
+        parseMil(std::string_view(text.data(), n), w, m, error);
+    }
+
+    std::puts("PASS malformed MIL and weight truncation");
+}
+
+int main() {
+    testConv();
+    testLinear();
+    testAttention();
+    testTuple();
+    testFallback();
+    testMalformed();
+
+    std::puts("PASS BaldurMilParser");
+    return 0;
+}

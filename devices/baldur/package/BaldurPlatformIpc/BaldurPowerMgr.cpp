@@ -43,6 +43,7 @@ extern void (*baldur_demand_sleep_hook)(uint32_t) __attribute__((weak_import));
 }
 
 volatile uint32_t baldur_rpmh_drv2_owner    = 0U;
+volatile uint32_t baldur_aoss_qmp_owner     = 0U;
 volatile uint32_t baldur_input_touch_events = 0U;
 volatile uint32_t baldur_screen_state       = 0U;
 
@@ -145,14 +146,22 @@ static uint32_t gBootResetLogged = 0U;
 static uint32_t gRscTimeoutCount = 0U;
 static RegWin   gTlmmWin  = {};
 
-/* Persistent 16 KiB Warm-Reset Flight Recorder at 0xAF000000: inside UEFI NoHob
- * DBI_Dump [0xAA980000, 0xB00F0000) (plain HLOS DDR in stock /memory [0xA5A00000,
- * 0xC2000000), never XPU-locked, never allocated by UEFI DXE_Heap or ABL boot load,
- * disjoint from darwinboot-memory-outside-kept [0xB0000000+) and High_RAM). */
+/* Persistent 3-replica TMR Warm-Reset Flight Recorder at 0xAF000000..0xAF030000:
+ * inside UEFI NoHob DBI_Dump [0xAA980000, 0xB00F0000) (plain HLOS DDR in stock
+ * /memory [0xA5A00000, 0xC2000000), never XPU-locked, never allocated by UEFI
+ * DXE_Heap or ABL boot load, disjoint from darwinboot-memory-outside-kept
+ * [0xB0000000+) and High_RAM). 64 KiB stride separates replicas across distinct
+ * LPDDR5X banks/rows so bit-wise 2-of-3 majority voting recovers bit-exact panic
+ * text even after hard-reset DRAM refresh dropout flips isolated cells. */
 constexpr uint64_t kFlightRecPa         = 0xAF000000ULL;
-constexpr uint32_t kFlightRecSize       = 0x00004000U;
+constexpr uint32_t kFlightRecSlotSize   = 0x00004000U;
+constexpr uint32_t kFlightRecStride     = 0x00010000U;
+constexpr uint32_t kFlightRecReplicas   = 3U;
+constexpr uint32_t kFlightRecTotalSize  = kFlightRecStride * kFlightRecReplicas;
 static_assert((kFlightRecPa & 0x3FFFULL) == 0ULL, "Flight recorder PA must be VM16K-aligned");
-static_assert(kFlightRecPa >= 0xAA980000ULL && kFlightRecPa + kFlightRecSize <= 0xB0000000ULL,
+static_assert((kFlightRecStride & 0x3FFFU) == 0U && kFlightRecSlotSize <= kFlightRecStride,
+              "Flight recorder replica stride must be VM16K-aligned");
+static_assert(kFlightRecPa >= 0xAA980000ULL && kFlightRecPa + kFlightRecTotalSize <= 0xB0000000ULL,
               "Flight recorder must stay in UEFI NoHob DBI_Dump below outside-kept 0xB0000000");
 constexpr uint32_t kFlightMagicLive     = 0x424C4652U; /* "BLFR" */
 constexpr uint32_t kFlightMagicPanic    = 0x424C504EU; /* "BLPN" */
@@ -181,12 +190,18 @@ struct BaldurFlightRec {
 	uint32_t reserved[10];
 	char     panic_text[kFlightPanicCap];
 };
-static_assert(sizeof(BaldurFlightRec) <= kFlightRecSize, "Flight recorder exceeds 16 KiB slot");
+static_assert(sizeof(BaldurFlightRec) <= kFlightRecSlotSize, "Flight recorder exceeds 16 KiB slot");
 
 static RegWin              gFlightWin = {};
+static volatile uint8_t   *gFlightBase = nullptr;
 static volatile BaldurFlightRec *gFlightRec = nullptr;
+static BaldurFlightRec     gFlightPrevCopies[kFlightRecReplicas]{};
 static BaldurFlightRec     gFlightPrevScratch{};
-static char                gLastFlightSummary[1024] = {};
+static char                gLastFlightSummary[2048] = {};
+
+static inline volatile BaldurFlightRec *flightReplicaAt(volatile uint8_t *base, uint32_t idx) {
+	return reinterpret_cast<volatile BaldurFlightRec *>(base + (size_t)idx * kFlightRecStride);
+}
 
 static uint32_t flightChecksumParts(const BaldurFlightRec &r, const char *text, uint32_t n) {
 	uint32_t h = 0x811C9DC5U;
@@ -213,89 +228,159 @@ static bool flightValid(const BaldurFlightRec &r) {
 	       flightChecksumParts(r, r.panic_text, r.panic_len) == r.checksum;
 }
 
+static void flightMajorityVote(BaldurFlightRec &out, const BaldurFlightRec copies[kFlightRecReplicas]) {
+	const auto *a = reinterpret_cast<const uint8_t *>(&copies[0]);
+	const auto *b = reinterpret_cast<const uint8_t *>(&copies[1]);
+	const auto *c = reinterpret_cast<const uint8_t *>(&copies[2]);
+	auto *dst = reinterpret_cast<uint8_t *>(&out);
+	for (size_t i = 0; i < sizeof(BaldurFlightRec); ++i) {
+		dst[i] = static_cast<uint8_t>((a[i] & b[i]) | (b[i] & c[i]) | (a[i] & c[i]));
+	}
+}
+
+static void flightWriteReplica(volatile BaldurFlightRec *rec, const BaldurFlightRec &src, size_t copyBytes) {
+	if (!rec) return;
+	if (copyBytes > sizeof(BaldurFlightRec)) copyBytes = sizeof(BaldurFlightRec);
+	rec->magic = 0U;
+	__asm__ volatile("dsb sy" ::: "memory");
+	auto *outBytes = reinterpret_cast<volatile uint8_t *>(rec);
+	const auto *inBytes = reinterpret_cast<const uint8_t *>(&src);
+	for (size_t i = 4U; i < copyBytes; ++i) outBytes[i] = inBytes[i];
+	__asm__ volatile("dsb sy" ::: "memory");
+	rec->magic = src.magic;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void initFlightRecorderOnce() {
 	if (gFlightRec) return;
-	IODeviceMemory *m = IODeviceMemory::withRange(kFlightRecPa, kFlightRecSize);
+	IODeviceMemory *m = IODeviceMemory::withRange(kFlightRecPa, kFlightRecTotalSize);
 	if (!m) return;
 	gFlightWin.map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
 	m->release();
 	if (!gFlightWin.map) return;
 	gFlightWin.va = reinterpret_cast<volatile uint8_t *>(gFlightWin.map->getVirtualAddress());
 	if (!gFlightWin.va) return;
-	auto *rec = reinterpret_cast<volatile BaldurFlightRec *>(gFlightWin.va);
 
-	/* Snapshot previous boot record into BSS (zero stack bloat) before re-arming. */
+	/* Snapshot all 3 replicas into BSS (zero stack bloat) before re-arming. */
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(flightReplicaAt(gFlightWin.va, r));
+		uint8_t *dst = reinterpret_cast<uint8_t *>(&gFlightPrevCopies[r]);
+		for (size_t i = 0; i < sizeof(BaldurFlightRec); ++i) dst[i] = src[i];
+	}
+
 	BaldurFlightRec &prev = gFlightPrevScratch;
 	memset(&prev, 0, sizeof(prev));
-	const uint32_t mag = rec->magic;
-	const uint32_t ver = rec->version;
-	const bool maybePanic = (mag == kFlightMagicPanic) || ((mag & 0x00FFFFFFU) == 0x004C504EU) ||
-	    (rec->panic_flag == 1U && rec->panic_len > 0U && rec->panic_len <= kFlightPanicCap);
-	if (((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) || maybePanic) {
-		const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(rec);
-		uint8_t *dst = reinterpret_cast<uint8_t *>(&prev);
-		for (size_t i = 0; i < sizeof(prev); ++i) dst[i] = src[i];
-		if (flightValid(prev)) {
-			const char *kind = (prev.magic == kFlightMagicPanic || prev.panic_flag) ? "panic" : "heartbeat";
-			int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
-			    "prev=%s seq=%u up_ms=%llu cpu_dC=%d gpu_dC=%d d0/d1=%u/%u gpu_cap=%u "
-			    "tier=%u/%u batt=%dmV/%dmA ext=%d eff=%u plen=%u",
-			    kind, prev.seq, (unsigned long long)prev.uptime_ms,
-			    prev.cpu_dc, prev.gpu_dc, prev.d0_mhz, prev.d1_mhz, prev.gpu_cap_mhz,
-			    prev.cpu_tier, prev.gpu_tier, prev.batt_mv, prev.batt_ma,
-			    prev.ext_pwr, prev.eff_mode, prev.panic_len);
-			if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
-			    prev.panic_flag && prev.panic_len > 0U) {
-				off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");
-				uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
-				uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
-				for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
-					char ch = prev.panic_text[i];
-					if (ch == '\r' || ch == '\n') ch = ' ';
-					else if (ch < 0x20 || ch > 0x7e) ch = '.';
-					gLastFlightSummary[off++] = ch;
-				}
-				gLastFlightSummary[off] = '\0';
-			}
-			baldur_boot_log("BALDUR-FLIGHT: %s\n", gLastFlightSummary);
-		} else if (maybePanic && prev.panic_len > 0U && prev.panic_len <= kFlightPanicCap) {
-			/* Tolerate single-bit DRAM retention flips on hard panic reset so we never lose the backtrace. */
-			int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
-			    "prev=panic-raw magic=0x%08x ver=%u seq=%u up_ms=%llu plen=%u | ",
-			    mag, ver, prev.seq, (unsigned long long)prev.uptime_ms, prev.panic_len);
-			if (off > 0 && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary)) {
-				uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
-				uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
-				for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
-					char ch = prev.panic_text[i];
-					if (ch == '\r' || ch == '\n') ch = ' ';
-					else if (ch < 0x20 || ch > 0x7e) ch = '.';
-					gLastFlightSummary[off++] = ch;
-				}
-				gLastFlightSummary[off] = '\0';
-			}
-			baldur_boot_log("BALDUR-FLIGHT: %s\n", gLastFlightSummary);
-		} else {
-			snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=corrupt magic=0x%08x ver=%u", mag, ver);
+	const char *recoveredKind = nullptr;
+
+	/* 1. Prefer any intact panic replica; 2. else bit-wise 2-of-3 TMR majority vote;
+	 * 3. else torn-write panic replica (even if 2 other replicas hold an older heartbeat);
+	 * 4. else any intact heartbeat replica; 5. else majority-voted raw panic tail. */
+	int bestPanic = -1, bestLive = -1, tornPanic = -1;
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		const BaldurFlightRec &c = gFlightPrevCopies[r];
+		if (c.panic_flag == 1U && c.panic_len > 0U && c.panic_len <= kFlightPanicCap &&
+		    __builtin_popcount(c.magic ^ kFlightMagicPanic) <= 4) {
+			if (tornPanic < 0 || c.seq > gFlightPrevCopies[tornPanic].seq) tornPanic = (int)r;
 		}
+		if (!flightValid(c)) continue;
+		if (c.magic == kFlightMagicPanic || c.panic_flag) {
+			if (bestPanic < 0 || c.seq > gFlightPrevCopies[bestPanic].seq) bestPanic = (int)r;
+		} else {
+			if (bestLive < 0 || c.seq > gFlightPrevCopies[bestLive].seq) bestLive = (int)r;
+		}
+	}
+	if (bestPanic >= 0) {
+		prev = gFlightPrevCopies[bestPanic];
+		recoveredKind = "panic";
+	} else {
+		flightMajorityVote(prev, gFlightPrevCopies);
+		if (flightValid(prev) && (prev.magic == kFlightMagicPanic || prev.panic_flag)) {
+			recoveredKind = "panic-tmr";
+		} else if (tornPanic >= 0) {
+			/* Torn panic write (reset cut off after replica 0): never let two older heartbeats mask a panic. */
+			prev = gFlightPrevCopies[tornPanic];
+		} else if (flightValid(prev)) {
+			recoveredKind = "heartbeat-tmr";
+		} else if (bestLive >= 0) {
+			prev = gFlightPrevCopies[bestLive];
+			recoveredKind = "heartbeat";
+		}
+	}
+
+	const uint32_t mag = prev.magic;
+	const uint32_t ver = prev.version;
+	const bool maybePanic = (mag == kFlightMagicPanic) || (__builtin_popcount(mag ^ kFlightMagicPanic) <= 4) ||
+	    (prev.panic_flag == 1U && prev.panic_len > 0U && prev.panic_len <= kFlightPanicCap);
+	auto logFlightChunks = [](const char *s) {
+		const size_t total = strlen(s);
+		if (total <= 300U) {
+			baldur_boot_log("BALDUR-FLIGHT: %s\n", s);
+			return;
+		}
+		for (size_t off = 0, part = 0; off < total; off += 256U, ++part) {
+			char chunk[260];
+			size_t n = total - off;
+			if (n > 256U) n = 256U;
+			memcpy(chunk, s + off, n);
+			chunk[n] = '\0';
+			baldur_boot_log("BALDUR-FLIGHT[%zu]: %s\n", part, chunk);
+		}
+	};
+	if (recoveredKind != nullptr) {
+		int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
+		    "prev=%s seq=%u up_ms=%llu cpu_dC=%d gpu_dC=%d d0/d1=%u/%u gpu_cap=%u "
+		    "tier=%u/%u batt=%dmV/%dmA ext=%d eff=%u plen=%u ifpc=%08x",
+		    recoveredKind, prev.seq, (unsigned long long)prev.uptime_ms,
+		    prev.cpu_dc, prev.gpu_dc, prev.d0_mhz, prev.d1_mhz, prev.gpu_cap_mhz,
+		    prev.cpu_tier, prev.gpu_tier, prev.batt_mv, prev.batt_ma,
+		    prev.ext_pwr, prev.eff_mode, prev.panic_len,
+		    prev.reserved[1] == ~prev.reserved[0] ? prev.reserved[0] : 0u);
+		if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
+		    prev.panic_flag && prev.panic_len > 0U) {
+			off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");
+			uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
+			uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
+			for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
+				char ch = prev.panic_text[i];
+				if (ch == '\r' || ch == '\n') ch = ' ';
+				else if (ch < 0x20 || ch > 0x7e) ch = '.';
+				gLastFlightSummary[off++] = ch;
+			}
+			gLastFlightSummary[off] = '\0';
+		}
+		logFlightChunks(gLastFlightSummary);
+	} else if (maybePanic && prev.panic_len > 0U && prev.panic_len <= kFlightPanicCap) {
+		int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
+		    "prev=panic-raw magic=0x%08x ver=%u seq=%u up_ms=%llu plen=%u | ",
+		    mag, ver, prev.seq, (unsigned long long)prev.uptime_ms, prev.panic_len);
+		if (off > 0 && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary)) {
+			uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
+			uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
+			for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
+				char ch = prev.panic_text[i];
+				if (ch == '\r' || ch == '\n') ch = ' ';
+				else if (ch < 0x20 || ch > 0x7e) ch = '.';
+				gLastFlightSummary[off++] = ch;
+			}
+			gLastFlightSummary[off] = '\0';
+		}
+		logFlightChunks(gLastFlightSummary);
+	} else if ((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) {
+		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=corrupt magic=0x%08x ver=%u", mag, ver);
 	} else {
 		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x", mag);
 	}
 
-	/* Arm live slot atomically with a valid initial checksum (reusing BSS scratch, never stack). */
+	/* Arm all 3 live replicas atomically with a valid initial checksum (BSS scratch, never stack). */
 	memset(&prev, 0, sizeof(prev));
 	prev.magic = kFlightMagicLive;
 	prev.version = kFlightVersion;
 	prev.checksum = flightChecksumParts(prev, prev.panic_text, 0U);
-	rec->magic = 0U;
-	__asm__ volatile("dsb sy" ::: "memory");
-	auto *outBytes = reinterpret_cast<volatile uint8_t *>(rec);
-	const auto *inBytes = reinterpret_cast<const uint8_t *>(&prev);
-	for (size_t i = 4U; i < sizeof(prev); ++i) outBytes[i] = inBytes[i];
-	__asm__ volatile("dsb sy" ::: "memory");
-	rec->magic = kFlightMagicLive;
-	__asm__ volatile("dsb sy" ::: "memory");
-	__atomic_store_n(&gFlightRec, rec, __ATOMIC_RELEASE);
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		flightWriteReplica(flightReplicaAt(gFlightWin.va, r), prev, sizeof(BaldurFlightRec));
+	}
+	__atomic_store_n(&gFlightBase, gFlightWin.va, __ATOMIC_RELEASE);
+	__atomic_store_n(&gFlightRec, flightReplicaAt(gFlightWin.va, 0U), __ATOMIC_RELEASE);
 }
 static RegWin   gGccWin   = {};
 static RegWin   gSpmiObsWin = {};
@@ -940,6 +1025,18 @@ bool readSmemPon403(uint32_t *lo, uint32_t *hi, uint32_t *szOut, const char **sr
 }
 
 } /* namespace */
+extern "C" int baldur_ifpc_mark(uint32_t word)
+{
+	auto *base = __atomic_load_n(&gFlightBase, __ATOMIC_ACQUIRE);
+	if (!base) return 0;
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		auto *rec = flightReplicaAt(base, r);
+		rec->reserved[0] = word;
+		rec->reserved[1] = ~word;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	return 1;
+}
 
 extern "C" void
 baldur_boot_log(const char *fmt, ...)
@@ -1026,9 +1123,10 @@ baldur_flight_record_heartbeat(uint64_t uptime_ms,
                                int32_t batt_mv, int32_t batt_ma,
                                int ext_pwr, uint32_t eff_mode)
 {
-	volatile BaldurFlightRec *rec = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
-	if (!rec || rec->panic_flag) return;
-	const uint32_t seq = rec->seq + 1U;
+	volatile uint8_t *base = __atomic_load_n(&gFlightBase, __ATOMIC_ACQUIRE);
+	volatile BaldurFlightRec *rec0 = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
+	if (!base || !rec0 || rec0->panic_flag) return;
+	const uint32_t seq = rec0->seq + 1U;
 	uint32_t h = 0x811C9DC5U;
 	auto mix = [&h](uint32_t v) { h ^= v; h *= 0x01000193U; };
 	mix(kFlightMagicLive); mix(kFlightVersion); mix(seq); mix(0U);
@@ -1040,42 +1138,46 @@ baldur_flight_record_heartbeat(uint64_t uptime_ms,
 	mix(static_cast<uint32_t>(batt_mv)); mix(static_cast<uint32_t>(batt_ma));
 	mix(static_cast<uint32_t>(ext_pwr)); mix(eff_mode); mix(0U);
 
-	rec->magic       = kFlightMagicLive;
-	rec->version     = kFlightVersion;
-	rec->seq         = seq;
-	rec->panic_flag  = 0U;
-	rec->uptime_ms   = uptime_ms;
-	rec->cpu_dc      = cpu_dc;
-	rec->gpu_dc      = gpu_dc;
-	rec->d0_mhz      = d0_mhz;
-	rec->d1_mhz      = d1_mhz;
-	rec->gpu_cap_mhz = gpu_cap_mhz;
-	rec->cpu_tier    = cpu_tier;
-	rec->gpu_tier    = gpu_tier;
-	rec->batt_mv     = batt_mv;
-	rec->batt_ma     = batt_ma;
-	rec->ext_pwr     = ext_pwr;
-	rec->eff_mode    = eff_mode;
-	rec->panic_len   = 0U;
-	rec->checksum    = h;
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		volatile BaldurFlightRec *rec = flightReplicaAt(base, r);
+		rec->magic       = kFlightMagicLive;
+		rec->version     = kFlightVersion;
+		rec->seq         = seq;
+		rec->panic_flag  = 0U;
+		rec->uptime_ms   = uptime_ms;
+		rec->cpu_dc      = cpu_dc;
+		rec->gpu_dc      = gpu_dc;
+		rec->d0_mhz      = d0_mhz;
+		rec->d1_mhz      = d1_mhz;
+		rec->gpu_cap_mhz = gpu_cap_mhz;
+		rec->cpu_tier    = cpu_tier;
+		rec->gpu_tier    = gpu_tier;
+		rec->batt_mv     = batt_mv;
+		rec->batt_ma     = batt_ma;
+		rec->ext_pwr     = ext_pwr;
+		rec->eff_mode    = eff_mode;
+		rec->panic_len   = 0U;
+		rec->checksum    = h;
+	}
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 extern "C" void
 baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring_cap)
 {
-	volatile BaldurFlightRec *rec = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
-	if (!rec || !ring || ring_cap == 0U || (ring_cap & (ring_cap - 1U)) != 0U) return;
+	volatile uint8_t *base = __atomic_load_n(&gFlightBase, __ATOMIC_ACQUIRE);
+	volatile BaldurFlightRec *rec0 = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
+	if (!base || !rec0 || !ring || ring_cap == 0U || (ring_cap & (ring_cap - 1U)) != 0U) return;
 	const uint32_t mask = ring_cap - 1U;
 	uint32_t n = ring_pos < ring_cap ? ring_pos : ring_cap;
 	if (n > kFlightPanicCap) n = kFlightPanicCap;
 	const uint32_t start = ring_pos - n;
-	const uint32_t seq = rec->seq + 1U;
-	const uint64_t up  = rec->uptime_ms;
-	const int32_t  cdc = rec->cpu_dc, gdc = rec->gpu_dc;
-	const uint32_t d0  = rec->d0_mhz, d1 = rec->d1_mhz, gcap = rec->gpu_cap_mhz;
-	const uint32_t ct  = rec->cpu_tier, gt = rec->gpu_tier, eff = rec->eff_mode;
-	const int32_t  bmv = rec->batt_mv, bma = rec->batt_ma, ext = rec->ext_pwr;
+	const uint32_t seq = rec0->seq + 1U;
+	const uint64_t up  = rec0->uptime_ms;
+	const int32_t  cdc = rec0->cpu_dc, gdc = rec0->gpu_dc;
+	const uint32_t d0  = rec0->d0_mhz, d1 = rec0->d1_mhz, gcap = rec0->gpu_cap_mhz;
+	const uint32_t ct  = rec0->cpu_tier, gt = rec0->gpu_tier, eff = rec0->eff_mode;
+	const int32_t  bmv = rec0->batt_mv, bma = rec0->batt_ma, ext = rec0->ext_pwr;
 
 	uint32_t h = 0x811C9DC5U;
 	auto mix = [&h](uint32_t v) { h ^= v; h *= 0x01000193U; };
@@ -1087,18 +1189,35 @@ baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring
 	mix(static_cast<uint32_t>(ext)); mix(eff); mix(n);
 	for (uint32_t i = 0; i < n; ++i) {
 		uint8_t ch = ring[(start + i) & mask];
-		rec->panic_text[i] = static_cast<char>(ch);
 		h ^= ch;
 		h *= 0x01000193U;
 	}
-	rec->version    = kFlightVersion;
-	rec->seq        = seq;
-	rec->panic_flag = 1U;
-	rec->panic_len  = n;
-	rec->checksum   = h;
-	__asm__ volatile("dsb sy" ::: "memory");
-	rec->magic      = kFlightMagicPanic;
-	__asm__ volatile("dsb sy" ::: "memory");
+	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		volatile BaldurFlightRec *rec = flightReplicaAt(base, r);
+		rec->version     = kFlightVersion;
+		rec->seq         = seq;
+		rec->panic_flag  = 1U;
+		rec->uptime_ms   = up;
+		rec->cpu_dc      = cdc;
+		rec->gpu_dc      = gdc;
+		rec->d0_mhz      = d0;
+		rec->d1_mhz      = d1;
+		rec->gpu_cap_mhz = gcap;
+		rec->cpu_tier    = ct;
+		rec->gpu_tier    = gt;
+		rec->batt_mv     = bmv;
+		rec->batt_ma     = bma;
+		rec->ext_pwr     = ext;
+		rec->eff_mode    = eff;
+		rec->panic_len   = n;
+		rec->checksum    = h;
+		for (uint32_t i = 0; i < n; ++i) {
+			rec->panic_text[i] = static_cast<char>(ring[(start + i) & mask]);
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+		rec->magic       = kFlightMagicPanic;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
 }
 
 #ifdef KERNEL
@@ -1106,7 +1225,7 @@ static int
 baldur_last_flight_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	char buf[1024];
+	char buf[2048];
 	size_t n = baldur_get_last_flight(buf, sizeof(buf));
 	if (n == 0U) {
 		const char empty[] = "none";
@@ -1756,6 +1875,40 @@ baldur_rpmh_vote_cam_front_isolated_rails(bool enable)
 namespace {
 constexpr uint32_t kMmOwnerVideo = (1U << 0);
 constexpr uint32_t kMmOwnerCam   = (1U << 1);
+constexpr uint32_t kMmOwnerCdsp  = (1U << 2);
+
+static QcomRpmhResource gMxcArc = {};
+static uint32_t gMxcNom = 0U, gMxcRestore = 0U;
+static uint32_t gMm1Addr = 0U;
+static uint32_t gMxcOwnerMask = 0U;
+static uint32_t gMm1OwnerMask = 0U;
+
+void ensureMxcAndMm1Locked()
+{
+	if (gMxcArc.address && gMm1Addr) return;
+	RegWin db = {};
+	if (!mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) return;
+	if (!gMm1Addr) gMm1Addr = cmdDbFind(db.va, "MM1");
+	auto *copy = static_cast<uint8_t *>(IOMallocData(BALDUR_CMD_DB_SIZE));
+	if (copy) {
+		for (uint32_t i = 0; i < BALDUR_CMD_DB_SIZE; i += 4U) {
+			const uint32_t w = rd32(db.va, i);
+			memcpy(copy + i, &w, sizeof(w));
+		}
+		QcomRpmhResource r = {};
+		if (!gMxcArc.address &&
+		    qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "mxc.lvl", &r) == 0 &&
+		    r.address && r.level_count) {
+			uint32_t nomIdx = 0U;
+			if (qcom_rpmh_level_index(&r, 256U, &nomIdx) == 0) {
+				gMxcArc = r;
+				gMxcNom = nomIdx;
+			}
+		}
+		IOFreeData(copy, BALDUR_CMD_DB_SIZE);
+	}
+	unmapWin(db);
+}
 
 int voteSharedMmRails(uint32_t ownerBit, bool enable)
 {
@@ -1763,39 +1916,11 @@ int voteSharedMmRails(uint32_t ownerBit, bool enable)
 	if (!l) return -ENOMEM;
 	IOLockLock(l);
 
-	static QcomRpmhResource gMxcArc = {};
-	static uint32_t gMxcNom = 0U, gMxcRestore = 0U;
-	static uint32_t gMm1Addr = 0U;
-	static uint32_t gMxcOwnerMask = 0U;
-
 	if (!resolveMdpRail(gMdpRail)) {
 		IOLockUnlock(l);
 		return -ENOENT;
 	}
-	if (!gMxcArc.address || !gMm1Addr) {
-		RegWin db = {};
-		if (mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) {
-			if (!gMm1Addr) gMm1Addr = cmdDbFind(db.va, "MM1");
-			auto *copy = static_cast<uint8_t *>(IOMallocData(BALDUR_CMD_DB_SIZE));
-			if (copy) {
-				for (uint32_t i = 0; i < BALDUR_CMD_DB_SIZE; i += 4U) {
-					const uint32_t w = rd32(db.va, i);
-					memcpy(copy + i, &w, sizeof(w));
-				}
-				QcomRpmhResource r = {};
-				if (qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "mxc.lvl", &r) == 0 &&
-				    r.address && r.level_count) {
-					uint32_t nomIdx = 0U;
-					if (qcom_rpmh_level_index(&r, 256U, &nomIdx) == 0) {
-						gMxcArc = r;
-						gMxcNom = nomIdx;
-					}
-				}
-				IOFreeData(copy, BALDUR_CMD_DB_SIZE);
-			}
-			unmapWin(db);
-		}
-	}
+	ensureMxcAndMm1Locked();
 
 	RegWin rsc = {};
 	if (!mapWin(rsc, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE) ||
@@ -1807,7 +1932,7 @@ int voteSharedMmRails(uint32_t ownerBit, bool enable)
 
 	bool ok = true;
 	if (enable) {
-		const bool firstOwner = (gMxcOwnerMask == 0U);
+		const bool firstMxc = (gMxcOwnerMask == 0U);
 		/* Raise mmcx.lvl to at least NOM (256), never lowering active MDP TURBO. */
 		uint32_t curMmcx = ~0U;
 		if (rscTransferLocked(rsc.va, &gMdpRail.arc.address, nullptr, 1U, &curMmcx) &&
@@ -1822,9 +1947,9 @@ int voteSharedMmRails(uint32_t ownerBit, bool enable)
 			uint32_t curMxc = ~0U;
 			if (rscTransferLocked(rsc.va, &gMxcArc.address, nullptr, 1U, &curMxc) &&
 			    curMxc < gMxcArc.level_count && curMxc < gMxcNom) {
-				if (firstOwner) gMxcRestore = curMxc;
+				if (firstMxc) gMxcRestore = curMxc;
 				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcNom, 1U);
-			} else if (firstOwner && curMxc < gMxcArc.level_count) {
+			} else if (firstMxc && curMxc < gMxcArc.level_count) {
 				gMxcRestore = curMxc;
 			}
 		}
@@ -1834,18 +1959,19 @@ int voteSharedMmRails(uint32_t ownerBit, bool enable)
 		}
 		if (ok) {
 			gMxcOwnerMask |= ownerBit;
+			gMm1OwnerMask |= ownerBit;
 		}
 	} else {
-		const bool wasHeld = (gMxcOwnerMask & ownerBit) != 0U;
+		const bool wasMxc = (gMxcOwnerMask & ownerBit) != 0U;
+		const bool wasMm1 = (gMm1OwnerMask & ownerBit) != 0U;
 		gMxcOwnerMask &= ~ownerBit;
-		if (wasHeld && gMxcOwnerMask == 0U) {
-			if (gMm1Addr) {
-				const uint32_t vote = 0U;
-				(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
-			}
-			if (gMxcArc.address) {
-				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcRestore, 1U);
-			}
+		gMm1OwnerMask &= ~ownerBit;
+		if (wasMm1 && gMm1OwnerMask == 0U && gMm1Addr) {
+			const uint32_t vote = 0U;
+			(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
+		}
+		if (wasMxc && gMxcOwnerMask == 0U && gMxcArc.address) {
+			(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcRestore, 1U);
 		}
 		/* Never lower mmcx.lvl below display NOM / active MDP boost. */
 	}
@@ -1867,6 +1993,173 @@ extern "C" int
 baldur_rpmh_vote_camcc_rails(bool enable)
 {
 	return voteSharedMmRails(kMmOwnerCam, enable);
+}
+
+extern "C" int
+baldur_rpmh_vote_cdsp_proxy(bool enable)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	static bool gCdspResResolved = false;
+	static QcomRpmhResource gCxArc = {}, gNspArc = {}, gXoArc = {};
+	static uint32_t gCxTarget = 0U, gCxRestore = 0U;
+	static uint32_t gMxcMax = 0U;
+	static uint32_t gNspTarget = 0U, gXoTarget = 0U;
+	static uint32_t gBcmCo0 = 0U, gBcmSh1 = 0U, gBcmSh0 = 0U, gBcmMc0 = 0U;
+	static bool gCdspProxyActive = false;
+
+	ensureMxcAndMm1Locked();
+	if (!gCdspResResolved) {
+		RegWin db = {};
+		if (mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) {
+			/* SM8850P Kaanapali CDSP interconnect path (kaanapali.dtsi + kaanapali.c):
+			 *   nsp_noc MASTER_CDSP_PROC -> mc_virt SLAVE_EBI1
+			 *   BCMs: CO0 (nsp_noc, enable_mask=BIT(0)), SH1 (gem_noc, enable_mask=BIT(0)),
+			 *         SH0 (llcc), MC0 (ebi). */
+			gBcmCo0 = cmdDbFind(db.va, "CO0");
+			gBcmSh1 = cmdDbFind(db.va, "SH1");
+			gBcmSh0 = cmdDbFind(db.va, "SH0");
+			gBcmMc0 = cmdDbFind(db.va, "MC0");
+			auto *copy = static_cast<uint8_t *>(IOMallocData(BALDUR_CMD_DB_SIZE));
+			if (copy) {
+				for (uint32_t i = 0; i < BALDUR_CMD_DB_SIZE; i += 4U) {
+					const uint32_t w = rd32(db.va, i);
+					memcpy(copy + i, &w, sizeof(w));
+				}
+				/* Match upstream qcom_q6v5_pas.c (INT_MAX) & wuji_adsp_pas_proto.c (0xFFFFFFFFU):
+				 * vote MAX corner (level_count - 1) on all CDSP proxy rails during cold-boot. */
+				QcomRpmhResource r = {};
+				if (qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "cx.lvl", &r) == 0 &&
+				    r.address && r.level_count) {
+					gCxArc = r;
+					gCxTarget = r.level_count - 1U;
+				}
+				memset(&r, 0, sizeof(r));
+				if (qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "nsp.lvl", &r) == 0 &&
+				    r.address && r.level_count) {
+					gNspArc = r;
+					gNspTarget = r.level_count - 1U;
+				}
+				memset(&r, 0, sizeof(r));
+				if (qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "xo.lvl", &r) == 0 &&
+				    r.address && r.level_count) {
+					gXoArc = r;
+					gXoTarget = r.level_count - 1U;
+				}
+				IOFreeData(copy, BALDUR_CMD_DB_SIZE);
+			}
+			unmapWin(db);
+			gMxcMax = (gMxcArc.address && gMxcArc.level_count) ? (gMxcArc.level_count - 1U) : gMxcNom;
+			gCdspResResolved = true;
+		}
+	}
+
+	if (!gNspArc.address || !gCxArc.address) {
+		IOLockUnlock(l);
+		return -ENOENT;
+	}
+
+	RegWin rsc = {};
+	if (!mapWin(rsc, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE) ||
+	    !acquireDrv2Lock(2000U)) {
+		unmapWin(rsc);
+		IOLockUnlock(l);
+		return -EBUSY;
+	}
+
+	bool ok = true;
+	uint32_t cxPrev = 0U, mxcPrev = 0U;
+	bool co0Ok = false, sh1Ok = false, sh0Ok = false, mc0Ok = false;
+	if (enable) {
+		if (!gCdspProxyActive) {
+			if (gXoArc.address) {
+				uint32_t curXo = ~0U;
+				if (!rscTransferLocked(rsc.va, &gXoArc.address, nullptr, 1U, &curXo) ||
+				    curXo < gXoTarget) {
+					(void)rscTransferLocked(rsc.va, &gXoArc.address, &gXoTarget, 1U);
+				}
+			}
+			uint32_t curCx = ~0U;
+			if (rscTransferLocked(rsc.va, &gCxArc.address, nullptr, 1U, &curCx) &&
+			    curCx < gCxArc.level_count) {
+				cxPrev = curCx;
+				gCxRestore = curCx;
+				if (curCx < gCxTarget) {
+					ok = rscTransferLocked(rsc.va, &gCxArc.address, &gCxTarget, 1U) && ok;
+				}
+			} else {
+				gCxRestore = gCxTarget;
+				ok = rscTransferLocked(rsc.va, &gCxArc.address, &gCxTarget, 1U) && ok;
+			}
+			if (gMxcArc.address) {
+				const bool firstMxc = (gMxcOwnerMask == 0U);
+				const uint32_t wantMxc = gMxcMax ? gMxcMax : gMxcNom;
+				uint32_t curMxc = ~0U;
+				if (rscTransferLocked(rsc.va, &gMxcArc.address, nullptr, 1U, &curMxc) &&
+				    curMxc < gMxcArc.level_count) {
+					mxcPrev = curMxc;
+					if (firstMxc) gMxcRestore = curMxc;
+					if (curMxc < wantMxc) {
+						ok = rscTransferLocked(rsc.va, &gMxcArc.address, &wantMxc, 1U) && ok;
+					}
+				} else {
+					if (firstMxc) gMxcRestore = gMxcNom;
+					ok = rscTransferLocked(rsc.va, &gMxcArc.address, &wantMxc, 1U) && ok;
+				}
+				gMxcOwnerMask |= kMmOwnerCdsp;
+			}
+			ok = rscTransferLocked(rsc.va, &gNspArc.address, &gNspTarget, 1U) && ok;
+
+			/* Kaanapali BCM votes: enable_mask=BIT(0) BCMs (CO0, SH1) require bit 0 = 1
+			 * (0x60000001U, matching CN0/MM1); bandwidth BCMs (SH0, MC0) use 0x400/0x400. */
+			const uint32_t bcmEn = 0x60000001U;
+			const uint32_t bcmBw = 0x60000000U | (0x400U << 14) | 0x400U;
+			if (gBcmCo0) co0Ok = rscTransferLocked(rsc.va, &gBcmCo0, &bcmEn, 1U);
+			if (gBcmSh1) sh1Ok = rscTransferLocked(rsc.va, &gBcmSh1, &bcmEn, 1U);
+			if (gBcmSh0) sh0Ok = rscTransferLocked(rsc.va, &gBcmSh0, &bcmBw, 1U);
+			if (gBcmMc0) mc0Ok = rscTransferLocked(rsc.va, &gBcmMc0, &bcmBw, 1U);
+			if (gBcmCo0 && !co0Ok) ok = false;
+
+			if (ok) gCdspProxyActive = true;
+			baldur_boot_log("BALDUR-PWR: CDSP proxy en=1 cx=%x(%u->%u) mxc=%x(%u->%u) nsp=%x(%u) "
+			                "CO0=%x(%u) SH1=%x(%u) SH0=%x(%u) MC0=%x(%u) ok=%u\n",
+			                gCxArc.address, cxPrev, gCxTarget,
+			                gMxcArc.address, mxcPrev, gMxcMax ? gMxcMax : gMxcNom,
+			                gNspArc.address, gNspTarget,
+			                gBcmCo0, (unsigned)co0Ok, gBcmSh1, (unsigned)sh1Ok,
+			                gBcmSh0, (unsigned)sh0Ok, gBcmMc0, (unsigned)mc0Ok, (unsigned)ok);
+		}
+	} else if (gCdspProxyActive) {
+		gCdspProxyActive = false;
+		const uint32_t zero = 0U;
+		const uint32_t bcmClear = 0x40000000U; /* commit=1, valid=0, x=0, y=0 */
+		/* Drop ONLY CDSP-private nsp.lvl and CO0 (nsp_noc) on HANDOVER.
+		 * SAFETY INVARIANT: NEVER clear shared SH1, SH0, or MC0 on APPS DRV2! */
+		(void)rscTransferLocked(rsc.va, &gNspArc.address, &zero, 1U);
+		if (gBcmCo0) co0Ok = rscTransferLocked(rsc.va, &gBcmCo0, &bcmClear, 1U);
+		/* Release CDSP mxc refcount: drop to gMxcNom if Video/Cam still active, else restore. */
+		const bool wasMxc = (gMxcOwnerMask & kMmOwnerCdsp) != 0U;
+		gMxcOwnerMask &= ~kMmOwnerCdsp;
+		if (wasMxc && gMxcArc.address) {
+			const uint32_t mxcTarget = (gMxcOwnerMask != 0U) ? gMxcNom : gMxcRestore;
+			if (mxcTarget < gMxcArc.level_count) {
+				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &mxcTarget, 1U);
+			}
+		}
+		/* Restore cx.lvl to saved pre-vote index (strictly NEVER write 0). */
+		if (gCxRestore > 0U && gCxRestore < gCxArc.level_count) {
+			(void)rscTransferLocked(rsc.va, &gCxArc.address, &gCxRestore, 1U);
+		}
+		baldur_boot_log("BALDUR-PWR: CDSP proxy en=0 nsp->0 CO0_clr=%u cx->%u mxc_owners=0x%x\n",
+		                (unsigned)co0Ok, gCxRestore, gMxcOwnerMask);
+	}
+
+	releaseDrv2Lock();
+	unmapWin(rsc);
+	IOLockUnlock(l);
+	return ok ? 0 : -EIO;
 }
 
 extern "C" uint32_t
@@ -2733,4 +3026,77 @@ baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_le
 	*out_buf = buf;
 	*out_len = sz;
 	return 0;
+}
+
+extern "C" int
+baldur_ufs_read_dsp_fw(const char *rel_path, uint8_t **out_buf, size_t *out_len)
+{
+	if (!rel_path || !out_buf || !out_len) return -EINVAL;
+	*out_buf = nullptr;
+	*out_len = 0U;
+	if (!baldur_dsp_fw_name_allowed(rel_path)) return -EACCES;
+	if (!native_ufs_part_find || !native_ufs_part_read) return -ENODEV;
+
+	const char pref = native_ufs_active_slot_suffix ? native_ufs_active_slot_suffix() : 'a';
+	const char slots[2] = {
+		(pref == 'b') ? 'b' : 'a',
+		(pref == 'b') ? 'a' : 'b',
+	};
+
+	IOLock *l = getAtomicLock(&gUfsLock);
+	if (!l) return -ENOMEM;
+	auto *ctx = static_cast<struct baldur_super_ctx *>(IOMallocData(sizeof(struct baldur_super_ctx)));
+	if (!ctx) return -ENOMEM;
+
+	int lastRc = -ENOENT;
+	for (unsigned si = 0U; si < 2U; ++si) {
+		char partName[12] = "dsp_a";
+		partName[4] = slots[si];
+		uint32_t dspLun = 0U;
+		uint64_t dspFirst = 0ULL, dspBlocks = 0ULL;
+		if (!native_ufs_part_find(partName, &dspLun, &dspFirst, &dspBlocks) ||
+		    dspBlocks < 4ULL) {
+			continue;
+		}
+
+		memset(ctx, 0, sizeof(struct baldur_super_ctx));
+		size_t sz = 0U;
+		uint32_t sbMagic = 0U;
+		IOLockLock(l);
+		int rc = baldur_raw_ext4_read_file(ctx, superLunBlockRead, &dspLun,
+		                                   dspFirst, dspBlocks, rel_path,
+		                                   nullptr, 0U, &sz, &sbMagic);
+		if (rc != BALDUR_SUPER_OK || sz == 0U || sz > BALDUR_SUPER_MAX_FW_BYTES) {
+			IOLockUnlock(l);
+			lastRc = rc != 0 ? rc : -ENOENT;
+			baldur_boot_log("BALDUR-UFS: %s %s rc=%d sz=%zu lun=%u first=%llu blks=%llu magic=0x%08x\n",
+			                partName, rel_path, rc, sz, dspLun,
+			                (unsigned long long)dspFirst, (unsigned long long)dspBlocks, sbMagic);
+			continue;
+		}
+		uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+		if (!buf) {
+			IOLockUnlock(l);
+			IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+			return -ENOMEM;
+		}
+		rc = baldur_raw_ext4_read_file(ctx, superLunBlockRead, &dspLun,
+		                               dspFirst, dspBlocks, rel_path,
+		                               buf, sz, &sz, nullptr);
+		IOLockUnlock(l);
+		if (rc != BALDUR_SUPER_OK) {
+			IOFreeData(buf, sz);
+			lastRc = rc;
+			continue;
+		}
+		IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+		baldur_boot_log("BALDUR-UFS: read %s:/%s (%zu B) from LUN%u\n",
+		                partName, rel_path, sz, dspLun);
+		*out_buf = buf;
+		*out_len = sz;
+		return 0;
+	}
+
+	IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+	return lastRc;
 }

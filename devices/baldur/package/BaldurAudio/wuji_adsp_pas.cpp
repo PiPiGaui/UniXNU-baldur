@@ -30,6 +30,7 @@
 
 extern "C" {
 #include "BaldurPasScm.h"
+#include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "wuji_adsp_pas.h"
 #include "wuji_adsp_pas_proto.h"
 #include "wuji_qcom_glink.h"
@@ -274,7 +275,8 @@ waitEvents(AdspRuntime *rt, uint32_t ms)
 void
 ringIpcc(AdspRuntime *rt, uint32_t client, uint32_t sig)
 {
-	wr32(rt->ipccW, QCOM_IPCC_SEND, qcom_ipcc_id(client, sig));
+	(void)rt;
+	(void)baldur_ipcc_send(static_cast<uint16_t>(client), static_cast<uint16_t>(sig));
 }
 
 void kickAop(void *ctx)   { ringIpcc(static_cast<AdspRuntime *>(ctx), QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP); }
@@ -282,22 +284,17 @@ void kickGlink(void *ctx) { ringIpcc(static_cast<AdspRuntime *>(ctx), QCOM_IPCC_
 void kickSmp2p(AdspRuntime *rt) { ringIpcc(rt, QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P); }
 
 void
-ipccIrq(void *ctx)
+adspIpccDispatch(void *ctx, uint16_t client, uint16_t signal)
 {
 	AdspRuntime *rt = static_cast<AdspRuntime *>(ctx);
-	if (!rt || !rt->ipccW.va) return;
+	if (!rt) return;
 	uint32_t bits = 0U;
-	for (unsigned n = 0U; n < 32U; ++n) {
-		const uint32_t id = rd32(rt->ipccW, QCOM_IPCC_RECV_ID);
-		if (id == QCOM_IPCC_NONE) break;
-		wr32(rt->ipccW, QCOM_IPCC_RECV_CLEAR, id);
-		if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) {
-			bits |= kEvSmp2p;
-		} else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
-			bits |= kEvGlink;
-		} else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
-			bits |= kEvAop;
-		}
+	if (client == QCOM_IPCC_CLIENT_LPASS && signal == QCOM_IPCC_SIGNAL_SMP2P) {
+		bits |= kEvSmp2p;
+	} else if (client == QCOM_IPCC_CLIENT_LPASS && signal == QCOM_IPCC_SIGNAL_GLINK_QMP) {
+		bits |= kEvGlink;
+	} else if (client == QCOM_IPCC_CLIENT_AOP && signal == QCOM_IPCC_SIGNAL_GLINK_QMP) {
+		bits |= kEvAop;
 	}
 	__atomic_fetch_add(&rt->diag.ipcc_irqs, 1U, __ATOMIC_RELAXED);
 	if (bits) wakeThread(rt, bits);
@@ -1045,21 +1042,15 @@ surveyHardware(AdspRuntime *rt)
 bool
 attachIpccIrq(AdspRuntime *rt)
 {
-	if (!armcpu_spi_attach) {
-		setFail(rt, WUJI_ADSP_STATE_DOORBELLS, -ENOSYS);
-		return false;
+	int rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P, &adspIpccDispatch, rt);
+	if (rc == 0) {
+		rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP, &adspIpccDispatch, rt);
 	}
-	/* Critical SM8850 IPCC requirement: enable client output in CLIENT_CONFIG (+0x08) */
-	wr32(rt->ipccW, QCOM_IPCC_CLIENT_CONFIG, rd32(rt->ipccW, QCOM_IPCC_CLIENT_CONFIG) | 1U);
-	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P));
-	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP));
-	wr32(rt->ipccW, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
-
-	uint32_t rb = 0U;
-	uint64_t router = 0ULL;
-	IOReturn ir = armcpu_spi_attach(WUJI_IRQ_IPCC_INTID, false, &ipccIrq, rt, &rb, &router);
-	if (ir != kIOReturnSuccess) {
-		setFail(rt, WUJI_ADSP_STATE_DOORBELLS, (int32_t)ir);
+	if (rc == 0) {
+		rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP, &adspIpccDispatch, rt);
+	}
+	if (rc != 0) {
+		setFail(rt, WUJI_ADSP_STATE_DOORBELLS, rc);
 		return false;
 	}
 	return true;

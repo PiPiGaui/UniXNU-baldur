@@ -262,6 +262,7 @@ static int receive_one(QcomGlink *g)
     const uint32_t avail = qcom_glink_rx_avail(&g->rx);
     uint8_t m[8];
     if (avail < 8) return 0;
+    barrier(); /* Observe the producer's head before reading payload. */
     rx_peek(&g->rx, 0, m, 8);
     const uint16_t cmd = (uint16_t)(m[0] | m[1] << 8), param1 = (uint16_t)(m[2] | m[3] << 8);
     const uint32_t param2 = le32(m + 4);

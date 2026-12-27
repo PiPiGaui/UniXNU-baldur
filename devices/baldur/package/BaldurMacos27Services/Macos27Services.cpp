@@ -38,6 +38,8 @@ extern "C" void baldur_usb_dp_start(void) __attribute__((weak_import));
 extern "C" void baldur_camera_start(void) __attribute__((weak_import));
 extern "C" void baldur_video_start(void) __attribute__((weak_import));
 extern "C" int baldur_video_wait_boot_completion(uint32_t timeout_ms) __attribute__((weak_import));
+extern "C" void baldur_cdsp_start(void) __attribute__((weak_import));
+extern "C" void baldur_ane_start(void);
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
@@ -329,6 +331,12 @@ extern "C" void native_baldur_services_start(void)
     if (baldur_video_start) {
         baldur_video_start();
     }
+
+    if (baldur_cdsp_start) {
+        baldur_cdsp_start();
+    }
+
+    baldur_ane_start();
 
     if (native_baldur_gop_display_start) {
         IOThread thr = IOCreateThread(gopDisplayStartThread, nullptr);

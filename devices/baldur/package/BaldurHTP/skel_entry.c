@@ -1,0 +1,208 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Baldur HTP v81 freestanding FastRPC skel entry (zero Hexagon SDK build dependency).
+ * Exposes `baldur_htp_skel_handle_invoke` over standard Qualcomm FastRPC ABI:
+ *   - open  (sc=0x00020001): returns handle=1
+ *   - close (sc=0x01000010): closes handle=1
+ *   - method 2 (sc=0x02000100): get_caps (0 in, 1 out: BhCaps 32B)
+ *   - method 3 (sc=0x03030100): exec_ops (in0=Op[], in1=X, in2=W, out0=Y)
+ *   - method 4 (sc=0x04020200): xor_smoke (in0=header[4]{magic,op,nonce,0}, in1=src, out0=dst, out1=receipt[5])
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include "bh.h"
+
+typedef struct {
+    void  *pv;
+    size_t nLen;
+} BhRpcBuf;
+
+typedef union {
+    BhRpcBuf buf;
+    uint64_t h64;
+    uint32_t h;
+} BhRpcArg;
+
+#ifdef __hexagon__
+_Static_assert(sizeof(BhRpcArg) == 8, "Hexagon 32-bit FastRPC arg ABI");
+extern int qurt_hvx_lock(int mode);
+extern int qurt_hvx_unlock(void);
+
+/* Freestanding hidden compiler-rt helpers so libbaldur_htp_skel.so has ZERO libc/libgcc deps! */
+__attribute__((visibility("hidden")))
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+
+__attribute__((visibility("hidden")))
+void *__hexagon_memcpy_likely_aligned_min32bytes_mult8bytes(void *dst, const void *src, size_t n)
+{
+    return memcpy(dst, src, n);
+}
+
+__attribute__((visibility("hidden")))
+uint32_t __hexagon_udivsi3(uint32_t a, uint32_t b)
+{
+    if (!b) return 0U;
+    uint32_t q = 0U, r = 0U;
+    for (int i = 31; i >= 0; --i) {
+        r = (r << 1) | ((a >> i) & 1U);
+        if (r >= b) { r -= b; q |= (1U << i); }
+    }
+    return q;
+}
+
+__attribute__((visibility("hidden")))
+float __extendhfsf2(uint16_t h)
+{
+    uint32_t sign = ((uint32_t)h & 0x8000U) << 16;
+    uint32_t exp  = (h >> 10) & 0x1FU;
+    uint32_t frac = h & 0x03FFU;
+    uint32_t bits;
+    if (exp == 0U) {
+        if (frac == 0U) {
+            bits = sign;
+        } else {
+            exp = 1U;
+            while ((frac & 0x0400U) == 0U) { frac <<= 1; exp--; }
+            frac &= 0x03FFU;
+            bits = sign | ((exp + 112U) << 23) | (frac << 13);
+        }
+    } else if (exp == 31U) {
+        bits = sign | 0x7F800000U | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112U) << 23) | (frac << 13);
+    }
+    union { uint32_t u; float f; } out = { bits };
+    return out.f;
+}
+
+__attribute__((visibility("hidden")))
+uint16_t __truncsfhf2(float f)
+{
+    union { float f; uint32_t u; } in = { f };
+    uint32_t u = in.u;
+    uint16_t sign = (uint16_t)((u >> 16) & 0x8000U);
+    int exp = (int)((u >> 23) & 0xFFU) - 127;
+    uint32_t frac = u & 0x007FFFFFU;
+    if (exp == 128) return (uint16_t)(sign | 0x7C00U | (frac ? 0x0200U : 0U));
+    if (exp > 15) return (uint16_t)(sign | 0x7BFFU);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        frac |= 0x00800000U;
+        uint32_t shift = (uint32_t)(-14 - exp + 13);
+        return (uint16_t)(sign | (frac >> shift));
+    }
+    uint32_t h = ((uint32_t)(exp + 15) << 10) | ((frac + 0x00001000U) >> 13);
+    if (h >= 0x7C00U) h = 0x7BFFU;
+    return (uint16_t)(sign | h);
+}
+#endif
+
+static uint8_t g_scratch[SLICE] __attribute__((aligned(128)));
+
+static int exec_plan(const Op *plan, U cnt,
+                     const B *x, U nx,
+                     const B *w, U nw,
+                     B *y, U ny)
+{
+    if (!plan || !cnt || cnt > 64U || !x || !y || !nx || !ny || nx > LIMIT || ny > LIMIT) {
+        return BAD;
+    }
+    Job jobs[64];
+    U top = 0U;
+    for (U i = 0U; i < cnt; ++i) {
+        Op d = plan[i];
+        Shape z;
+        int e = shape(d, &z);
+        if (e) return e;
+        U prev = d.x >> 31;
+        U off  = d.x & 0x7fffffffU;
+        if (((off | d.w | d.y) & 127U) || d.y < top ||
+            (L)off + z.xb > (prev ? top : (L)nx) ||
+            (L)d.w + z.wb > (L)nw ||
+            (L)d.y + z.yb > (L)ny) {
+            return BAD;
+        }
+        if (z.wb && !w) return BAD;
+        jobs[i] = (Job){ d, z, (prev ? y : x) + off, w ? (w + d.w) : NULL, y + d.y };
+        top = d.y + z.yb;
+    }
+
+#ifdef __hexagon__
+    if (qurt_hvx_lock(1) != 0) return 1;
+#endif
+    int rc = 0;
+    for (U i = 0U; i < cnt && !rc; ++i) {
+        rc = run(jobs[i], 0U, 1U, g_scratch);
+    }
+#ifdef __hexagon__
+    int urc = qurt_hvx_unlock();
+    if (!rc && urc) rc = urc;
+#endif
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
+{
+    if (!p) return BAD;
+    /* Standard FastRPC multi-domain open/close */
+    if (sc == 0x00020001U) {
+        p[2].h64 = 1ULL;
+        return 0;
+    }
+    if (sc == 0x01000010U) {
+        return (p[0].h64 == 1ULL) ? 0 : BAD;
+    }
+    if (h != 1ULL) return BAD;
+
+    /* Method 2: get_caps (0 in, 1 out) */
+    if (sc == 0x02000100U) {
+        if (!p[0].buf.pv || p[0].buf.nLen != sizeof(BhCaps)) return BAD;
+        BhCaps caps = { 1U, 81U, 128U, 1U, SLICE, 0U, 8192U, 64U };
+        __builtin_memcpy(p[0].buf.pv, &caps, sizeof(caps));
+        return 0;
+    }
+
+    /* Method 3: exec_ops (3 in: Op[], X, W; 1 out: Y) */
+    if (sc == 0x03030100U) {
+        if (!p[0].buf.pv || !p[0].buf.nLen || (p[0].buf.nLen % sizeof(Op)) != 0U) return BAD;
+        U cnt = (U)(p[0].buf.nLen / sizeof(Op));
+        return exec_plan((const Op *)p[0].buf.pv, cnt,
+                         (const B *)p[1].buf.pv, (U)p[1].buf.nLen,
+                         (const B *)p[2].buf.pv, (U)p[2].buf.nLen,
+                         (B *)p[3].buf.pv, (U)p[3].buf.nLen);
+    }
+
+    /* Method 4: xor_smoke (2 in: hdr[4], src; 2 out: dst, receipt[5]) */
+    if (sc == 0x04020200U) {
+        if (!p[0].buf.pv || p[0].buf.nLen != 16U ||
+            !p[1].buf.pv || !p[2].buf.pv || p[1].buf.nLen != p[2].buf.nLen ||
+            (p[1].buf.nLen & 3U) != 0U ||
+            !p[3].buf.pv || p[3].buf.nLen != 20U) {
+            return BAD;
+        }
+        const uint32_t *hdr = (const uint32_t *)p[0].buf.pv;
+        const uint32_t *src = (const uint32_t *)p[1].buf.pv;
+        uint32_t *dst       = (uint32_t *)p[2].buf.pv;
+        uint32_t *rcpt      = (uint32_t *)p[3].buf.pv;
+        const uint32_t key  = hdr[2];
+        const size_t nwords = p[1].buf.nLen >> 2;
+        for (size_t i = 0; i < nwords; ++i) {
+            dst[i] = src[i] ^ key;
+        }
+        rcpt[0] = hdr[0];
+        rcpt[1] = hdr[1];
+        rcpt[2] = hdr[2];
+        rcpt[3] = 81U;
+        rcpt[4] = 1U;
+        return 0;
+    }
+
+    return UNSUP;
+}

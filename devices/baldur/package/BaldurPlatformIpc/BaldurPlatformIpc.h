@@ -15,8 +15,20 @@
 extern "C" {
 #endif
 
-/* Shared Apps RSC DRV2 (0x18920000) atomic lock across GPU, ADSP, WCN, Camera, Display */
+/* Shared Apps RSC DRV2 (0x18920000) & AOSS QMP (0x0C300000) atomic locks */
 extern volatile uint32_t baldur_rpmh_drv2_owner;
+extern volatile uint32_t baldur_aoss_qmp_owner;
+
+/* Shared SM8850P IPCC (0x01106000, GIC SPI 246 / INTID 278) Demux Hub */
+typedef void (*baldur_ipcc_handler_t)(void *ctx, uint16_t client, uint16_t signal);
+int  baldur_ipcc_ensure_init(void);
+int  baldur_ipcc_register(uint16_t client, uint16_t signal,
+                          baldur_ipcc_handler_t fn, void *ctx);
+void baldur_ipcc_unregister(uint16_t client, uint16_t signal,
+                            baldur_ipcc_handler_t fn, void *ctx);
+int  baldur_ipcc_send(uint16_t client, uint16_t signal);
+void baldur_ipcc_get_stats(uint32_t *irqs, uint32_t *unhandled, uint32_t *storm_masked);
+int  baldur_aoss_qmp_send_msg(const char *msg, uint32_t timeout_ms);
 
 /* ADSP cold-boot serialization state shared with WCN/Wi-Fi boot worker:
  * 0 = off/not scheduled, 1 = cold-booting (PAS/RPMh active), 2 = settled (ready or failed). */
@@ -69,6 +81,10 @@ int baldur_rpmh_vote_cam_front_isolated_rails(bool enable);
 /* Shared refcounted MMCX/MXC >= NOM + MMNOC MM1 vote for CAMCC TITAN_TOP_GDSC. */
 int baldur_rpmh_vote_camcc_rails(bool enable);
 int baldur_rpmh_vote_video_rails(bool enable);
+/* CDSP proxy rails: xo.lvl + cx.lvl (>=NOM) + shared refcounted mxc.lvl (>=NOM) + nsp.lvl.
+ * On disable (SMP2P HANDOVER), drops nsp.lvl->0 and releases CDSP mxc refcount without lowering
+ * active Video/Cam or ever writing cx.lvl=0. */
+int baldur_rpmh_vote_cdsp_proxy(bool enable);
 /* Strictly read-only cmd-db / SPMI / TLMM / GCC inspection helpers (zero hardware writes). */
 uint32_t baldur_cmddb_lookup(const char *name, const char *alt_name);
 int baldur_spmi_probe_channel(uint32_t bus, uint32_t ppid, uint32_t *apid_out,
@@ -105,6 +121,7 @@ enum baldur_smmu_cb_owner {
 	BALDUR_SMMU_OWNER_FREE = 0U,
 	BALDUR_SMMU_OWNER_DPU  = 1U,
 	BALDUR_SMMU_OWNER_IRIS = 2U,
+	BALDUR_SMMU_OWNER_CDSP = 3U,
 };
 
 int      baldur_apps_smmu_lock(void);
@@ -139,6 +156,7 @@ int baldur_ufs_read_modem_file(const char *path, uint8_t **out_buf, size_t *out_
 int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_len);
+int baldur_ufs_read_dsp_fw(const char *rel_path, uint8_t **out_buf, size_t *out_len);
 
 /* First thermal tier in whole degrees C. Both values must be 55..120, or
  * (0, 0) to restore 110/110. Invalid pairs leave the live policy unchanged. */
@@ -185,6 +203,7 @@ int      baldur_power_mode_get(void); /* 0=auto, 1=low power, 2=high power */
 void     baldur_request_display_sleep(bool lock_screen);
 void     baldur_on_demand_sleep_request(uint32_t reason);
 void     baldur_sleep_start(void);
+bool     baldur_system_is_sleeping(void);
 
 #ifdef __cplusplus
 }

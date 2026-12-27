@@ -62,6 +62,7 @@ def main() -> None:
     ]
     cxx_sources = [
         "BaldurPowerMgr.cpp",
+        "BaldurIpcc.cpp",
         "BaldurScmiCpufreq.cpp",
         "BaldurScmiMemlat.cpp",
         "BaldurSleep.cpp",

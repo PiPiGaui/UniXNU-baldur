@@ -183,9 +183,53 @@ int main(void) {
     assert(baldur_super_ext4_read_vendor_fw(ctx, disk_read, &d, 0ULL, kTotalBlks, 'a',
                                             "vpu40_2v.mbn", out, sizeof(out), &out_len, &slot_used) < 0);
 
+    /* Standalone raw ext4 GPT partition test (e.g. UFS LUN 4 dsp_a/dsp_b -> cdsp/fastrpc_shell_unsigned_3) */
+    uint8_t *dsp_img = (uint8_t *)calloc(32U, kBlk);
+    assert(dsp_img != NULL);
+    uint8_t *dsb = dsp_img + 1024U;
+    put32(dsb + 0x00, 64U); put32(dsb + 0x04, 32U); put32(dsb + 0x18, 2U);
+    put32(dsb + 0x28, 64U); put16(dsb + 0x38, 0xEF53U); put16(dsb + 0x58, 256U);
+    put32(dsb + 0x60, 0x0040U); put16(dsb + 0xFE, 32U);
+    put32(dsp_img + 1U * kBlk + 8, 2U);
+    uint8_t *dit = dsp_img + 2U * kBlk;
+    struct { uint32_t ino; uint16_t mode; uint32_t sz; uint32_t blk; uint16_t len; } dinos[3] = {
+        { 2U,  0x41EDU, 4096U, 4U, 1U },
+        { 11U, 0x41EDU, 4096U, 5U, 1U },
+        { 12U, 0x81A4U, 5120U, 6U, 2U },
+    };
+    for (int k = 0; k < 3; ++k) {
+        uint8_t *in = dit + (dinos[k].ino - 1U) * 256U;
+        put16(in + 0x00, dinos[k].mode); put32(in + 0x04, dinos[k].sz);
+        put32(in + 0x20, 0x00080000U);
+        put16(in + 0x28 + 0, 0xF30AU); put16(in + 0x28 + 2, 1U);
+        put16(in + 0x28 + 4, 4U); put16(in + 0x28 + 6, 0U);
+        put32(in + 0x28 + 12 + 0, 0U); put16(in + 0x28 + 12 + 4, dinos[k].len);
+        put16(in + 0x28 + 12 + 6, 0U); put32(in + 0x28 + 12 + 8, dinos[k].blk);
+    }
+    uint8_t *dd4 = dsp_img + 4U * kBlk;
+    put32(dd4 + 0, 11U); put16(dd4 + 4, 4096U); dd4[6] = 4; dd4[7] = 2; memcpy(dd4 + 8, "cdsp", 4);
+    uint8_t *dd5 = dsp_img + 5U * kBlk;
+    put32(dd5 + 0, 12U); put16(dd5 + 4, 4096U); dd5[6] = 24; dd5[7] = 1;
+    memcpy(dd5 + 8, "fastrpc_shell_unsigned_3", 24);
+    uint8_t sh_exp[5120];
+    for (size_t i = 0; i < sizeof(sh_exp); ++i) sh_exp[i] = (uint8_t)((i * 53U + 7U) & 0xFFU);
+    memcpy(dsp_img + 6U * kBlk, sh_exp, sizeof(sh_exp));
+    struct mock_disk dd = { dsp_img, 32U * kBlk, kBlk };
+    uint32_t magic = 0U;
+    out_len = 0U;
+    assert(baldur_raw_ext4_read_file(ctx, disk_read, &dd, 0ULL, 32ULL,
+                                     "cdsp/fastrpc_shell_unsigned_3", NULL, 0U, &out_len, &magic) == 0);
+    assert(out_len == sizeof(sh_exp) && (magic & 0xFFFFU) == 0xEF53U);
+    assert(baldur_raw_ext4_read_file(ctx, disk_read, &dd, 0ULL, 32ULL,
+                                     "cdsp/fastrpc_shell_unsigned_3", out, sizeof(out), &out_len, &magic) == 0);
+    assert(out_len == sizeof(sh_exp) && memcmp(out, sh_exp, sizeof(sh_exp)) == 0);
+    assert(baldur_raw_ext4_read_file(ctx, disk_read, &dd, 0ULL, 32ULL,
+                                     "../etc/passwd", out, sizeof(out), &out_len, &magic) == BALDUR_SUPER_EACCES);
+    free(dsp_img);
+
     free(ctx);
     free(img);
-    puts("PASS BaldurUfsSuperExt4 (liblp v10 + ext4 extent read, allowlist, traversal, truncation & corruption)");
+    puts("PASS BaldurUfsSuperExt4 (liblp v10 + raw dsp_a/b ext4 extent read, allowlist, traversal, truncation & corruption)");
     return 0;
 }
 """
