@@ -53,6 +53,7 @@ extern "C" {
 
 extern "C" {
 int  baldur_a840_ready(void) __attribute__((weak_import));
+void baldur_memlat_hint(int up) __attribute__((weak_import));
 void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
 boolean_t pmap_valid_page(ppnum_t pn);
 }
@@ -2206,6 +2207,10 @@ baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
 
 	int32_t rv = -1;
 	if (rc == 0) {
+		// Independent HTP clients do not pass through the ANE relay.
+		// Only refresh the temporary bandwidth vote for a validated run.
+		if (s->pd == BALDUR_CDSP_PD_USER && req->sc == 0x03030100U && baldur_memlat_hint)
+			baldur_memlat_hint(1);
 		rc = cdspInvokeRaw(rt, s->pd, s->clientId, req->handle, req->sc,
 		                   kargs, req->nbufs, req->timeout_ms, &rv);
 		if (rc == 0 && rv == 0) {
