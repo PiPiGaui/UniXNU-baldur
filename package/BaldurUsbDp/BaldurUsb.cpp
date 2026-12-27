@@ -258,6 +258,22 @@ public:
 		rtsOff_ = core[0x18U / 4U] & ~31U;
 		if (rtsOff_ < 0x20U || rtsOff_ > 0x8000U - 0x80U) return false;
 		runtime_ = core + rtsOff_ / 4U;
+		// This DWC3 occasionally completes a valid interrupt-management
+		// read after XNU's 500 us diagnostic threshold on idle exit.
+		// The three physical words are fixed for the life of the SoC.
+		// Host role changes are serialized by the USB role worker.
+		if (rtsOff_ == 0x1000U) {
+			static unsigned registeredIman = 0;
+			constexpr uint32_t readUs = 1200U;
+			for (unsigned i = 0; i < 3; ++i) {
+				if (registeredIman & (1U << i)) continue;
+				const vm_offset_t pa = BALDUR_USB_DWC3_PA + rtsOff_ + 0x20U * (i + 1U);
+				if (ml_io_increase_timeouts_phys(pa, sizeof(uint32_t), readUs, 0) == 0)
+					registeredIman |= 1U << i;
+			}
+			setProperty("BaldurIMANReadMask", registeredIman, 32);
+			setProperty("BaldurIMANReadTimeoutUs", readUs, 32);
+		}
 		const uint32_t capLen = core[0] & 0xFFU;
 		op_ = (capLen >= 0x20U && capLen <= 0x100U && !(capLen & 3U))
 		    ? (core + capLen / 4U) : (core + 0x20U / 4U);
