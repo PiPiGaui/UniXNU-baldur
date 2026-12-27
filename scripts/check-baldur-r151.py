@@ -1923,6 +1923,8 @@ int main(void) {
     baldur_disp_standby_intf_order(order);
     assert(baldur_dsi_short_dma_ctrl(0xE1000000u) == 0x14000000u);
     assert(baldur_dsi_short_dma_ctrl(0x14000000u) == 0x14000000u);
+    assert(BALDUR_DSI_CLK_FORCE_ON == 0x200b3fu && BALDUR_DSI_TPG_SHORT_FIFO == 0x30006u);
+    assert(BALDUR_DSI_V210_TPG_DMA_DATA == 0x17cu && BALDUR_DSI_V210_CMD_CFG == 0x390u);
     struct baldur_disp_wake_frames w = {0};
     assert(!baldur_disp_wake_sample(&w, 4, 9, true, 8, 0, 0));
     assert(!baldur_disp_wake_sample(&w, 5, 9, true, 8, 0, 0));

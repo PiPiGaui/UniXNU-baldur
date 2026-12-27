@@ -1983,6 +1983,10 @@ struct DispStandbyState {
 	uint32_t  wakeClean = 0U;
 	uint32_t  wakeStatus[2] = {};
 	uint32_t  wakeReset = 0U, wakeExit = 0U, wakeVideo = 0U, wakeFifo = 0U, wakeUr = 0U;
+	uint32_t  preOff = 0U, after28 = 0U, after10 = 0U, stopped = 0U, ungated = 0U;
+	bool      useFifo = false;
+	uint32_t  cmdBefore[4] = {}, cmdAfter[4] = {};
+	uint32_t  cmdLine = 0U, missedBlank = 0U, ackError = 0U;
 	uint32_t  dsiFifoSaved[2] = {};
 	uint32_t  wakeFaults = 0U;
 	uint32_t  consecFaults = 0U;
@@ -2109,14 +2113,33 @@ static void dispStandbyInitOnce(void)
 	IOLockUnlock(gDispStandby.lock);
 }
 
+static uint32_t dispStandbyStatusPair(void)
+{
+	return rd(gDpu.dsi[0].va, BALDUR_DSI_V210_STATUS0) | rd(gDpu.dsi[1].va, BALDUR_DSI_V210_STATUS0);
+}
+
+static void dispStandbyFlushFifo(uintptr_t dv)
+{
+	wr(dv, BALDUR_DSI_V210_TPG_CTRL, 0U);
+	wr(dv, BALDUR_DSI_V210_DMA_FIFO_RESET, 1U);
+	IODelay(2);
+	wr(dv, BALDUR_DSI_V210_DMA_FIFO_RESET, 0U);
+}
+
 static bool dispStandbySendDcsLocked(uint8_t cmd)
 {
-	if (!gDispStandby.dmaVa || !gDispStandby.dmaPa || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
+	const unsigned phase = (cmd == 0x28U) ? 0U : (cmd == 0x10U) ? 1U : (cmd == 0x11U) ? 2U : 3U;
+	gDispStandby.cmdBefore[phase] = gDispStandby.cmdAfter[phase] = 0U;
+	const bool fifo = gDispStandby.useFifo;
+	if ((!fifo && (!gDispStandby.dmaVa || !gDispStandby.dmaPa)) || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
 		return false;
 	}
 	const uint32_t pkt = baldur_dsi_pack_dcs_short(0U, cmd, false, 0U, true);
-	*reinterpret_cast<volatile uint32_t *>(gDispStandby.dmaVa) = pkt;
-	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t cfg[2] = {};
+	if (!fifo) {
+		*reinterpret_cast<volatile uint32_t *>(gDispStandby.dmaVa) = pkt;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
 
 	for (unsigned i = 0; i < 2U; ++i) {
 		const uintptr_t dv = gDpu.dsi[i].va;
@@ -2134,23 +2157,48 @@ static bool dispStandbySendDcsLocked(uint8_t cmd)
 			gDispStandby.dcsFail++;
 			return false;
 		}
+	}
+	for (unsigned i = 0; i < 2U; ++i) {
+		const uintptr_t dv = gDpu.dsi[i].va;
 		const uint32_t trig = rd(dv, BALDUR_DSI_V210_TRIG_CTRL);
 		if ((trig & BALDUR_DSI_TRIG_DMA_MASK) != BALDUR_DSI_TRIG_DMA_SW) {
 			wr(dv, BALDUR_DSI_V210_TRIG_CTRL, (trig & ~BALDUR_DSI_TRIG_DMA_MASK) | BALDUR_DSI_TRIG_DMA_SW);
 		}
 		const uint32_t intr0 = rd(dv, BALDUR_DSI_V210_INTR_CTRL);
 		wr(dv, BALDUR_DSI_V210_INTR_CTRL, (intr0 & BALDUR_DSI_INTR_ENABLE_MASK) | BALDUR_DSI_INTR_CMD_DMA_DONE);
+		if (fifo) {
+			/* The TB323FU host accepts an embedded four-byte short packet
+			 * through the TPG FIFO. Pad the write to two words, length stays 4. */
+			wr(dv, BALDUR_DSI_V210_TPG_CTRL, BALDUR_DSI_TPG_SHORT_FIFO);
+			wr(dv, BALDUR_DSI_V210_TPG_DMA_DATA, pkt);
+			wr(dv, BALDUR_DSI_V210_TPG_DMA_DATA, 0U);
+		}
 		wr(dv, BALDUR_DSI_V210_CMD_DMA_CTRL, baldur_dsi_short_dma_ctrl(gDispStandby.dsiCmdDmaSaved[i]));
-		wr(dv, BALDUR_DSI_V210_DMA_FIFO_CTRL, gDispStandby.dsiFifoSaved[i] | BALDUR_DSI_DMA_FIFO_NO_WATERMARKS);
-		wr(dv, BALDUR_DSI_V210_DMA_BASE, static_cast<uint32_t>(gDispStandby.dmaPa));
+		if (fifo) {
+			cfg[i] = rd(dv, BALDUR_DSI_V210_CMD_CFG);
+			wr(dv, BALDUR_DSI_V210_CMD_CFG, cfg[i] & ~2U);
+		} else {
+			wr(dv, BALDUR_DSI_V210_DMA_FIFO_CTRL, gDispStandby.dsiFifoSaved[i] | BALDUR_DSI_DMA_FIFO_NO_WATERMARKS);
+			wr(dv, BALDUR_DSI_V210_DMA_BASE, static_cast<uint32_t>(gDispStandby.dmaPa));
+		}
 		wr(dv, BALDUR_DSI_V210_DMA_LEN, 4U);
 	}
 	/* Launch both halves in the same video blanking interval. Polling for
 	 * completion before arming the second link can skew the panel by a frame. */
+	const uintptr_t intf = gDpu.mdss.va + BALDUR_DPU_INTF1_BASE;
+	if (fifo && cmd != 0x11U && (rd(intf, BALDUR_DPU_INTF_TIMING_EN) & 1U)) {
+		const uint32_t h = rd(intf, BALDUR_DPU_INTF_HSYNC_CTL) >> 16;
+		const uint32_t first = h ? rd(intf, BALDUR_DPU_INTF_DISP_V_START_F0) / h : 0U;
+		if (first < 4U || !waitActiveScanlineWindow(0U, first / 2U, 20000U)) {
+			++gDispStandby.missedBlank;
+		}
+		gDispStandby.cmdLine = rd(intf, BALDUR_DPU_INTF_LINE_COUNT) & 0xFFFFU;
+	}
 	__asm__ volatile("dsb sy" ::: "memory");
 	wr(gDpu.dsi[1].va, BALDUR_DSI_V210_TRIG_DMA, 1U);
 	wr(gDpu.dsi[0].va, BALDUR_DSI_V210_TRIG_DMA, 1U);
 
+	bool completed = true;
 	for (unsigned i = 0; i < 2U; ++i) {
 		const uintptr_t dv = gDpu.dsi[i].va;
 		bool done = false;
@@ -2163,11 +2211,29 @@ static bool dispStandbySendDcsLocked(uint8_t cmd)
 			}
 			IODelay(100);
 		}
+		if (fifo) {
+			dispStandbyFlushFifo(dv);
+			wr(dv, BALDUR_DSI_V210_CMD_CFG, cfg[i]);
+			const uint32_t st = rd(dv, BALDUR_DSI_V210_STATUS0);
+			gDispStandby.cmdBefore[phase] |= st;
+			gDispStandby.ackError |= rd(dv, 0x068U);
+			/* Match the panel host driver's error-init RMW. Preserve the
+			 * original status for diagnostics and verify a fresh read. */
+			if (done && (st & BALDUR_DSI_WAKE_STATUS_BAD)) {
+				wr(dv, BALDUR_DSI_V210_STATUS0, st | (1U << 31));
+				__asm__ volatile("dsb sy" ::: "memory");
+			}
+			gDispStandby.cmdAfter[phase] |= rd(dv, BALDUR_DSI_V210_STATUS0);
+			if (st & (1U << 31)) completed = false;
+		}
 		if (!done) {
 			snprintf(gDispStandby.lastErr, sizeof(gDispStandby.lastErr), "dcs%02x-dsi%u-to", cmd, i);
-			gDispStandby.dcsFail++;
-			return false;
+			completed = false;
 		}
+	}
+	if (!completed) {
+		gDispStandby.dcsFail++;
+		return false;
 	}
 	gDispStandby.dcsOk++;
 	return true;
@@ -2208,6 +2274,12 @@ static bool dispStandbyUngateClocksLocked(void)
 		gDispStandby.clkUngates++;
 		IODelay(500);
 	}
+	if (gDispStandby.miscCgApplied) {
+		const uint32_t v = rd(cc, BALDUR_DISPCC_MISC_CMD);
+		wr(cc, BALDUR_DISPCC_MISC_CMD, v & ~BALDUR_DISPCC_MISC_MDP_HW_CG);
+		gDispStandby.miscCgApplied = false;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
 	return true;
 }
 
@@ -2230,7 +2302,7 @@ static bool dispStandbyEnterHwLocked(uint32_t mode)
 {
 	if (mode < BALDUR_DISP_STANDBY_DCS ||
 	    __atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) != BALDUR_DISP_FSM_AWAKE ||
-	    !gDispStandby.baselineCaptured || !gDispStandby.dmaVa ||
+	    !gDispStandby.baselineCaptured || (mode == BALDUR_DISP_STANDBY_DCS && !gDispStandby.dmaVa) ||
 	    !mdssClocksAlive() || !gDpu.mdss.va || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
 		return false;
 	}
@@ -2241,6 +2313,9 @@ static bool dispStandbyEnterHwLocked(uint32_t mode)
 		}
 	}
 	__atomic_store_n(&gDispStandby.fsm, BALDUR_DISP_FSM_SLEEPING, __ATOMIC_RELEASE);
+	gDispStandby.useFifo = mode >= BALDUR_DISP_STANDBY_DCS_CLK;
+	gDispStandby.preOff = dispStandbyStatusPair();
+	gDispStandby.ackError = 0U;
 
 	/* Snapshot current live DSI registers before mutating CMD_DMA_CTRL / CTRL. */
 	for (unsigned i = 0; i < 2U; ++i) {
@@ -2263,6 +2338,7 @@ static bool dispStandbyEnterHwLocked(uint32_t mode)
 		return false;
 	}
 	IOSleep(BALDUR_PANEL_DELAY_OFF_28_MS);
+	gDispStandby.after28 = dispStandbyStatusPair();
 
 	/* 2. LP DCS 0x10 (Enter Sleep) + 120 ms NT36523 wait */
 	if (!dispStandbySendDcsLocked(0x10U)) {
@@ -2273,6 +2349,7 @@ static bool dispStandbyEnterHwLocked(uint32_t mode)
 		return false;
 	}
 	IOSleep(BALDUR_PANEL_DELAY_OFF_10_MS);
+	gDispStandby.after10 = dispStandbyStatusPair();
 
 	/* 3. Stop DPU timing engines slave-before-master (tb323fu-linux patch 0097: INTF2 -> INTF1). */
 	uint32_t intfOrder[2] = {};
@@ -2312,6 +2389,7 @@ static bool dispStandbyEnterHwLocked(uint32_t mode)
 		   gDispStandby.dsiCtrlSaved[i] & ~(BALDUR_DSI_CTRL_ENABLE | BALDUR_DSI_CTRL_VID_EN | BALDUR_DSI_CTRL_CMD_EN));
 	}
 
+	gDispStandby.stopped = dispStandbyStatusPair();
 	/* 5. Stage 1D (mode == 3): gate running Kaanapali DISP_CC leaf branches (never AON 0x8010/GDSC/AHB). */
 	if (mode >= BALDUR_DISP_STANDBY_DCS_CLK && gDpu.dispCc.va) {
 		const uintptr_t cc = gDpu.dispCc.va;
@@ -2378,10 +2456,7 @@ static void dispStandbyResetHostLocked(unsigned i)
 	IODelay(2);
 	wr(dv, BALDUR_DSI_V210_SOFT_RESET, 0U);
 	IODelay(2);
-	wr(dv, BALDUR_DSI_V210_TPG_CTRL, 0U);
-	wr(dv, BALDUR_DSI_V210_DMA_FIFO_RESET, 1U);
-	IODelay(2);
-	wr(dv, BALDUR_DSI_V210_DMA_FIFO_RESET, 0U);
+	dispStandbyFlushFifo(dv);
 	const uint32_t fifo = rd(dv, BALDUR_DSI_V210_FIFO_STATUS) & BALDUR_DSI_FIFO_ERRORS_W1C;
 	if (fifo) wr(dv, BALDUR_DSI_V210_FIFO_STATUS, fifo);
 	if (rd(dv, BALDUR_DSI_V210_STATUS0) & (1U << 31))
@@ -2405,11 +2480,9 @@ static bool dispStandbyWakeHwLocked(void)
 	}
 
 	/* 2. Flush stale host state before enabling either command engine. */
+	gDispStandby.ungated = dispStandbyStatusPair();
 	for (unsigned i = 0; i < 2U; ++i) dispStandbyResetHostLocked(i);
-	auto statusPair = []() {
-		return rd(gDpu.dsi[0].va, BALDUR_DSI_V210_STATUS0) | rd(gDpu.dsi[1].va, BALDUR_DSI_V210_STATUS0);
-	};
-	gDispStandby.wakeReset = statusPair();
+	gDispStandby.wakeReset = dispStandbyStatusPair();
 	for (unsigned i = 0; i < 2U; ++i) {
 		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_LANE_CTRL, gDispStandby.dsiLaneCtrlSaved[i]);
 		wr(gDpu.dsi[i].va, BALDUR_DSI_V210_CTRL,
@@ -2423,7 +2496,7 @@ static bool dispStandbyWakeHwLocked(void)
 
 	/* 4. The hosts are still idle here. Clear any remaining command
 	 * contention before starting either video stream. */
-	gDispStandby.wakeExit = statusPair();
+	gDispStandby.wakeExit = dispStandbyStatusPair();
 	if (gDispStandby.wakeExit & BALDUR_DSI_WAKE_STATUS_BAD) {
 		for (unsigned i = 0; i < 2U; ++i) dispStandbyResetHostLocked(i);
 	}
@@ -3691,6 +3764,7 @@ extern "C" void baldur_dp_display_power(void) __attribute__((weak_import));
 extern "C" void baldur_pacing_wake_standby(void) __attribute__((weak_import));
 extern "C" void baldur_a840_display_power_notify(void) __attribute__((weak_import));
 extern "C" void baldur_a840_kick_display(void) __attribute__((weak_import));
+extern "C" void baldur_a840_panel_wake(void) __attribute__((weak_import));
 extern "C" void wuji_bt_display_power_notify(bool off) __attribute__((weak_import));
 extern "C" void baldur_memlat_hint(int up) __attribute__((weak_import));
 
@@ -3722,7 +3796,7 @@ sheng_display_standby_notify(bool off)
 	const bool wantHwStandby =
 	    (sbMode >= BALDUR_DISP_STANDBY_DCS) &&
 	    gDispStandby.baselineCaptured &&
-	    (gDispStandby.dmaVa != 0) &&
+	    (sbMode >= BALDUR_DISP_STANDBY_DCS_CLK || gDispStandby.dmaVa != 0) &&
 	    (__atomic_load_n(&gDispStandby.fsm, __ATOMIC_ACQUIRE) != BALDUR_DISP_FSM_FAULTED);
 
 	/* Before entering sleep: blank backlight immediately, tear down multi-layers,
@@ -3861,7 +3935,8 @@ sheng_display_standby_notify(bool off)
 			}
 			/* The GPU kick reads the already-published screen state. */
 			if (baldur_a840_display_power_notify) baldur_a840_display_power_notify();
-			if (baldur_a840_kick_display) baldur_a840_kick_display();
+			if (baldur_a840_panel_wake) baldur_a840_panel_wake();
+			else if (baldur_a840_kick_display) baldur_a840_kick_display();
 			if (baldur_memlat_hint) baldur_memlat_hint(1);
 			(void)baldur_backlight_power(true);
 			blHandled = true;
@@ -4618,7 +4693,8 @@ baldur_dpu_format_standby_audit(char *buf, size_t cap)
 	int n = snprintf(buf, cap,
 	    "mode=%u fsm=%u awake=%u clks=%u live=%uHz dma=%llx gated=%x run=%x "
 	    "slp=%u/%u dcs=%u/%u cg=%u/%u/%u err=%s clean=%u post=%x/%x bad=%u "
-	    "reset=%x exit=%x vid=%x fifo=%x ur=%x "
+	    "reset=%x exit=%x vid=%x fifo=%x ur=%x tpg=%u pre=%x off=%x sleep=%x stop=%x ungate=%x "
+	    "raw=%x/%x/%x/%x ack=%x/%x/%x/%x err68=%x line=%u miss=%u "
 	    "dispcc(gdsc=%x int2=%x ahb=%x mdp=%x misc=%x dpl=%x dpa=%x pclk=%x/%x b=%x/%x bi=%x/%x esc=%x/%x vs=%x lut=%x) "
 	    "intf=%x/%x,%x/%x dsi0(c=%x s=%x d=%x t=%x k=%x/%x) dsi1(c=%x s=%x d=%x t=%x k=%x/%x)",
 	    __atomic_load_n(&gDispStandby.mode, __ATOMIC_ACQUIRE), fsm,
@@ -4629,6 +4705,11 @@ baldur_dpu_format_standby_audit(char *buf, size_t cap)
 	    gDispStandby.lastErr, gDispStandby.wakeClean, gDispStandby.wakeStatus[0],
 	    gDispStandby.wakeStatus[1], gDispStandby.wakeFaults,
 	    gDispStandby.wakeReset, gDispStandby.wakeExit, gDispStandby.wakeVideo, gDispStandby.wakeFifo, gDispStandby.wakeUr,
+	    (unsigned)gDispStandby.useFifo, gDispStandby.preOff, gDispStandby.after28, gDispStandby.after10,
+	    gDispStandby.stopped, gDispStandby.ungated,
+	    gDispStandby.cmdBefore[0], gDispStandby.cmdBefore[1], gDispStandby.cmdBefore[2], gDispStandby.cmdBefore[3],
+	    gDispStandby.cmdAfter[0], gDispStandby.cmdAfter[1], gDispStandby.cmdAfter[2], gDispStandby.cmdAfter[3],
+	    gDispStandby.ackError, gDispStandby.cmdLine, gDispStandby.missedBlank,
 	    gdsc, int2, ahb, mdp, misc, dpLink, dpAux,
 	    cbcr[0], cbcr[1], cbcr[4], cbcr[5], cbcr[2], cbcr[3], cbcr[6], cbcr[7], cbcr[11], cbcr[12],
 	    i1En, i1St, i2En, i2St,

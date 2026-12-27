@@ -1,11 +1,13 @@
 # Y700 五代适配待办
 
-**当前状态 · 2026-12-28**　[R175d](records/2026-12-27-r175d.md) 在 Y700 上以 HVX 直接查表执行 LUT4，复用分组注意力的 KV，三层 MLP 合并为一次 FastRPC。Llama 3.2 3B 全 28 层正式服务平均每词元 1059.5 ms，较 R175c 快约 6.6 倍，九个 ID 与 M4 Max ANE 一致。独立 LM 头和 MLP 热跑仍慢于 CPU。
+**当前状态 · 2026-12-28**　[R175f](records/2026-12-27-r175f.md) Y700 内屏十次唤醒均恢复 165 Hz，双路状态回读正常，连续两帧无欠载。独立 llama.cpp 经 libcdsprpc 调用 v81，九词元与 CPU 一致，短基准仍慢于 CPU。
 
-## R175d 后续
+## R175f 后续
 
-- 实测原厂 DSI 的复位和短包流程，跟踪状态 bit 13，完成连续五次内屏唤醒和旋转延迟验证。
-- 继续压缩 FastRPC 和权重复制开销，复核同机热跑基准，推进独立 llama.cpp、A840 IFPC、平台睡眠与 xHCI 超时定位。
+- 优先解决 LM 头常驻权重和小型 MLP 调度延迟，逐轮比对 CPU 精度、延迟与 HTP 调用次数。
+- 继续跟踪旋转首窗口偶超 2 ms、光学闪屏、上游 ggml-hexagon 队列、A840 IFPC、平台睡眠与 xHCI 超时。
+
+**R175d 基线**　[R175d](records/2026-12-27-r175d.md) 在 Y700 上以 HVX 直接查表执行 LUT4，复用分组注意力的 KV，三层 MLP 合并为一次 FastRPC。Llama 3.2 3B 全 28 层正式服务平均每词元 1059.5 ms，较 R175c 快约 6.6 倍，九个 ID 与 M4 Max ANE 一致。独立 LM 头和 MLP 热跑仍慢于 CPU。
 
 **R175c 基线**　[R175c](records/2026-12-27-r175c.md) 在 Y700 上经 CoreML、BaldurANE 和 Hexagon HTP v81 跑通了 Llama 3.2 3B 全 28 层。生成的 9 个词元与 M4 Max ANE 逐个相同，开头为 ` Paris. The capital of France is`。八路 HVX 配合按需读取 KV，解码平均 6986.0 ms。仍有 CPU 算子，尚未达到加速目标。
 

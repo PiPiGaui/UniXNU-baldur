@@ -4198,7 +4198,8 @@ static uint64_t gpu_stat_fast, gpu_stat_fallback;
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
 enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u,
-       GPU_KICK_POWER = 8u, GPU_KICK_BACKLOG = 16u, GPU_KICK_DISPLAY = 32u };
+       GPU_KICK_POWER = 8u, GPU_KICK_BACKLOG = 16u, GPU_KICK_DISPLAY = 32u,
+       GPU_KICK_PANEL_WAKE = 64u };
 #define DCVS_TICK_MS        16u
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
@@ -4350,6 +4351,15 @@ baldur_a840_kick_display(void)
 	    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
 		gpu_dcvs_wake(GPU_KICK_DISPLAY);
 	}
+}
+
+void baldur_a840_panel_wake(void);
+void
+baldur_a840_panel_wake(void)
+{
+	if (__atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE) &&
+	    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u))
+		gpu_dcvs_wake(GPU_KICK_DISPLAY | GPU_KICK_PANEL_WAKE);
 }
 
 void baldur_a840_display_power_notify(void);
@@ -6052,7 +6062,7 @@ static const uint8_t gpu_opp_bw_tuned[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 
  * update from continuous mouse/touch compositing. Use our own OPP table:
  * the initial WindowServer + rotation pair counts as one quiet update. */
 struct gpu_ui_window {
-	uint64_t last_submit, ui_until, wake_until, peak_until, display_until;
+	uint64_t last_submit, ui_until, wake_until, peak_until, display_until, panel_until;
 	uint32_t streak;
 };
 
@@ -6083,6 +6093,9 @@ gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t
 		ui->ui_until = now + DCVS_UI_HOLD_NS;
 		ui->display_until = now + DCVS_DISP_HOLD_NS;
 	}
+	/* A panel transition spans the first full compositor sampling window.
+	 * Ordinary display updates must never extend this one-shot floor. */
+	if (kicks & GPU_KICK_PANEL_WAKE) ui->panel_until = now + 1600ull * NSEC_PER_MSEC;
 	/* Watch the same outstanding fence, not a new single fence in each
 	 * sample. Keep a short peak for a backlog or a missed frame budget. */
 	const bool backlog = depth > ((kicks & GPU_KICK_RESUME) ? 2u : 1u);
@@ -6093,7 +6106,7 @@ gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t
 	if (battery && !depth && now < ui->ui_until && now - ui->last_submit >= DCVS_BATT_QUIET_NS &&
 	    ui->ui_until - now <= DCVS_UI_HOLD_NS - DCVS_BATT_QUIET_NS)
 		ui->ui_until = 0;
-	if (now < ui->ui_until) return ui_hz;
+	if (now < ui->ui_until || now < ui->panel_until) return ui_hz;
 	if (now < ui->wake_until) return DCVS_WAKE_HZ;
 	/* R165: On AC/bypass while panel is awake, avoid 222 MHz / BW1 cold-frame
 	 * rotation stalls (11.6 ms) by keeping a cool 578/646 MHz interactive floor. */
