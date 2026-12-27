@@ -238,7 +238,7 @@ int shape(Op d,Shape *z)
 {
     U o=d.op,m=d.m,n=d.n,k=d.k;
 
-    if(!o||o>FUSED_MM) return UNSUP;
+    if(!o||o>MM12) return UNSUP;
 
     if(!k||k>8192||!m||m>65536||
        !n||n>65536||!__builtin_isfinite(d.a))
@@ -247,7 +247,14 @@ int shape(Op d,Shape *z)
     L a=2ull*m*k,b=0,c=a;
     *z=(Shape){0};
 
-    if(o==FUSED_MM) {
+    if(o==MM12) {
+        if(m!=1 || n%4 || k%64) return BAD;
+        z->dx=2*k;
+        z->dw=3*k/2;
+        b=(L)n*z->dw;
+        c=2*n;
+    }
+    else if(o==FUSED_MM) {
         if(d.r & ~(BH_BIAS|BH_RELU)) return BAD;
         z->dx=z->dw=2*k;
         b=2ull*n*(k+!!(d.r&BH_BIAS));
@@ -653,6 +660,53 @@ int run(Job j,U id,U nt,B *v)
     const H *w=(const H*)j.w;
     H *y=(H*)j.y;
 
+    if(d.op==MM12) {
+        U row=z.dw;
+#ifdef __HVX__
+        if (((uintptr_t)x | (uintptr_t)w) & 127U) return BAD;
+        for(U t=8*id;t<d.n;t+=8*nt) {
+            U next=t+8*nt;
+            if(next<d.n)
+                Q6_l2fetch_AP((void*)(j.w+next*row),
+                    (128ull<<32)|(128ull<<16)|(mn(8,d.n-next)*row/128));
+            for(U c=t;c<mn(t+8,d.n);c+=4) {
+                V a0=Q6_V_vzero(),b0=a0,a1=a0,b1=a0,a2=a0,b2=a0,a3=a0,b3=a0;
+                const V *p=(const V *)(j.w+c*row);
+                const V *q=(const V *)x;
+                V mask=Q6_V_vsplat_R(0xbff8bff8);
+                for(U k=0;k<d.k/64;k++,p+=3) {
+                    V u=q[k];
+                    HVX_VectorPair a=Q6_W_vshuff_VVR(p[0],p[2],-1);
+                    HVX_VectorPair b=Q6_W_vshuff_VVR(p[1],Q6_Vh_vasl_VhR(p[2],4),-1);
+#define UNP(v) Q6_V_vand_VV(Q6_Vh_vasr_VhR((v),1),mask)
+                    madd(u,UNP(Q6_V_lo_W(a)),&a0,&b0);
+                    madd(u,UNP(Q6_V_hi_W(a)),&a1,&b1);
+                    madd(u,UNP(Q6_V_lo_W(b)),&a2,&b2);
+                    madd(u,UNP(Q6_V_hi_W(b)),&a3,&b3);
+#undef UNP
+                }
+                store_mm(d,w,j.y,0,c+0,reduce_fp32(a0,b0)*.125f);
+                store_mm(d,w,j.y,0,c+1,reduce_fp32(a1,b1)*.125f);
+                store_mm(d,w,j.y,0,c+2,reduce_fp32(a2,b2)*.125f);
+                store_mm(d,w,j.y,0,c+3,reduce_fp32(a3,b3)*.125f);
+            }
+        }
+#else
+        for(U t=8*id;t<d.n;t+=8*nt) for(U r=t;r<mn(t+8,d.n);r++) {
+            const B *base=j.w+(r&~3U)*row;
+            float f=0;
+            for(U i=0;i<d.k;++i) {
+                const B *p=base+384*(i/64)+64*(r&1)+(i&63);
+                U high=p[(r&2)?128:0], low=(r&2)?p[256]<<4:p[256];
+                U h=((high&128)<<8)|((high&127)<<7)|((low&240)>>1);
+                union { uint16_t bits; H half; } val={(uint16_t)h};
+                f+=(float)val.half*(float)x[i];
+            }
+            store_mm(d,w,j.y,0,r,f*0.125f);
+        }
+#endif
+        return 0;
+    }
     if(d.op==LUT4) {
         const H *pal=(const H *)(j.w+d.n*z.dw);
         for(U c=8*id;c<d.n;c+=8*nt)

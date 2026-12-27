@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175h](records/2026-12-27-r175h.md) Y700 的稀疏 MLP 已连续在 HVX 上运行，440 次预测共发起 5 次 FastRPC。独立 LM 头固定输入六轮均快于 CPU，改换输入后十轮赢八轮。TestMlp256 仍慢于 CPU。
+**最近一次真机验证**　[R175i](records/2026-12-27-r175i.md) 独立 LM 头在系统 CoreML 下、TestMlp256 在可选 BaldurANESession 下各赢得全部 24 轮对比（固定和轮换输入各 12 轮），轮换输入时的配对加速中位数分别为 1.44×、1.81×。系统默认 MLModel 的 MLP 仍慢于 CPU。
+
+**R175h 记录**　[R175h](records/2026-12-27-r175h.md) Y700 的稀疏 MLP 已连续在 HVX 上运行，440 次预测共发起 5 次 FastRPC。独立 LM 头固定输入六轮均快于 CPU，改换输入后十轮赢八轮。TestMlp256 仍慢于 CPU。
 
 **R175g 记录**　[R175g](records/2026-12-27-r175g.md) Y700 在 HTP 上直接读取已有 FP16 权重页，LM 头每次从 16 个分块降至 8 个。Llama 3.2 3B 全 28 层平均解码 781.3 ms/步，九个词元与 M4 Max 一致。独立 LM 头六轮中两轮快于 CPU，MLP 仍落后。
 
@@ -568,7 +570,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175h](records/2026-12-27-r175h.md) The Y700 ran 440 sparse MLP predictions on HVX in five FastRPC calls. The standalone LM head won all six fixed-input comparisons and eight of ten varied-input comparisons. TestMlp256 still trails the CPU.
+**Last device test**　[R175i](records/2026-12-27-r175i.md) On the Y700, the standalone LM head through CoreML and TestMlp256 through the optional BaldurANESession each beat CPUOnly in 12 fixed and 12 varied rounds. Median paired speedups with varied inputs were 1.44× and 1.81× respectively. The default MLModel route still trails the CPU on this MLP.
+
+**R175h baseline**　[R175h](records/2026-12-27-r175h.md) The Y700 ran 440 sparse MLP predictions on HVX in five FastRPC calls. The standalone LM head won all six fixed-input comparisons and eight of ten varied-input comparisons. TestMlp256 still trails the CPU.
 
 **R175g baseline**　[R175g](records/2026-12-27-r175g.md) HTP reads existing FP16 model pages directly. The LM head needs eight blocks per evaluation, down from sixteen. The 28-layer Llama 3.2 3B run averaged 781.3 ms per token and matched all nine M4 Max IDs. The standalone LM head won two of six rounds against the CPU. The MLP still trails.
 
