@@ -171,6 +171,9 @@ a840_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t 
 
 static int gpu_chan;
 static bool gpu_ready;
+/* GDSCR snapshots under the first GMU GX vote. */
+static uint32_t gx_l8_before, gx_l8_after;
+static uint32_t arc_gx_adjusted, arc_cx_adjusted;
 
 static void
 gpu_sleep(unsigned ms)
@@ -487,26 +490,8 @@ gpu_level2(void)
 			return false;
 		}
 	}
-	/* Initialize gx_clkctl_gx_gdsc (0x03D68024) matching gxclkctl-kaanapali.c + gdsc.c:
-	 * clear HW_CONTROL/SW_OVERRIDE, program EN_REST=2 / EN_FEW=2 / CLK_DIS=0xf,
-	 * preserve SW_COLLAPSE(bit 0), and set RETAIN_FF_ENABLE(bit 11) if GDSC is on. */
-	{
-		vm_offset_t gx_va = ml_io_map_unmappable(BALDUR_A840_GX_GDSC_PAGE_PA, 0x4000u, VM_WIMG_IO);
-		if (gx_va) {
-			const uint32_t before = gpu_rd(gx_va, BALDUR_A840_GX_GDSCR_OFF);
-			const uint32_t cfg = gpu_rd(gx_va, BALDUR_A840_GX_CFG_GDSCR_OFF);
-			uint32_t next = (before & ~BALDUR_A840_GX_GDSC_INIT_MASK) | BALDUR_A840_GX_GDSC_INIT_VAL;
-			if ((cfg & BALDUR_A840_GX_GDSC_PWR_UP_COMPLETE) != 0u) {
-				next |= BALDUR_A840_GX_GDSC_RETAIN_FF_EN;
-			}
-			if (next != before) {
-				gpu_wr(gx_va, BALDUR_A840_GX_GDSCR_OFF, next);
-			}
-			const uint32_t after = gpu_rd(gx_va, BALDUR_A840_GX_GDSCR_OFF);
-			ml_io_unmap(gx_va, 0x4000u);
-			printf("[BALDUR-A840]: gx_gdsc(0x3d68024) %08x -> %08x (cfg=%08x)\n", before, after, cfg);
-		}
-	}
+	/* GXCLKCTL belongs to GX. The early CX-only mapping read zero on
+	 * TB323FU. Wait for the first acknowledged GPU_SET at level 8. */
 	gpu_step("gpu_cc clocks (cxo, hub, gmu, ahb, smmu_vote) on");
 	(void)gpu_branch_on(GPUCC_CXO, "gpu_cc_cxo");
 	(void)gpu_branch_on(GPUCC_HUB_CX_INT, "gpu_cc_hub_cx_int");
@@ -1076,32 +1061,7 @@ gpu_lvl(const char *res, uint16_t *out, unsigned max)
 	for (unsigned k = 0; k < n; k++) {
 		out[k] = db16(aux + 2 * k);
 	}
-	return n;
-}
-
-static bool
-arc_vote(uint32_t level, const uint16_t *pri, unsigned np, const uint16_t *sec, unsigned ns, uint32_t *vote)
-{
-	unsigned p = 0, s = 0, j;
-	for (j = 0; j < np; j++) {
-		if (pri[j] >= level) {
-			p = j;
-			break;
-		}
-	}
-	if (j == np) {
-		return false;
-	}
-	for (j = 0; j < ns; j++) {
-		if (sec[j] >= level) {
-			s = j;
-			break;
-		} else if (sec[j]) {
-			s = j;
-		}
-	}
-	*vote = ((uint32_t)(pri[p] & 0xffff) << 16) | (s << 8) | p;
-	return true;
+	return baldur_a840_arc_count(out, n);
 }
 
 static uint32_t *
@@ -1302,18 +1262,14 @@ gpu_level6(void)
 	msg[4] = 3;
 	for (unsigned i = 0; i < NGPU; i++) {
 		uint32_t level = i ? gpu_opps[i - 1].level : 0, gxv, dep = 0xffffffffu;
-		if (!arc_vote(level, gfx, ngfx, sec, nsec, &gxv)) {
+		if (!baldur_a840_arc_vote(level, gfx, ngfx, sec, nsec, &gxv)) {
 			printf("[BALDUR-A840]: gfx level %#x not in cmd-db\n", level);
 			return false;
 		}
+		if (((gxv >> 8) & 0xffu) != baldur_a840_arc_secondary(level, sec, nsec))
+			arc_gx_adjusted |= 1u << i;
 		if (i) {
-			unsigned j;
-			for (j = 0; j < nmx && mx[j] < level; j++) {
-			}
-			if (j == nmx) {
-				printf("[BALDUR-A840]: mx level %#x not in cmd-db\n", level);
-				return false;
-			}
+			const unsigned j = baldur_a840_arc_secondary(level, mx, nmx);
 			dep = (0x3fffu << 14) | (j << 8) | 0xff;
 		}
 		g[3 * i] = gxv;
@@ -1325,10 +1281,12 @@ gpu_level6(void)
 	c[1] = 2;
 	for (unsigned i = 0; i < NGMU; i++) {
 		uint32_t level = i ? gmu_opps[i - 1].level : 0, cxv;
-		if (!arc_vote(level, cx, ncx, mx, nmx, &cxv)) {
+		if (!baldur_a840_arc_vote(level, cx, ncx, mx, nmx, &cxv)) {
 			printf("[BALDUR-A840]: cx level %#x not in cmd-db\n", level);
 			return false;
 		}
+		if (((cxv >> 8) & 0xffu) != baldur_a840_arc_secondary(level, mx, nmx))
+			arc_cx_adjusted |= 1u << i;
 		c[2 + 2 * i] = cxv;
 		c[3 + 2 * i] = i ? gmu_opps[i - 1].hz / 1000 : 0;
 	}
@@ -1684,13 +1642,15 @@ gpu_level8(void)
 		if (gx_va) {
 			gx_gdsc = gpu_rd(gx_va, BALDUR_A840_GX_GDSCR_OFF);
 			gx_cfg  = gpu_rd(gx_va, BALDUR_A840_GX_CFG_GDSCR_OFF);
-			if ((gx_cfg & BALDUR_A840_GX_GDSC_PWR_UP_COMPLETE) != 0u &&
-			    (gx_gdsc & BALDUR_A840_GX_GDSC_RETAIN_FF_EN) == 0u) {
-				gpu_wr(gx_va, BALDUR_A840_GX_GDSCR_OFF, gx_gdsc | BALDUR_A840_GX_GDSC_RETAIN_FF_EN);
+			gx_l8_before = gx_gdsc;
+			const uint32_t next = baldur_a840_gx_wait_config(gx_gdsc, gx_cfg);
+			if (next != gx_gdsc) {
+				gpu_wr(gx_va, BALDUR_A840_GX_GDSCR_OFF, next);
 				gx_gdsc = gpu_rd(gx_va, BALDUR_A840_GX_GDSCR_OFF);
 			}
 			ml_io_unmap(gx_va, 0x4000u);
 		}
+		gx_l8_after = gx_gdsc;
 		printf("[BALDUR-A840]: RBBM_STATUS %08x gx_gdsc(0x3d68024) %08x cfg %08x\n",
 		    gpu_rd(gpu, 4 * RBBM_STATUS_A8XX), gx_gdsc, gx_cfg);
 	}
@@ -6573,9 +6533,17 @@ gpu_ifpc_once(int val)
 		if (smmu_leaf(&gpu_smmu, b->iova + i) != ((b->pa + i) | 0x0060000000000e43ull))
 			return EIO;
 	if (!ring_idle(10) || gpu_retired() != gpu_seqno ||
-	    (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)) ||
-	    (gr(RBBM_INT_0_STATUS) & ((1u << 23) | RBBM_INT_CP_CACHE_FLUSH_TS)))
+	    (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)))
 		return EBUSY;
+	/* No ISR consumes the last timestamp in a polling-only boot. The
+	 * ring and fence are already retired, and submissions are locked.
+	 * Acknowledge only the lone completion, never a fault or a live IRQ. */
+	uint32_t pending = gr(RBBM_INT_0_STATUS);
+	if (!gpu_irq_attached && !gpu_irq_auto_target && pending == RBBM_INT_CP_CACHE_FLUSH_TS) {
+		gw(RBBM_INT_CLEAR_CMD, RBBM_INT_CP_CACHE_FLUSH_TS);
+		pending = gr(RBBM_INT_0_STATUS);
+	}
+	if (pending) return EBUSY;
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;
@@ -6622,15 +6590,15 @@ gpu_ifpc_window(int val)
 {
 	uint32_t fixed = 0, watch = 0;
 	(void)PE_parse_boot_argn("baldur-a840-watch", &watch, sizeof(watch));
-	if (watch || gpu_ifpc_trip) return EBUSY;
+	if (watch || gpu_ifpc_trip ||
+	    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return EBUSY;
 	if (!gpu_irq_attached && !gpu_irq_auto_target &&
 	    PE_parse_boot_argn("baldur-a840-perf", &fixed, sizeof(fixed)) && fixed)
 		return gpu_ifpc_once(val);
 	/* The release probe reset a live IRQ desktop even with SPI 332 masked.
 	 * Keep it confined to the dedicated polling build. */
 	if (val == 4) return ENOTSUP;
-	if (!(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) ||
-	    !gpu_irq_attached || gpu_irq_current() == GPU_POLL || IRQ_READ(gpu_irq_stop) ||
+	if (!gpu_irq_attached || gpu_irq_current() == GPU_POLL || IRQ_READ(gpu_irq_stop) ||
 	    gpu_retired() != gpu_seqno || armcpu_spi_mask_idle(GPU_FENCE_INTID))
 		return EBUSY;
 	int rc = gpu_ifpc_once(val);
@@ -6752,10 +6720,12 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	char text[512];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
-	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
+	    "log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
-	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche,
+	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
+	    arc_gx_adjusted, arc_cx_adjusted,
 	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7]);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);

@@ -151,13 +151,14 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
 
     svc_dir = device / "package/BaldurMacos27Services"
     ane_dir = device / "package/BaldurANE"
-    sleep_flags = ["-DBALDUR_SLEEP_TRIAL=1"] if os.environ.get("BALDUR_SLEEP_TRIAL") == "1" else []
+    trial_flags = [f"-D{key}=1" for key in ("BALDUR_SLEEP_TRIAL", "BALDUR_GPU_TRIAL")
+                   if os.environ.get(key) == "1"]
     includes = [output, svc_dir, ane_dir, aks_dir, aes_dir, tree / ".cache/xnu-work/bsd", tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     sources = [
         (aks_dir / "NativeKeyStoreEvents.cpp", []),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"]),
         (svc_dir / "AppleKeyStoreHooks.cpp", []),
-        (svc_dir / "BaldurFairPlayIdentity.cpp", sleep_flags),
+        (svc_dir / "BaldurFairPlayIdentity.cpp", trial_flags),
         (svc_dir / "BaldurEthernet.cpp", []),
         (svc_dir / "BaldurAddonFw.cpp", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
