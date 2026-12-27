@@ -13,12 +13,15 @@
 #include <string.h>
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBSD.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IONotifier.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <mach/mach_time.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -28,6 +31,8 @@
 #include "../BaldurArmCpu/ArmCpuSleep.h"
 
 extern "C" {
+/* Private osfmk/arm/machine_routines.h entry, hidden from IOKit headers. */
+uint64_t ml_get_hwclock(void);
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS] __attribute__((weak_import));
 extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
@@ -243,6 +248,78 @@ void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
 	                gSleepNotifier ? 1U : 0U, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U);
 }
 
+/* XNU clock_initialize_calendar() and clock_wakeup_calendar_legacy() use
+ * this pair to subtract active time from elapsed time.  ml_get_hwclock()
+ * scales CNTVCT (19.2 MHz here) to the kernel timebase without the per-CPU
+ * sleep offset.  Sample both on one core, before converting or copying out. */
+static uint64_t
+sleep_clock_us(uint64_t *absolute)
+{
+	const boolean_t irqs = ml_set_interrupts_enabled(FALSE);
+	if (absolute) *absolute = mach_absolute_time();
+	const uint64_t continuous = ml_get_hwclock();
+	(void)ml_set_interrupts_enabled(irqs);
+	uint64_t ns;
+	absolutetime_to_nanoseconds(continuous, &ns);
+	return ns / 1000U;
+}
+
+static int
+sleep_clock_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1;
+	if (arg2 == 0) {
+		const uint32_t seconds = static_cast<uint32_t>(sleep_clock_us(nullptr) / USEC_PER_SEC);
+		return SYSCTL_OUT(req, &seconds, sizeof(seconds));
+	}
+	/* CoreTime asks for a scalar. XNU asks for the latched pair through
+	 * kernel_sysctlbyname. A size query describes the scalar form. */
+	struct {
+		uint64_t monotonic_time_usec;
+		uint64_t mach_time;
+	} sample;
+	const bool pair = req->oldptr && req->oldlen > sizeof(uint64_t);
+	if (req->oldptr && req->oldlen < (pair ? sizeof(sample) : sizeof(uint64_t))) return ENOMEM;
+	sample.monotonic_time_usec = sleep_clock_us(&sample.mach_time);
+	return SYSCTL_OUT(req, &sample, pair ? sizeof(sample) : sizeof(uint64_t));
+}
+
+/* CNTVCT starts over on a cold boot. Derive its initial UTC offset from
+ * the live calendar and keep subsequent CoreTime corrections in RAM only. */
+static int
+sleep_clock_offset SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	if (req->newptr && !IOCurrentTaskHasEntitlement("com.apple.private.settime")) return EPERM;
+	static int64_t correction = INT64_MIN;
+	int64_t value = __atomic_load_n(&correction, __ATOMIC_ACQUIRE);
+	if (value == INT64_MIN) {
+		clock_sec_t sec;
+		clock_usec_t usec;
+		clock_get_calendar_microtime(&sec, &usec);
+		value = static_cast<int64_t>(sec) * USEC_PER_SEC + usec - static_cast<int64_t>(sleep_clock_us(nullptr));
+	}
+	if (req->oldptr || !req->newptr) {
+		const int err = SYSCTL_OUT(req, &value, sizeof(value));
+		if (err || !req->newptr) return err;
+	}
+	if (req->newlen != sizeof(value)) return EINVAL;
+	const int err = SYSCTL_IN(req, &value, sizeof(value));
+	if (!err) __atomic_store_n(&correction, value, __ATOMIC_RELEASE);
+	return err;
+}
+
+static int64_t gClockResolutionUs = 1; /* 19.2 MHz counter, exported in whole microseconds */
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+    NULL, 0, sleep_clock_read, "IU", "Always-on seconds");
+SYSCTL_PROC(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+    NULL, 1, sleep_clock_read, "Q", "Always-on microseconds and optional mach absolute ticks");
+SYSCTL_QUAD(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+    &gClockResolutionUs, "Clock resolution in microseconds");
+/* The single 'c' in monotoniclock_offset_usecs matches CoreTime. */
+SYSCTL_PROC(_kern, OID_AUTO, monotoniclock_offset_usecs, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sleep_clock_offset, "Q", "Per-boot UTC offset for CoreTime in microseconds");
+
 static int
 sleep_stats_read SYSCTL_HANDLER_ARGS
 {
@@ -276,7 +353,8 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	int n = snprintf(buf, sizeof(buf),
 	    "enabled=%d notifier=%u will=%u woke=%u phase=%u entries=%u reason=%u last_intid=%u "
 	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d osi=%d "
-	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d tref=%u src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u",
+	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d tref=%u src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u "
+	    "ss3_ret=%u short=%u last_us=%u",
 	    en, gSleepNotifier ? 1U : 0U,
 	    __atomic_load_n(&gWillSleepCount, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDidWakeCount, __ATOMIC_RELAXED),
@@ -286,7 +364,8 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	    deep[ArmcpuDeepState], deep[ArmcpuDeepAttempts], deep[ArmcpuDeepPowerdowns],
 	    deep[ArmcpuDeepInline], deep[ArmcpuDeepErrors], (int32_t)deep[ArmcpuDeepLastRc],
 	    deep[ArmcpuDeepTickRefused], deep[ArmcpuDeepLastSource],
-	    wakeAfter, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U, gWakeHw.lastWakeSrc);
+	    wakeAfter, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U, gWakeHw.lastWakeSrc,
+	    deep[ArmcpuDeepRetained], deep[ArmcpuDeepShort], deep[ArmcpuDeepLastUs]);
 	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
 }

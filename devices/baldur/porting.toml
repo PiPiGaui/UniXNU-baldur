@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) BALDUR_SLEEP_TRIAL=1 selects explicit platform sleep with a 12 s wake timer, noidle=1, darkwake=4097 and the A840 memnoc vote. Normal build defaults are unchanged. Final TB323FU trial runs R175s4 with VM16K and the R175r inference services.",
   "R175r (records/2026-12-27-r175r.md) R175p kernel with R175r five-second daemon and eight-worker HTP skel. No change to display policy or boot image.",
   "R175q (records/2026-12-27-r175q.md) User-space v81 skel update on R175p. BALDUR_GGML_STREAM=0 selects per-vector submission. Unchanged five-second ANE idle policy and kernel.",
   "R175p (records/2026-12-27-r175p.md) Installed R175p on boot_b only. Verified 16 KiB pages, UUID and mode 3. Kept the R175m five-second idle release service and R175n eight-worker skel. Automatic memory and scheduling policies restored.",
@@ -142,6 +143,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) SS3 0x0200c354 retains context with a 500 ms wake poll and a finite deadline. On the final kernel 56/56 calls returned inline without errors or short returns. All eight cores resumed on each of four timed wakes.",
   "R173 extends ArmCpu.cpp with PSCI 1.0 OSI mode setup (PSCI_SET_SUSPEND_MODE 0x8400000F on CPU0 before secondary bring-up, opt-in platform-sleep-osi) and GICD register save/restore context for upcoming SM8850P SS3 (0x0200C354) deep sleep, keeping platform-sleep=0 boot default while deployed live on TB323FU R173k. See records/2026-12-27-r173.md.",
   "R172c fixes boot-time 7-core PSCI C4 mask 0xFE in ArmCpu.cpp (live-verified 324,047/324,047 zero-error C4 cycles across CPU 1..7 right from boot: c1=62061, c2=46641, c3=35509, c4=27447, c5=22301, c6=72251, c7=57837, errors=0) and adds ArmCpuSleep.h secondary PSCI_CPU_OFF/wake orchestration hooks for native platform sleep Phase 1 (platform-sleep=0 default, tested via ASan/UBSan Test #10). See records/2026-12-27-r172.md.",
   "R167 adds 0021-baldur-c4.patch (opt-in per-core PSCI C4 retention 0x00000004 in _cpu_idle with matching #0xba5 PAC signing in ArmCpu.cpp, default c4=0, mask=0x80, strictly no CL5/SS3) and hw.baldur_cpufreq_diag (PDP before/set/after limits + opp26..28 telemetry) alongside hw.baldur_psci_c4 / hw.baldur_psci_c4_mask. Live TB323FU verified c4_ready=1 feat=3, d0 sustained=3628800 (28 opps) / d1 sustained=4396800 (29 opps, max=4608), and zero-error C4 round-trips on Prime cores (c6=1393/1392, c7=2733/2732, errors=0, last=0) before restoring default c4=0. See records/2026-12-26-r167.md.",
@@ -279,6 +281,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) Four timed resumes and one panel-only cycle restored 165 Hz with 20 successful DCS commands and zero errors. Timed wakes had two clean frames, 8/8 post checks and ur=0/0. Optical flicker remains unmeasured.",
   "R175p (records/2026-12-27-r175p.md) Ten mode-3 wake events all had clean=2 post=8/8 ur=0/0. Last five showed gated=8ff then run=8ff at 165 Hz and first-window p50 under 2 ms. An earlier follow-up window hit 8024 us. Optical flicker unmeasured.",
   "R175l (records/2026-12-27-r175l.md) Five mode 3 cycles returned clean=2, post=8/8 and no underrun. The last rotation median was 2006 us and missed the two millisecond target. No optical observation.",
   "R175j (records/2026-12-27-r175j.md) Five internal-panel mode 3 cycles gated all nine clocks, with two clean frames, eight post frames and no underruns. Four new rotation windows had medians below 2 ms. The fifth had no fresh sample within the observation period. Optical flicker remains unverified.",
@@ -426,6 +429,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) With the display off, GPU_SET held and SPI 332 idle and masked, the control returned a8403007 with pwr=0 ao=0. Releasing the hold on R175s reset the device. The IRQ desktop now rejects that one-shot release. Leave IFPC pinned pending a confirmed GX restore.",
   "R175f (records/2026-12-27-r175f.md) Applied a thermally bounded 1600 ms UI floor on wake.",
   "R173 expands Adreno 840 GMU IFPC infrastructure in BaldurA840Ifpc.h and BaldurA840Core.c to the full 2,392 B (84/48/110) pwrup_reglist in a dedicated 8 KiB BO, adds SM8850P GX GDSC + RBBM HWCG registers, XOCLK_4 IFPC residency counters, and non-legacy OOB_PERFCOUNTER_SET support (verified by check-baldur-r151.py 10/10 ASan/UBSan and deployed live on TB323FU R173k with GX still safely pinned ON by default pending USB CDC capture in R174). See records/2026-12-27-r173.md.",
   "R172b / R172c adds Adreno 840 GMU IFPC Phase 1 infrastructure (BaldurA840Ifpc.h, BaldurA840.h, BaldurA840Core.c: 1852 B 84/48/65 pwrup_reglist + D-cache clean, HFI FEATURE_CTRL(IFPC=9, 1, 0x1680), CX GMU_ALWAYS_ON_COUNTER lock-free timestamp, DRAM shadow RPTR, OOB LOAD/USER holds, hw.baldur_gpu_ifpc / hw.baldur_gpu_ifpc_stats). Live TB323FU verified boot-time IFPC arming cleanly (boot=1 pwrup=1, HFI ACKed, ka=11980+, issued==retired, fail=0, irq_to=0) while safely pinning GX ON via GPU_OOB_HOLD_USER (hw.baldur_gpu_ifpc=0 default); dynamically enabling hw.baldur_gpu_ifpc=1 and releasing LOAD during screen-off triggers an XNU kernel panic (tested with both bw0=1 and bw0=0, clean auto-reboot back to R172c), queued for USB CDC panic PC/ESR capture and fix in R173. See records/2026-12-27-r172.md.",
@@ -592,6 +596,7 @@ procedure = [
   "Check UART initialization and HCI responses before pairing.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) During 28 s Bluetooth sleep timeouts, bluetoothd was waiting for Wi-Fi and airportd for location services. After restoring CoreTime scalar and paired clock reads and the per-boot offset, locationd kept one PID and sleep acknowledgements took 1512 to 1516 ms in four trials. Accessory reconnect remains open.",
   "R164 adds R11 Wi-Fi RX bpf_tap_in in wuji_wifi_net.cpp (live TB323FU tcpdump -i en0 -Q in -y EN10MB -nne -c 4 icmp captured 4/4 inbound ICMP replies with 0 kernel drops) and R09 Bluetooth per-handle connection accounting in wuji_bt_proto.{h,c} + wuji_bt.cpp (backed by expanded check-baldur-bt.py, live State: On over UART). See records/2026-12-26-r164.md.",
   "R163 fixes MiWiFi IPv4 ARP expiry blackout (removes gLastTxMs GARP suppression + adds 25 s DHCP Option-3 gateway ARP probe in wuji_wifi_net.cpp), removes duplicate macOS bpf_tap_out, restores IFCAP_SKYWALK en0 Ipkts counters and upgrades to ifnet_input_extended, fixes -14 B byte accounting + 15-frame bulk-refill backoff + pDmaSync/dmaReady/workerSleepMs races in wuji_wifi_stage2.cpp + dma=used/arena peak telemetry in wuji_wifi_dma.h, and hardens wuji_bt.cpp. Live TB323FU verified 90/90 (0.0% loss, 6.168 ms avg) gateway ping under full CPU+GPU load, 180 s router/WAN soak with Bilibili HTTP 200 in 0.14-0.17 s, single TX per packet in tcpdump, en0 Ipkts=10998 Ierrs=0, dma=50520/131072KiB peak=50520KiB oom=0, and Bluetooth State: On discovering 3 BLE devices. See records/2026-12-26-r163.md.",
   "R159/R160 refactors wuji_bt_proto.{h,c} and wuji_bt.{h,cpp} to harden BLE scan/connection state transitions and IBS wake handling, backed by host ASan/UBSan suite scripts/check-baldur-bt.py. Live TB323FU R160g verified Bluetooth State: On (C6:43:2E:31:0D:DC, v36152 c0, 2 nearby BLE devices discovered) and Wi-Fi 0% packet loss (13.477 ms avg). See records/2026-12-26-r159.md and records/2026-12-26-r160.md.",
@@ -637,6 +642,7 @@ procedure = [
   "Test stereo playback and microphone capture separately.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) ShengAudio was active at 48 kHz with one input and two outputs before and after four timed sleeps. A one-second silent PCM playback returned success on both sides. Physical output and microphone capture were not measured.",
   "R173 migrates ADSP PAS IPCC signaling and IRQ delivery in wuji_adsp_pas.cpp / BaldurAudioGlue.cpp onto the shared BaldurIpcc SPI 246 hub so ADSP AudioReach and CDSP Hexagon HTP v81 NPU coexist cleanly on the single hardware IPCC interrupt line (live-verified on TB323FU R173k: hub=148/0/0). See records/2026-12-27-r173.md.",
   "R164 applies R10 hardening across BaldurMicHw.cpp, wuji_audio.cpp (linkEpoch / stream lifecycle), and wuji_aw88480_proto.c (ACF validation bounds), live-verified on TB323FU. See records/2026-12-26-r164.md.",
   "R163 hardens wuji_audio.cpp error/lifecycle paths and live-verified afplay playback on TB323FU under VM16K. See records/2026-12-26-r163.md.",
@@ -681,6 +687,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) One WFI and three SS3 sleeps restored the panel without a second sleep cycle. The kernel accounted for 36.023814 s of cumulative sleep on the independent continuous-minus-absolute check. Reverted to WFI with the trial 12 s timer. Current draw, key and Hall wake remain unmeasured.",
   "R175p (records/2026-12-27-r175p.md) Applied existing bounded 1.5 s memory hint on evaluation and direct FastRPC runs. Measured floor=1 at process exit and floor=0 three seconds later. Preserved screen-off and low-power restrictions.",
   "R175m (records/2026-12-27-r175m.md) Battery scheduling used during the default tests. An additional test with forced AC scheduling and maximum memory floor produced 28 of 32 MLP wins. Restored automatic scheduling, CPUFreq mode 3 and automatic MEMLAT.",
   "R175l (records/2026-12-27-r175l.md) An idle xHCI read timeout prompted a per-register read budget on the three IMAN words. Five internal standby cycles gated all nine clocks and resumed. No platform sleep claim.",
@@ -756,6 +763,7 @@ procedure = [
   "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) xHCI remained running across four timed sleeps with no external USB devices. The IMAN and MFINDEX read latency investigation remains open.",
   "R175m (records/2026-12-27-r175m.md) R175l idle reset left a damaged timeout record at the xHCI MFINDEX address. A dedicated 1200 us read diagnostic threshold covers this 4 B word alongside the previous three IMAN words. Write policy unchanged. Underlying latency still open.",
   "R175l (records/2026-12-27-r175l.md) R175j idle reboot evidence points to a timed out xHCI IMAN0 read. RTSOFF was 4096. A 1200 us XNU read diagnostic override covers only the three four-byte IMAN words on this layout. The driver reports mask 7. The latency source remains open.",
   "R175c (records/2026-12-27-r175c.md) A separate idle reboot after R175b left an I/O read timeout at 0x0a601020, the xHCI runtime IMAN0 address. Trace this separately from the CDSP close stress tests.",
@@ -951,6 +959,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) Final R175s4 boot_b SHA-256 5433b0868dcc97080808f076daf164188e926ecc354a4a5784b6d2072646f4ec, runtime UUID BE5CD676-9D2B-3767-8B54-C10A74E34FF1. AVB2 retained 3 properties and 2368 B VBMeta with zero header differences, UNXNFAT1 margin 259568 B. W01, W04, host suites and two independent full readbacks passed.",
   "R175r (records/2026-12-27-r175r.md) Verified single- and eight-worker ELF builds and installed the user-space service and eight-worker skel.",
   "R175q (records/2026-12-27-r175q.md) Built both standalone llama.cpp variants from fresh output directories. Single and eight-worker QuRT ELF checks passed. Installed the new eight-worker skel with no boot partition writes.",
   "R175p (records/2026-12-27-r175p.md) Host and sanitizer suites passed. W01 zero on three objects, W04 deferred only, AVB2 three properties, VBMeta 2368 B. Verified two 96 MiB backups and two independent installed image reads. SSH returned on the expected kernel.",
@@ -1013,6 +1022,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175s (records/2026-12-27-r175s.md) Recover the IFPC word and complement separately from a damaged panic tail. Added SS3 return, duration and short-wait counters. Verified 0/4/8/12/16/24/32-byte monotonic clock requests against M4 Max behavior.",
   "R175r (records/2026-12-27-r175r.md) Host and sanitizer checks passed. Paired peak indices matched and 429 HTP evaluations completed in the final nine-token run. After idle, maps=0 close=9/0 fail=0.",
   "R175q (records/2026-12-27-r175q.md) Matched all rows over 300 alternating vectors, smoke and host sanitizer tests passed. tg64 reached 17.546 versus 13.173 tok/s. tg32 averaged 16.121 versus 12.462. Default CoreML peak indices matched. CDSP maps=0 close=50/0.",
   "R175p (records/2026-12-27-r175p.md) Twelve 2 s idle-release and htp-smoke alternations passed, 1260 HTP evaluations, all 24 mapping checks zero. Default fixed MLP won 32/32 and LM head 4/4. Varying MLP won 20/24 at startup and 30/32 on the fast profile. All peak indices matched.",

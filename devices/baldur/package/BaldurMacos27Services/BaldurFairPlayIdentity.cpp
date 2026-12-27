@@ -33,6 +33,11 @@ extern "C" boolean_t preemption_enabled(void);
 extern "C" {
 /* Strong board-builtin boot-arg defaults (command line always wins). */
 char PE_builtin_boot_args[] =
+#if defined(BALDUR_SLEEP_TRIAL)
+    // Only explicit sleep requests in a trial build. Start in WFI and
+    // select SS3 via the board control after verifying the timed return.
+    "platform-sleep=1 platform-sleep-wake-after=12 noidle=1 darkwake=4097 baldur-a840-memnoc=1 "
+#endif
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
     "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,"
     "rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,mediaanalysisd,photoanalysisd,Photos "

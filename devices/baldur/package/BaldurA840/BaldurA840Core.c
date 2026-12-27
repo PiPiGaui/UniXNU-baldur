@@ -3167,6 +3167,7 @@ gpu_rptr_shadow(void)
 #define GPU_FENCE_INTID (32u + 300u)
 extern kern_return_t armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern kern_return_t armcpu_spi_mask(uint32_t, bool);
+extern kern_return_t armcpu_spi_mask_idle(uint32_t);
 
 /* Shared RO status page matching NativeAdrenoSharedStatus (NativeAdrenoABI.h). */
 static volatile uint32_t *gpu_status_page_va;
@@ -6555,16 +6556,13 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_disp_standby_mode, CTLTYPE_INT | CTLFLAG_RW | 
 
 extern int baldur_ifpc_mark(uint32_t) __attribute__((weak_import));
 
-/* Caller holds gpu_lock then gpu_oob_lock. 3 = GPU_SET control, 4 = release. */
+/* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
+ * 3 = GPU_SET control, 4 = release. */
 static int
 gpu_ifpc_once(int val)
 {
-	uint32_t fixed = 0, watch = 0;
-	(void)PE_parse_boot_argn("baldur-a840-watch", &watch, sizeof(watch));
 	if (!baldur_ifpc_mark) return ENXIO;
-	if (watch || gpu_irq_attached || gpu_irq_auto_target ||
-	    !PE_parse_boot_argn("baldur-a840-perf", &fixed, sizeof(fixed)) ||
-	    !fixed || gpu_oob_holds != GPU_OOB_HOLD_USER || !gpu_oob_perf_active ||
+	if (gpu_oob_holds != GPU_OOB_HOLD_USER || !gpu_oob_perf_active ||
 	    gpu_oob_gpu_active || gpu_oob_transient || !gpu_gx_poll_unfenced(1000))
 		return EBUSY;
 	if (gmu_check_fatal("ifpc", NULL, NULL, NULL) ||
@@ -6575,7 +6573,8 @@ gpu_ifpc_once(int val)
 		if (smmu_leaf(&gpu_smmu, b->iova + i) != ((b->pa + i) | 0x0060000000000e43ull))
 			return EIO;
 	if (!ring_idle(10) || gpu_retired() != gpu_seqno ||
-	    ((gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) | gr(RBBM_INT_0_STATUS)) & (1u << 23)))
+	    (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)) ||
+	    (gr(RBBM_INT_0_STATUS) & ((1u << 23) | RBBM_INT_CP_CACHE_FLUSH_TS)))
 		return EBUSY;
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
@@ -6615,6 +6614,31 @@ gpu_ifpc_once(int val)
 	return val == 3 ? ((p & 3u) ? EIO : 0) : ((p & 1u) ? 0 : EAGAIN);
 }
 
+/* The normal desktop keeps the fence SPI attached and uses dynamic clocks.
+ * Stop delivery only on a quiet, blanked panel. The caller serializes
+ * submissions and HFI votes, including the governor's load hold. */
+static int
+gpu_ifpc_window(int val)
+{
+	uint32_t fixed = 0, watch = 0;
+	(void)PE_parse_boot_argn("baldur-a840-watch", &watch, sizeof(watch));
+	if (watch || gpu_ifpc_trip) return EBUSY;
+	if (!gpu_irq_attached && !gpu_irq_auto_target &&
+	    PE_parse_boot_argn("baldur-a840-perf", &fixed, sizeof(fixed)) && fixed)
+		return gpu_ifpc_once(val);
+	/* The release probe reset a live IRQ desktop even with SPI 332 masked.
+	 * Keep it confined to the dedicated polling build. */
+	if (val == 4) return ENOTSUP;
+	if (!(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) ||
+	    !gpu_irq_attached || gpu_irq_current() == GPU_POLL || IRQ_READ(gpu_irq_stop) ||
+	    gpu_retired() != gpu_seqno || armcpu_spi_mask_idle(GPU_FENCE_INTID))
+		return EBUSY;
+	int rc = gpu_ifpc_once(val);
+	if (!gpu_ifpc_trip && !IRQ_READ(gpu_irq_stop) && armcpu_spi_mask(GPU_FENCE_INTID, false))
+		return EIO;
+	return rc;
+}
+
 static int
 gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 {
@@ -6633,7 +6657,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 		err = EIO;
 	} else if (val >= 3) {
 		lck_mtx_lock(&gpu_oob_lock);
-		err = gpu_ifpc_once(val);
+		err = gpu_ifpc_window(val);
 		lck_mtx_unlock(&gpu_oob_lock);
 	} else if (__atomic_load_n(&gpu_oob_holds, __ATOMIC_ACQUIRE) & GPU_OOB_HOLD_BOOT) {
 		err = EBUSY;
@@ -6646,7 +6670,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, gpu_ifpc_ctl, "I", "Adreno 840 GMU IFPC runtime control (0=pin GX ON, 1=Linux fenced WPTR, 2=OOB-guarded WPTR)");
+    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once)");
 
 static int
 gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
@@ -6727,9 +6751,10 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	}
 	char text[512];
 	int n = snprintf(text, sizeof(text),
-	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu "
+	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
+	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche,
 	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7]);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
