@@ -24,7 +24,9 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
+#include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -412,7 +414,8 @@ bool writeIOSurfaceBytes(uint32_t iosid, const void *src, size_t len) {
     /* Kernel-assisted path for non-global IOSurfaces owned by caller task */
     if (gActiveReq.conn == IO_OBJECT_NULL || gActiveReq.reqId == 0) return false;
     const auto *p = static_cast<const uint8_t *>(src);
-    constexpr size_t kSurfChunk = 4096U; /* stays inband <=4 KiB */
+    /* Writes carry an input descriptor only, with no MIG structure reply. */
+    constexpr size_t kSurfChunk = 256U * 1024U;
     size_t done = 0;
     while (done < len) {
         const size_t chunk = (len - done > kSurfChunk) ? kSurfChunk : (len - done);
@@ -772,13 +775,38 @@ bool executeCompiledModel(const CompiledModel &model,
         for (int32_t d : t.shape) n *= (d > 0 ? static_cast<size_t>(d) : 1U);
         return n;
     };
-    auto stridedSpan = [&](const baldur::Tensor &t) -> size_t {
+    auto stridedSpan = [&](const baldur::Tensor &t, uint32_t sid, baldur::D &strides) -> size_t {
         const size_t n = elemCount(t);
-        if (t.strides.size() != t.shape.size() || t.shape.empty()) return n;
+        strides = t.strides;
+        /* A plain main_ane tensor may be a byte view with 64-byte rows.
+         * Prefer explicit MIL strides. Infer padding only from the exact
+         * size of this view, never from the size of its shared allocation. */
+        const size_t rank = t.shape.size();
+        if (strides.empty() && rank >= 2 && t.shape.back() > 0 && gActiveReq.reqId) {
+            const size_t eb = baldur::baldur_mil_element_bytes(t.type);
+            const size_t width = static_cast<size_t>(t.shape.back());
+            const size_t rows = n / width;
+            const size_t pitch = (width * eb + 63U) & ~size_t(63U);
+            if (eb && rows > 1 && pitch > width * eb && rows <= INT32_MAX / pitch) {
+                uint64_t q[6] = { gActiveReq.reqId, gActiveReq.slotIdx, sid, BAN_SURF_QUERY, 0, 0 };
+                uint64_t bytes = 0;
+                uint32_t count = 1;
+                if (IOConnectCallScalarMethod(gActiveReq.conn, BAN_DAEMON_SURFACE_IO, q, 6U, &bytes, &count)
+                        == KERN_SUCCESS && bytes == rows * pitch) {
+                    strides.resize(rank, 1);
+                    size_t step = pitch / eb;
+                    for (size_t d = rank - 1; d-- > 0;) {
+                        strides[d] = static_cast<int32_t>(step);
+                        step *= t.shape[d] > 0 ? static_cast<size_t>(t.shape[d]) : 1U;
+                    }
+                }
+            }
+        }
+        if (strides.size() != rank || !rank) return n;
         size_t maxIdx = 0;
         for (size_t d = 0; d < t.shape.size(); ++d) {
-            if (t.shape[d] > 1 && t.strides[d] > 0) {
-                maxIdx += static_cast<size_t>(t.shape[d] - 1) * static_cast<size_t>(t.strides[d]);
+            if (t.shape[d] > 1 && strides[d] > 0) {
+                maxIdx += static_cast<size_t>(t.shape[d] - 1) * static_cast<size_t>(strides[d]);
             }
         }
         return (maxIdx + 1 > n) ? (maxIdx + 1) : n;
@@ -835,7 +863,8 @@ bool executeCompiledModel(const CompiledModel &model,
         const uint32_t tid = g.inputs[i];
         const auto &t = g.tensors[tid];
         const size_t n = elemCount(t);
-        const size_t span = stridedSpan(t);
+        baldur::D strides;
+        const size_t span = stridedSpan(t, inSurfaces[i], strides);
         const size_t eb = baldur::baldur_mil_element_bytes(t.type);
         std::vector<uint8_t> raw;
         if (!readIOSurfaceBytes(inSurfaces[i], span * eb, raw) || raw.size() < span * eb) {
@@ -845,22 +874,22 @@ bool executeCompiledModel(const CompiledModel &model,
         if (t.type == baldur::F16) {
             const auto *p = reinterpret_cast<const uint16_t *>(raw.data());
             for (size_t k = 0; k < n; ++k) {
-                vals[tid][k] = fp16ToFp32(p[stridedOffset(k, t.shape, t.strides)]);
+                vals[tid][k] = fp16ToFp32(p[stridedOffset(k, t.shape, strides)]);
             }
         } else if (t.type == baldur::F32) {
             const auto *p = reinterpret_cast<const float *>(raw.data());
             for (size_t k = 0; k < n; ++k) {
-                vals[tid][k] = p[stridedOffset(k, t.shape, t.strides)];
+                vals[tid][k] = p[stridedOffset(k, t.shape, strides)];
             }
         } else if (t.type == baldur::I32) {
             const auto *p = reinterpret_cast<const int32_t *>(raw.data());
             for (size_t k = 0; k < n; ++k) {
-                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, t.strides)]);
+                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, strides)]);
             }
         } else if (t.type == baldur::B1 || t.type == baldur::U8) {
             const uint8_t *p = raw.data();
             for (size_t k = 0; k < n; ++k) {
-                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, t.strides)]);
+                vals[tid][k] = static_cast<float>(p[stridedOffset(k, t.shape, strides)]);
             }
         }
     }
@@ -1417,11 +1446,12 @@ bool executeCompiledModel(const CompiledModel &model,
         const uint32_t tid = g.outputs[i];
         const auto &t = g.tensors[tid];
         const size_t n = elemCount(t);
-        const size_t span = stridedSpan(t);
+        baldur::D strides;
+        const size_t span = stridedSpan(t, outSurfaces[i], strides);
         if (t.type == baldur::F16) {
             std::vector<uint16_t> out16(span, 0);
             for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
-                out16[stridedOffset(k, t.shape, t.strides)] = fp32ToFp16(vals[tid][k]);
+                out16[stridedOffset(k, t.shape, strides)] = fp32ToFp16(vals[tid][k]);
             }
             if (gVerbose && i == 0) {
                 uint64_t qIn[6] = { gActiveReq.reqId, gActiveReq.slotIdx, outSurfaces[i], BAN_SURF_QUERY, 0, 0 };
@@ -1435,13 +1465,13 @@ bool executeCompiledModel(const CompiledModel &model,
         } else if (t.type == baldur::I32) {
             std::vector<int32_t> out32(span, 0);
             for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
-                out32[stridedOffset(k, t.shape, t.strides)] = static_cast<int32_t>(vals[tid][k]);
+                out32[stridedOffset(k, t.shape, strides)] = static_cast<int32_t>(vals[tid][k]);
             }
             if (!writeIOSurfaceBytes(outSurfaces[i], out32.data(), out32.size() * 4)) return false;
         } else {
             std::vector<float> out32(span, 0.0f);
             for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
-                out32[stridedOffset(k, t.shape, t.strides)] = vals[tid][k];
+                out32[stridedOffset(k, t.shape, strides)] = vals[tid][k];
             }
             if (!writeIOSurfaceBytes(outSurfaces[i], out32.data(), out32.size() * 4)) return false;
         }
@@ -2389,6 +2419,7 @@ kern_return_t dispatchSlot(uint64_t clientID,
 
 int main(int argc, char **argv) {
     BanDaemonConfig cfg = {};
+    bool enableServices = false;
     cfg.interfaceVersion  = 3U;
     cfg.boardType         = 0x110ULL;
     cfg.outputSurfaceSize = 0x10000ULL;
@@ -2398,6 +2429,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--quiet") == 0) gVerbose = false;
+        else if (strcmp(argv[i], "--enable-services") == 0) enableServices = true;
         else if (strcmp(argv[i], "--iface-ver") == 0 && i + 1 < argc) cfg.interfaceVersion = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 0));
         else if (strcmp(argv[i], "--cap") == 0 && i + 1 < argc) cfg.capabilityMask = strtoull(argv[++i], nullptr, 0);
         else if (strcmp(argv[i], "--board") == 0 && i + 1 < argc) cfg.boardType = strtoull(argv[++i], nullptr, 0);
@@ -2409,6 +2441,31 @@ int main(int argc, char **argv) {
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
 
+    /* The kernel keeps both services opt-in. A launchd install requests
+     * them explicitly and waits for the asynchronous CDSP boot before
+     * probing the skel. A manual daemon invocation keeps the old policy. */
+    if (enableServices) {
+        auto setIfNeeded = [](const char *name, int value) {
+            int old = 0;
+            size_t sz = sizeof(old);
+            if (sysctlbyname(name, &old, &sz, nullptr, 0) ||
+                (old != value && sysctlbyname(name, nullptr, nullptr, &value, sizeof(value)))) {
+                perror(name);
+                return false;
+            }
+            return true;
+        };
+        if (!setIfNeeded("hw.baldur_cdsp_probe", 1)) return 1;
+        int ready = 0;
+        for (unsigned i = 0; !gStop && i < 100; ++i) {
+            size_t sz = sizeof(ready);
+            if (sysctlbyname("hw.baldur_cdsp_probe", &ready, &sz, nullptr, 0)) return 1;
+            if (ready) break;
+            usleep(100000);
+        }
+        if (!ready || !setIfNeeded("hw.baldur_ane_timeout_ms", 60000) ||
+            !setIfNeeded("hw.baldur_ane_enable", 1)) return 1;
+    }
     (void)gState.htp.init();
 
     io_service_t dev = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(BALDUR_ANE_SERVICE));

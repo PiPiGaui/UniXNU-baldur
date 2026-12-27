@@ -86,6 +86,7 @@ static const struct baldur_disp_cbcr_spec baldur_disp_standby_cbcrs[BALDUR_DISP_
 #define BALDUR_DSI_V210_CMD_DMA_CTRL      0x03CU
 #define BALDUR_DSI_V210_DMA_BASE          0x048U
 #define BALDUR_DSI_V210_DMA_LEN           0x04CU
+#define BALDUR_DSI_V210_DMA_FIFO_CTRL     0x050U
 #define BALDUR_DSI_V210_TRIG_CTRL         0x084U
 #define BALDUR_DSI_V210_TRIG_DMA          0x090U
 #define BALDUR_DSI_V210_LANE_STATUS       0x0A8U
@@ -94,6 +95,11 @@ static const struct baldur_disp_cbcr_spec baldur_disp_standby_cbcrs[BALDUR_DISP_
 #define BALDUR_DSI_V210_SOFT_RESET        0x118U
 #define BALDUR_DSI_V210_CLK_CTRL          0x11CU
 #define BALDUR_DSI_V210_CLK_STATUS        0x120U
+#define BALDUR_DSI_V210_TPG_CTRL          0x15CU
+#define BALDUR_DSI_V210_DMA_FIFO_RESET    0x1ECU
+#define BALDUR_DSI_CLK_FORCE_ON           0x00200BFFU
+#define BALDUR_DSI_FIFO_ERRORS_W1C        0xCCCC0480U
+#define BALDUR_DSI_WAKE_STATUS_BAD        ((1U << 31) | (1U << 13))
 
 #define BALDUR_DSI_CTRL_ENABLE            (1U << 0)
 #define BALDUR_DSI_CTRL_VID_EN            (1U << 1)
@@ -102,8 +108,9 @@ static const struct baldur_disp_cbcr_spec baldur_disp_standby_cbcrs[BALDUR_DISP_
 #define BALDUR_DSI_STATUS_DMA_BUSY        (1U << 1)
 #define BALDUR_DSI_STATUS_VID_BUSY        (1U << 3)
 #define BALDUR_DSI_DMA_LOW_POWER          (1U << 26)
-#define BALDUR_DSI_DMA_FROM_FB            (1U << 28)
+#define BALDUR_DSI_DMA_EMBEDDED           (1U << 28)
 #define BALDUR_DSI_DMA_BROADCAST          (1U << 31)
+#define BALDUR_DSI_DMA_FIFO_NO_WATERMARKS ((1U << 20) | (1U << 16))
 #define BALDUR_DSI_TRIG_DMA_MASK          0x7U
 #define BALDUR_DSI_TRIG_DMA_SW            0x4U
 #define BALDUR_DSI_INTR_CMD_DMA_DONE      (1U << 0)
@@ -146,6 +153,16 @@ baldur_dsi_pack_dcs_short(uint8_t vc, uint8_t cmd, bool has_param, uint8_t param
 	const uint32_t b1 = has_param ? (uint32_t)param : 0U;
 	const uint32_t b3 = last ? 0x80U : 0U;
 	return b0 | (b1 << 8) | (dtype << 16) | (b3 << 24);
+}
+
+/* A four-byte MIPI packet carries its own header. DSI_CMD_MODE_DMA_CTRL
+ * bit 28 selects embedded packets, independently of the DMA source.
+ * Clear broadcast, master, WC_SEL and packet type for per-link LP DCS. */
+static inline uint32_t
+baldur_dsi_short_dma_ctrl(uint32_t saved)
+{
+	return (saved & ~(BALDUR_DSI_DMA_BROADCAST | (1U << 30) | (1U << 29) | (1U << 24))) |
+	       BALDUR_DSI_DMA_EMBEDDED | BALDUR_DSI_DMA_LOW_POWER;
 }
 
 static inline bool
@@ -207,6 +224,37 @@ baldur_disp_standby_pre_sleep_hz(uint32_t mode, uint32_t live_hz)
 		return 120U;
 	}
 	return 0U;
+}
+
+/* Seed on the first live frame. Require two complete, consecutive periods on
+ * BOTH interfaces. A skipped poll or a counter reset cannot count as two. */
+struct baldur_disp_wake_frames {
+	uint32_t left, right, clean;
+	bool valid;
+};
+
+static inline bool
+baldur_disp_wake_sample(struct baldur_disp_wake_frames *w, uint32_t left, uint32_t right,
+                        bool both_enabled, uint32_t status, uint32_t fifo, uint32_t underrun)
+{
+	if (!both_enabled || (status & BALDUR_DSI_WAKE_STATUS_BAD) ||
+	    (fifo & BALDUR_DSI_FIFO_ERRORS_W1C) || underrun) {
+		w->valid = false;
+		w->clean = 0U;
+		return false;
+	}
+	const uint32_t dl = left - w->left, dr = right - w->right;
+	if (!w->valid || dl > 1U || dr > 1U) {
+		w->valid = true;
+		w->clean = 0U;
+	} else if (!dl || !dr) {
+		return false;
+	} else {
+		++w->clean;
+	}
+	w->left = left;
+	w->right = right;
+	return w->clean >= 2U;
 }
 
 /* tb323fu-linux patch 0097: bonded dual-DSI MUST stop and start slave INTF2 before master INTF1. */

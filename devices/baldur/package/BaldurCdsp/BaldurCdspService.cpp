@@ -6,6 +6,7 @@
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -28,13 +29,26 @@ OSDefineMetaClassAndStructors(BaldurCdsp, IOService)
 
 class BaldurCdspUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(BaldurCdspUserClient)
+	IOLock *gate_ = nullptr;
 	void *sess_ = nullptr;
+
+	void closeSession() {
+		if (!gate_) return;
+		/* Wait for the current invocation/map, detach once, then drop the
+		 * client gate before synchronous INIT_RELEASE and termination. */
+		IOLockLock(gate_);
+		void *session = sess_;
+		sess_ = nullptr;
+		IOLockUnlock(gate_);
+		if (session) baldur_cdsp_session_close(session);
+	}
 public:
 	bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
 		if (!IOUserClient::initWithTask(task, security, type, properties)) {
 			return false;
 		}
-		return true;
+		gate_ = IOLockAlloc();
+		return gate_ != nullptr;
 	}
 
 	bool start(IOService *provider) override {
@@ -46,29 +60,26 @@ public:
 	}
 
 	IOReturn clientClose() override {
-		if (sess_) {
-			baldur_cdsp_session_close(sess_);
-			sess_ = nullptr;
-		}
+		closeSession();
 		terminate();
 		return kIOReturnSuccess;
 	}
 
 	void free() override {
-		if (sess_) {
-			baldur_cdsp_session_close(sess_);
-			sess_ = nullptr;
-		}
+		closeSession();
+		if (gate_) IOLockFree(gate_);
 		IOUserClient::free();
 	}
 
 	/* Zero-copy mapping of an allocated CDSP SMMU DMA buffer into caller's task. */
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
-		if (!sess_ || type == 0U || !options || !memory) {
+		if (type == 0U || !options || !memory) {
 			return kIOReturnBadArgument;
 		}
+		IOLockLock(gate_);
 		auto *desc = static_cast<IOBufferMemoryDescriptor *>(
 		    baldur_cdsp_session_lookup_dma_desc(sess_, type));
+		IOLockUnlock(gate_);
 		if (!desc) {
 			return kIOReturnNotFound;
 		}
@@ -79,6 +90,14 @@ public:
 
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	                        IOExternalMethodDispatch *, OSObject *, void *) override {
+		IOLockLock(gate_);
+		IOReturn ret = dispatchLocked(selector, args);
+		IOLockUnlock(gate_);
+		return ret;
+	}
+
+private:
+	IOReturn dispatchLocked(uint32_t selector, IOExternalMethodArguments *args) {
 		if (!sess_ || !args) return kIOReturnBadArgument;
 
 		switch (selector) {

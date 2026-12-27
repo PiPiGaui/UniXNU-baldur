@@ -142,6 +142,7 @@ struct CdspReverse {
 	bool                      inflight;
 	bool                      earlyWake;
 	bool                      completed;
+	bool                      draining;
 	bool                      stopping;
 	int32_t                   retval;
 	struct baldur_cdsp_invoke_plan plan;
@@ -199,6 +200,9 @@ struct CdspRuntime {
 	struct baldur_cdsp_mmu    mmu;
 	IOBufferMemoryDescriptor *held[BALDUR_CDSP_MMU_MAX_MAPS];
 	uint32_t heldCount;
+	uint32_t dmaDrains;
+	uint32_t pdCloses;
+	uint32_t pdCloseErrors;
 
 	/* Diagnostics */
 	volatile uint32_t stage;
@@ -442,6 +446,7 @@ void onFastrpcReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32
 			r->inflight = false;
 			r->earlyWake = false;
 			r->completed = true;
+			if (r->draining) IOLockWakeup(rt->lock, r, false);
 			IOLockUnlock(rt->lock);
 			wakeWorker(rt, kEvSend);
 			return;
@@ -625,6 +630,12 @@ void reversePumpLocked(CdspRuntime *rt)
 		}
 	}
 
+	/* INIT_RELEASE has returned. A final next2 (including an early-wake
+	 * poll) may still complete, but it must never arm another request. */
+	if (r->draining) {
+		if (!r->inflight) IOLockWakeup(rt->lock, r, false);
+		return;
+	}
 	if (r->completed) {
 		r->completed = false;
 		if (r->retval != 0) {
@@ -896,10 +907,14 @@ inline uint64_t cdspSmmuLeafCoherent(uint64_t pa)
 
 bool smmuTlbSync(uintptr_t cbVa, uint32_t asid)
 {
+	__asm__ volatile("dsb sy" ::: "memory");
 	wr32Abs(cbVa, 0x610U, asid & 0xFFFFU); /* CB_TLBIASID */
 	wr32Abs(cbVa, 0x7F0U, 0U);             /* CB_TLBSYNC */
 	for (unsigned i = 0U; i < 2000U; ++i) {
-		if ((rd32Abs(cbVa, 0x7F4U) & 1U) == 0U) return true;
+		if ((rd32Abs(cbVa, 0x7F4U) & 1U) == 0U) {
+			__asm__ volatile("dsb sy" ::: "memory");
+			return true;
+		}
 		IODelay(1);
 	}
 	return false;
@@ -1191,7 +1206,10 @@ int cdspInvokeRaw(CdspRuntime *rt, uint32_t pd, int32_t clientId,
 	if (timeoutMs == 0U) timeoutMs = 5000U;
 
 	IOLockLock(rt->rpcLock);
-	if (__atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) == kStageFailed ||
+	IOLockLock(rt->lock);
+	const bool poisoned = rt->mmu.sync_failed;
+	IOLockUnlock(rt->lock);
+	if (poisoned || __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE) == kStageFailed ||
 	    !__atomic_load_n(&rt->fastrpcUp, __ATOMIC_ACQUIRE) ||
 	    (__atomic_load_n(&rt->slaveBits, __ATOMIC_ACQUIRE) & kSmp2pFatal)) {
 		IOLockUnlock(rt->rpcLock);
@@ -1611,10 +1629,11 @@ cdsp_status_read SYSCTL_HANDLER_ARGS
 	} else {
 		uint32_t ipccIrqs = 0U, ipccUnh = 0U, ipccStorm = 0U;
 		baldur_ipcc_get_stats(&ipccIrqs, &ipccUnh, &ipccStorm);
+		IOLockLock(rt->lock);
 		n = snprintf(buf, sizeof(buf),
 		    "state=%u ready=%u err=%d slave=0x%x glink=%u cb_reg=%u bank=%u "
 		    "gfsr=0x%x cbfsr=0x%x ok=%u fail=%u rev=%u ipcc=%u(hub=%u/%u/%u) "
-		    "attrs=%u(arch=0x%x,hvx128=%u,vtcmPage=%u,hmxDepth=%u) maps=%u note=%s",
+		    "attrs=%u(arch=0x%x,hvx128=%u,vtcmPage=%u,hmxDepth=%u) maps=%u close=%u/%u drain=%u held=%u poison=%u note=%s",
 		    __atomic_load_n(&rt->stage, __ATOMIC_ACQUIRE),
 		    baldur_cdsp_ready(),
 		    __atomic_load_n(&rt->lastErr, __ATOMIC_ACQUIRE),
@@ -1627,7 +1646,9 @@ cdsp_status_read SYSCTL_HANDLER_ARGS
 		    __atomic_load_n(&rt->ipccIrqs, __ATOMIC_RELAXED),
 		    ipccIrqs, ipccUnh, ipccStorm,
 		    rt->attrsValid, rt->dspAttrs[6], rt->dspAttrs[3], rt->dspAttrs[4], rt->dspAttrs[7],
-		    rt->mmu.active_maps, rt->note);
+		    rt->mmu.active_maps, rt->pdCloses, rt->pdCloseErrors, rt->dmaDrains,
+		    rt->heldCount, (unsigned)rt->mmu.sync_failed, rt->note);
+		IOLockUnlock(rt->lock);
 	}
 	if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) return EOVERFLOW;
 	return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1U);
@@ -1721,34 +1742,74 @@ baldur_cdsp_session_close(void *sess)
 	auto *s = static_cast<CdspSession *>(sess);
 	if (!s) return;
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
+	const bool userPd = s->initHandle || s->shellHandle;
+	bool released = true;
 	if (rt && s->attached) {
 		baldur_cdsp_karg id = { &s->clientId, sizeof(s->clientId), false, 0U, 0U };
 		int32_t rv = 0;
 		int rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
 		                    BALDUR_FRPC_SC_INIT_RELEASE, &id, 1U, 2000U, &rv);
-		if ((rc || rv) && (s->initHandle || s->shellHandle)) {
-			IOLockLock(rt->lock);
-			rt->mmu.sync_failed = true;
-			IOLockUnlock(rt->lock);
-		}
+		released = !rc && !rv;
 	}
 	CdspReverse *oldRev = nullptr;
 	if (rt) {
 		IOLockLock(rt->lock);
 		if (rt->reverse && rt->reverse->owner == s) {
 			oldRev = rt->reverse;
+			oldRev->draining = true;
+			oldRev->pending = false;
+			uint64_t deadline = 0ULL;
+			clock_interval_to_deadline(2000U, NSEC_PER_MSEC, &deadline);
+			while (oldRev->inflight && mach_absolute_time() < deadline) {
+				wakeWorker(rt, kEvSend);
+				(void)IOLockSleepDeadline(rt->lock, oldRev, deadline, THREAD_UNINT);
+			}
+			if (oldRev->inflight) released = false;
 			oldRev->stopping = true;
 			rt->reverse = nullptr;
 		}
+		/* The same lock serializes the GLINK worker, RX callback and map
+		 * allocator. Unmap every segment before returning ANY pages to XNU.
+		 * Preserve descriptor ownership on a failed release or TLBI. */
+		if (!released && (userPd || oldRev)) rt->mmu.sync_failed = true;
+		if (userPd) ++rt->dmaDrains;
+		for (auto &entry : s->dmas) {
+			if (!entry.used) continue;
+			if (!rt->mmuInited || !baldur_cdsp_mmu_unmap(&rt->mmu, entry.iova))
+				rt->mmu.sync_failed = true;
+		}
+		const bool synced = !rt->mmu.sync_failed;
+		IOLockUnlock(rt->lock);
+		if (userPd && synced) {
+			__asm__ volatile("dsb sy" ::: "memory");
+			IOSleep(20);
+			__asm__ volatile("dsb sy" ::: "memory");
+		}
+		IOLockLock(rt->lock);
+		if (userPd && synced) {
+			rt->smmuGfsr = rd32Abs(reinterpret_cast<uintptr_t>(rt->smmuW.va), 0x48U);
+			rt->smmuCbfsr = rd32Abs(rt->cbVa, 0x58U);
+			if (rt->smmuGfsr || (rt->smmuCbfsr & 0xC00001FEU)) rt->mmu.sync_failed = true;
+		}
+		if (rt->mmu.sync_failed) {
+			for (auto &entry : s->dmas) {
+				if (!entry.used) continue;
+				if (rt->heldCount < BALDUR_CDSP_MMU_MAX_MAPS)
+					rt->held[rt->heldCount++] = entry.desc;
+				entry.used = false; /* leave prepared and pinned until reboot */
+			}
+			++rt->pdCloseErrors;
+		} else if (userPd) {
+			++rt->pdCloses;
+		}
+		if (userPd && --rt->dmaDrains == 0U) IOLockWakeup(rt->lock, &rt->dmaDrains, false);
 		IOLockUnlock(rt->lock);
 	}
 	reverseDestroy(oldRev);
-	s->initHandle = 0U;
-	s->shellHandle = 0U;
-	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
-		if (s->dmas[i].used) {
-			(void)baldur_cdsp_session_free_dma(s, s->dmas[i].handle);
-		}
+	for (auto &entry : s->dmas) {
+		if (!rt || !entry.used) continue;
+		entry.desc->complete(kIODirectionInOut);
+		entry.desc->release();
 	}
 	IOFreeData(s, sizeof(*s));
 }
@@ -1965,6 +2026,9 @@ baldur_cdsp_session_alloc_dma(void *sess, uint64_t size, struct baldur_cdsp_allo
 		if (!s->dmas[i].used) { slot = static_cast<int>(i); break; }
 	}
 	uint32_t iova = 0U;
+	/* No IOVA reuse during the post-TLBI quiet window. Never hold the
+	 * GLINK lock across IOSleep, so unrelated responses can still drain. */
+	while (rt->dmaDrains) (void)IOLockSleep(rt->lock, &rt->dmaDrains, THREAD_UNINT);
 	if (slot >= 0 && idx == pageCnt && !rt->mmu.sync_failed) {
 		iova = baldur_cdsp_mmu_map_pages(&rt->mmu, frames, pageCnt);
 		if (rt->mmu.sync_failed) { rt->held[rt->heldCount++] = d; d = nullptr; }

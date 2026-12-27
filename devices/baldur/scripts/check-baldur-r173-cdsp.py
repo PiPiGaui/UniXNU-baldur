@@ -208,6 +208,19 @@ static void test_mmu(void)
     baldur_cdsp_mmu_teardown(mmu);
     assert(mmu->active_maps == 0U && mmu->active_pages == 0U);
     assert(fctx.allocs == fctx.frees);
+    /* A timed-out TLBSYNC must pin the L3 pages and prevent immediate reuse. */
+    const uint32_t parked = baldur_cdsp_mmu_map_pages(mmu, frames, 1024U);
+    assert(parked && mmu->active_maps == 1);
+    const uint32_t freed = fctx.frees;
+    fctx.fail_tlb = true;
+    assert(!baldur_cdsp_mmu_unmap(mmu, parked));
+    assert(mmu->sync_failed && fctx.frees == freed && mmu->active_maps == 1);
+    assert(!baldur_cdsp_mmu_map_pages(mmu, frames, 4U));
+    baldur_cdsp_mmu_teardown(mmu);
+    assert(fctx.frees == freed);
+    /* The fake hardware is gone. Dispose of the mock allocations only. */
+    for (unsigned i = 0; i < BALDUR_CDSP_MMU_MAX_L3; ++i)
+        free(mmu->l3[i].handle);
     free(mmu);
 }
 

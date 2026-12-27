@@ -246,15 +246,26 @@ bool aneLookupSurface(IOUserClient *client, uint32_t id,
 
     bool ok = (status == kIOReturnSuccess);
     if (ok) {
-        uint64_t base = 0ULL, allocSize = 0ULL;
+        uint64_t base = 0ULL, allocSize = 0ULL, viewOffset = 0ULL;
+        uint64_t rows = 0ULL, rowBytes = 0ULL;
         uint32_t outId = 0U;
         memcpy(&base, result + 0x00U, sizeof(base));
         memcpy(&outId, result + 0x18U, sizeof(outId));
         memcpy(&allocSize, result + 0x20U, sizeof(allocSize));
-        ok = (outId == id && base != 0ULL && allocSize > 0ULL);
+        /* 26C5035r IOSurfaceRoot lookup returns the allocation mapping.
+         * E5RT can pack many distinct IOSurface IDs in the same allocation.
+         * Match IOSurfaceGetBaseAddress before applying the per-call offset.
+         * The physical row width bounds a byte view, not a tensor stride. */
+        memcpy(&rows, result + 0x30U, sizeof(rows));
+        memcpy(&rowBytes, result + 0x38U, sizeof(rowBytes));
+        memcpy(&viewOffset, result + 0x40U, sizeof(viewOffset));
+        ok = (outId == id && base != 0ULL && viewOffset < allocSize &&
+              base <= UINT64_MAX - allocSize);
         if (ok) {
-            baseOut = base;
-            sizeOut = allocSize;
+            baseOut = base + viewOffset;
+            sizeOut = allocSize - viewOffset;
+            if (rowBytes && rows && rows <= sizeOut / rowBytes)
+                sizeOut = rows * rowBytes;
         } else {
             aneReleaseSurface(client, id);
         }

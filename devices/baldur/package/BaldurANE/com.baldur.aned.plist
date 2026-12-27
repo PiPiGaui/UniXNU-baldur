@@ -7,6 +7,9 @@
     <key>ProgramArguments</key>
     <array>
         <string>/Library/UniXNU/baldur-aned</string>
+        <string>--enable-services</string>
+        <string>--idle-release</string>
+        <string>5.0</string>
         <string>--quiet</string>
     </array>
     <key>RunAtLoad</key>
