@@ -305,6 +305,54 @@ static inline U timer_ticks(void)
     return ticks;
 }
 
+/* Keep the model slabs mapped while ggml alternates between projection
+ * and CPU nodes. Retire on idle, at a time limit, or at an explicit stop.
+ * An idle exit racing a post is retried with a fresh mapping by the host. */
+static int q4_stream(BhRpcArg *p, U slabs)
+{
+    if (!slabs || slabs>BH_Q4_SLABS) return BAD;
+    B *x=p[0].buf.pv, *y=p[slabs+1].buf.pv;
+    if (!x || !y || (((uintptr_t)x|(uintptr_t)y)&127U) ||
+        p[0].buf.nLen!=BH_Q4_IN || p[slabs+1].buf.nLen!=BH_Q4_OUT) return BAD;
+    for (U i=1;i<=slabs;++i) {
+        if (!p[i].buf.pv || ((uintptr_t)p[i].buf.pv&127U) ||
+            !p[i].buf.nLen || p[i].buf.nLen>LIMIT) return BAD;
+    }
+    if (qurt_hvx_lock(1)) return BAD;
+    U prev=0, start=timer_ticks(), active=start;
+    int rc=0;
+    for (;;) {
+        Q6_dcinva_A(x);
+        __asm__ volatile("barrier" ::: "memory");
+        U seq=*(volatile U *)x;
+        U now=timer_ticks();
+        if (seq==UINT32_MAX || now-active>=192000U || now-start>=9600000U) break;
+        if (seq==prev) continue;
+        BhQ4Request r=*(volatile BhQ4Request *)x;
+        if (seq!=prev+1 || r.seq!=seq || r.slab>=slabs ||
+            !bh_q4_range(r,p[r.slab+1].buf.nLen)) { rc=BAD; break; }
+        Job job={.d={.op=Q4_TILE,.m=1,.n=r.n,.k=r.k},.x=x+BH_LINE,
+                 .w=(B *)p[r.slab+1].buf.pv+r.offset,.y=y+BH_LINE};
+        rc=shape(job.d,&job.z);
+        if (rc) break;
+        for (U i=0;i<job.z.xb;i+=64) Q6_dcinva_A(x+BH_LINE+i);
+        __asm__ volatile("barrier" ::: "memory");
+        rc=run_partitioned(&job);
+        if (rc) break;
+        for (U i=0;i<job.z.yb;i+=64) Q6_dccleana_A(y+BH_LINE+i);
+        __asm__ volatile("barrier" ::: "memory");
+        volatile BhQ4Response *ack=(volatile BhQ4Response *)y;
+        ack->ticks=timer_ticks()-now;
+        ack->seq=seq;
+        Q6_dccleana_A(y);
+        __asm__ volatile("barrier" ::: "memory");
+        prev=seq;
+        active=timer_ticks();
+    }
+    int urc=qurt_hvx_unlock();
+    return rc ? rc : urc;
+}
+
 /* Method 7 processes a short burst with a single FastRPC mapping. Each
  * direction owns its payload and its own sequence cache line. A new
  * request may only be posted after the previous reply has been read. */
@@ -415,12 +463,24 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
         *(U *)p[0].buf.pv = BH_FEATURE_LUT4 | BH_FEATURE_FUSED_MM | BH_FEATURE_MM12 |
             BH_FEATURE_Q4_TILE;
 #ifdef __hexagon__
-        *(U *)p[0].buf.pv |= BH_FEATURE_SPARSE;
+        *(U *)p[0].buf.pv |= BH_FEATURE_SPARSE|BH_FEATURE_Q4_STREAM;
 #endif
         return 0;
     }
 
 #ifdef __hexagon__
+    if ((sc&0xff00ffffU)==0x08000100U) {
+        U nin=(sc>>16)&255U;
+        if (nin<2 || nin>BH_Q4_SLABS+1) return BAD;
+#if BH_WORKERS > 1
+        if (__atomic_exchange_n(&busy,1U,__ATOMIC_ACQUIRE)) return BAD;
+#endif
+        int rc=q4_stream(p,nin-1);
+#if BH_WORKERS > 1
+        __atomic_store_n(&busy,0U,__ATOMIC_RELEASE);
+#endif
+        return rc;
+    }
     if(sc==0x07020100U) {
 #if BH_WORKERS > 1
         if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;

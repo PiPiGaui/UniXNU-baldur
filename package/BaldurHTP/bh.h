@@ -41,7 +41,7 @@ enum {
 };
 
 enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U,
-       BH_FEATURE_MM12 = 8U, BH_FEATURE_Q4_TILE = 16U };
+       BH_FEATURE_MM12 = 8U, BH_FEATURE_Q4_TILE = 16U, BH_FEATURE_Q4_STREAM = 32U };
 
 /* One output tile covers 64 GGML Q4_0 rows. Each group of 32 input
  * channels contributes eight vectors of packed nibbles and one vector
@@ -114,6 +114,20 @@ static inline int bh_pack12(B *out, const uint16_t *w, U n, U k)
 /* A sparse linear chain shares one vector of 64 batch elements per
  * channel. Keep the schedule and packed constants in a single buffer. */
 enum { BH_LAYERS=8, BH_COLS=512, BH_DEGREE=8, BH_BATCH=64, BH_LINE=128 };
+
+/* Method 8 uses one command/input mapping, up to 14 read-only slabs and
+ * a separate response/output mapping. One outstanding vector per stream.
+ * All offsets are relative to the specified slab, never host addresses. */
+enum { BH_Q4_SLABS=14, BH_Q4_IN=BH_LINE+256*sizeof(BhQ8Tile),
+       BH_Q4_OUT=BH_LINE+8192*sizeof(float) };
+typedef struct { U seq, slab, offset, n, k; } BhQ4Request;
+typedef struct { U seq, ticks; } BhQ4Response;
+
+static inline int bh_q4_range(BhQ4Request r, U bytes)
+{
+    return r.n && !(r.n%64) && r.n<=8192 && r.k && !(r.k%32) && r.k<=8192 &&
+           !(r.offset%128) && r.offset<=bytes && r.n*(r.k/32)*18<=bytes-r.offset;
+}
 typedef struct {
     U layers, k, n[BH_LAYERS], relu;
 } BhSparse;
