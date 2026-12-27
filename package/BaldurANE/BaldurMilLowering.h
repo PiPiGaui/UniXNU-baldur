@@ -104,6 +104,9 @@ struct Tensor {
     // Zero means plain logical layout.
     // Nonzero means physical NHWCp, logical NCHW.
     U cpad = 0;
+
+    // Optional physical element strides for E5RT tensor_buffer<..., strides=[...]>.
+    D strides;
 };
 
 struct Node {
@@ -115,6 +118,9 @@ struct Node {
 
     // Parser must set this for unrepresented attributes.
     std::string unsupported;
+
+    // Optional CoreML E5RT [milId = uint64(N)] attribute (-1 if absent).
+    int64_t milId = -1;
 };
 
 struct Mil {
@@ -122,6 +128,9 @@ struct Mil {
     std::vector<Node> nodes;
     V inputs;
     V outputs;
+    std::string funcName;
+    std::vector<std::string> inputNames;
+    std::vector<std::string> outputNames;
 };
 
 struct Step {
