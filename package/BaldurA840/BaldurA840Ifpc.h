@@ -17,6 +17,37 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Command DB levels are padded with zero words. Keep index zero (off)
+ * but never fall back to a padding slot when the secondary rail tops out. */
+static inline unsigned
+baldur_a840_arc_count(const uint16_t *levels, unsigned count)
+{
+	while (count && levels[count - 1] == 0) --count;
+	return count;
+}
+
+static inline unsigned
+baldur_a840_arc_secondary(uint32_t level, const uint16_t *levels, unsigned count)
+{
+	unsigned i = 0;
+	while (i + 1 < count && levels[i] < level) ++i;
+	return i;
+}
+
+/* The dependent corner must cover the selected primary level. Firmware
+ * can round a requested OPP upward to the next physical corner. */
+static inline bool
+baldur_a840_arc_vote(uint32_t level, const uint16_t *pri, unsigned np,
+    const uint16_t *sec, unsigned ns, uint32_t *vote)
+{
+	unsigned p = 0;
+	while (p < np && pri[p] < level) ++p;
+	if (p == np || !ns) return false;
+	const unsigned s = baldur_a840_arc_secondary(pri[p], sec, ns);
+	*vote = ((uint32_t)pri[p] << 16) | (s << 8) | p;
+	return true;
+}
+
 /* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
 #define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
 #define BALDUR_A840_GMU_PWR_CLK_STATUS       0x1f7e8u
@@ -40,10 +71,21 @@
 #define BALDUR_A840_GX_GDSC_PAGE_PA          0x03d68000u
 #define BALDUR_A840_GX_GDSCR_OFF             0x0024u
 #define BALDUR_A840_GX_CFG_GDSCR_OFF         0x0028u
-#define BALDUR_A840_GX_GDSC_INIT_MASK        0x00fff006u /* HW_CTRL|SW_OVR|EN_REST|EN_FEW|CLK_DIS */
+#define BALDUR_A840_GX_GDSC_INIT_MASK        0x00fff000u /* EN_REST|EN_FEW|CLK_DIS */
 #define BALDUR_A840_GX_GDSC_INIT_VAL         0x0022f000u /* en_rest=2, en_few=2, clk_dis=0xf */
 #define BALDUR_A840_GX_GDSC_RETAIN_FF_EN     (1u << 11)
 #define BALDUR_A840_GX_GDSC_PWR_UP_COMPLETE  (1u << 16)
+
+/* Program the wait fields while GX is powered. The GMU owns the control,
+ * override and collapse bits at this point. Never transition those here. */
+static inline uint32_t
+baldur_a840_gx_wait_config(uint32_t gdscr, uint32_t cfg)
+{
+	if (!(gdscr & (1u << 31)) || !(cfg & BALDUR_A840_GX_GDSC_PWR_UP_COMPLETE) ||
+	    gdscr == UINT32_MAX || cfg == UINT32_MAX) return gdscr;
+	return (gdscr & ~BALDUR_A840_GX_GDSC_INIT_MASK) |
+	    BALDUR_A840_GX_GDSC_INIT_VAL | BALDUR_A840_GX_GDSC_RETAIN_FF_EN;
+}
 
 /* A8XX RBBM Hardware Clock Gating (HWCG) dword offsets (a6xx.xml variants="A8XX-"). */
 #define BALDUR_A840_RBBM_CLOCK_CNTL_GLOBAL   0x0009au

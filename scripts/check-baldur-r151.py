@@ -1826,6 +1826,21 @@ int main(void) {
     assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 2392u);
     assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x2000u);
 
+    const uint16_t pri[] = {0, 0x40, 0x80}, sec[] = {0, 0x32, 0x40, 0, 0};
+    const unsigned ns = baldur_a840_arc_count(sec, 5);
+    uint32_t vote = 0;
+    assert(ns == 3 && baldur_a840_arc_count(sec, 1) == 0);
+    assert(baldur_a840_arc_vote(0x32, pri, 3, sec, ns, &vote) && vote == 0x00400201u);
+    assert(baldur_a840_arc_vote(0x80, pri, 3, sec, ns, &vote) && vote == 0x00800202u);
+    assert(baldur_a840_arc_vote(0, pri, 3, sec, ns, &vote) && vote == 0);
+    assert(!baldur_a840_arc_vote(0x81, pri, 3, sec, ns, &vote));
+    assert(!baldur_a840_arc_vote(0x40, pri, 3, sec, 0, &vote));
+    assert(baldur_a840_gx_wait_config(0xf8223800u, 0x04070000u) == 0xf822f800u);
+    assert(baldur_a840_gx_wait_config(0xf8223007u, 0x04070000u) == 0xf822f807u);
+    assert(baldur_a840_gx_wait_config(0xf8223800u, 0x04060000u) == 0xf8223800u);
+    assert(baldur_a840_gx_wait_config(0, 0x04070000u) == 0);
+    assert(baldur_a840_gx_wait_config(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
+
     uint8_t buf[4096];
     memset(buf, 0xCC, sizeof(buf));
     struct mock_gpu g = { 0xdeadbeefu, 0u, 0u };

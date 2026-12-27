@@ -33,6 +33,11 @@ extern "C" boolean_t preemption_enabled(void);
 extern "C" {
 /* Strong board-builtin boot-arg defaults (command line always wins). */
 char PE_builtin_boot_args[] =
+#if defined(BALDUR_GPU_TRIAL)
+    // Isolate the one-shot diagnostic from fence delivery, DCVS and the
+    // watchdog reader. Keep the PERF vote until explicitly requested.
+    "baldur-a840-perf=1 baldur-a840-bw=1 baldur-a840-irq=0 baldur-a840-watch=0 baldur-gpu-ifpc=1 "
+#endif
 #if defined(BALDUR_SLEEP_TRIAL)
     // Only explicit sleep requests in a trial build. Start in WFI and
     // select SS3 via the board control after verifying the timed return.

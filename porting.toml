@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) BALDUR_GPU_TRIAL=1 selects fixed performance level 1 and bandwidth index 1 with polling only. R175t4 omits this flag, keeps BALDUR_SLEEP_TRIAL=1 and restores the WFI default, 12 s wake timer, display mode 3 and R175r services.",
   "R175s (records/2026-12-27-r175s.md) BALDUR_SLEEP_TRIAL=1 selects explicit platform sleep with a 12 s wake timer, noidle=1, darkwake=4097 and the A840 memnoc vote. Normal build defaults are unchanged. Final TB323FU trial runs R175s4 with VM16K and the R175r inference services.",
   "R175r (records/2026-12-27-r175r.md) R175p kernel with R175r five-second daemon and eight-worker HTP skel. No change to display policy or boot image.",
   "R175q (records/2026-12-27-r175q.md) User-space v81 skel update on R175p. BALDUR_GGML_STREAM=0 selects per-vector submission. Unchanged five-second ANE idle policy and kernel.",
@@ -281,6 +282,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) R175t4 resumed in the 165 Hz mode with measured 163.752 Hz, two clean frames, 8/8 post checks and ur=0/0. Optical flicker remains unmeasured.",
   "R175s (records/2026-12-27-r175s.md) Four timed resumes and one panel-only cycle restored 165 Hz with 20 successful DCS commands and zero errors. Timed wakes had two clean frames, 8/8 post checks and ur=0/0. Optical flicker remains unmeasured.",
   "R175p (records/2026-12-27-r175p.md) Ten mode-3 wake events all had clean=2 post=8/8 ur=0/0. Last five showed gated=8ff then run=8ff at 165 Hz and first-window p50 under 2 ms. An earlier follow-up window hit 8024 us. Optical flicker unmeasured.",
   "R175l (records/2026-12-27-r175l.md) Five mode 3 cycles returned clean=2, post=8/8 and no underrun. The last rotation median was 2006 us and missed the two millisecond target. No optical observation.",
@@ -429,6 +431,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) Adjusted dependent ARC votes and set the GX waits after GPU_SET. Readback f8223800 to f822f800 with arc_adj=0/0. Only the polling trial acknowledges a lone retired timestamp. GPU_SET controls passed in both modes. R175t4 kept IFPC pinned and passed system Metal before and after timed sleep with zero data or pixel mismatches.",
   "R175s (records/2026-12-27-r175s.md) With the display off, GPU_SET held and SPI 332 idle and masked, the control returned a8403007 with pwr=0 ao=0. Releasing the hold on R175s reset the device. The IRQ desktop now rejects that one-shot release. Leave IFPC pinned pending a confirmed GX restore.",
   "R175f (records/2026-12-27-r175f.md) Applied a thermally bounded 1600 ms UI floor on wake.",
   "R173 expands Adreno 840 GMU IFPC infrastructure in BaldurA840Ifpc.h and BaldurA840Core.c to the full 2,392 B (84/48/110) pwrup_reglist in a dedicated 8 KiB BO, adds SM8850P GX GDSC + RBBM HWCG registers, XOCLK_4 IFPC residency counters, and non-legacy OOB_PERFCOUNTER_SET support (verified by check-baldur-r151.py 10/10 ASan/UBSan and deployed live on TB323FU R173k with GX still safely pinned ON by default pending USB CDC capture in R174). See records/2026-12-27-r173.md.",
@@ -687,6 +690,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) The dedicated polling trial rebooted once after PERF_CLR. The last verified phase preceded the power sample. GX collapse and rail current remain unverified. On R175t4 a timed 8 s SS3 test had 16 inline returns, zero errors, 8.004522 s of clock credit, all eight CPUs and SSH back online.",
   "R175s (records/2026-12-27-r175s.md) One WFI and three SS3 sleeps restored the panel without a second sleep cycle. The kernel accounted for 36.023814 s of cumulative sleep on the independent continuous-minus-absolute check. Reverted to WFI with the trial 12 s timer. Current draw, key and Hall wake remain unmeasured.",
   "R175p (records/2026-12-27-r175p.md) Applied existing bounded 1.5 s memory hint on evaluation and direct FastRPC runs. Measured floor=1 at process exit and floor=0 three seconds later. Preserved screen-off and low-power restrictions.",
   "R175m (records/2026-12-27-r175m.md) Battery scheduling used during the default tests. An additional test with forced AC scheduling and maximum memory floor produced 28 of 32 MLP wins. Restored automatic scheduling, CPUFreq mode 3 and automatic MEMLAT.",
@@ -959,6 +963,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) R175t4 boot_b SHA-256 e9251d6f556d1dacab89298be26642fd5521a248506cffc5699644b9ee6674cf, kernel UUID 44EA8182-8357-3D18-95EE-64CA0E3FCDB5. Gate checks, host suites, VM16K, AVB2 with 3 properties and 2368 B VBMeta, zero header differences, 259094 B remaining and two independent 96 MiB readbacks passed.",
   "R175s (records/2026-12-27-r175s.md) Final R175s4 boot_b SHA-256 5433b0868dcc97080808f076daf164188e926ecc354a4a5784b6d2072646f4ec, runtime UUID BE5CD676-9D2B-3767-8B54-C10A74E34FF1. AVB2 retained 3 properties and 2368 B VBMeta with zero header differences, UNXNFAT1 margin 259568 B. W01, W04, host suites and two independent full readbacks passed.",
   "R175r (records/2026-12-27-r175r.md) Verified single- and eight-worker ELF builds and installed the user-space service and eight-worker skel.",
   "R175q (records/2026-12-27-r175q.md) Built both standalone llama.cpp variants from fresh output directories. Single and eight-worker QuRT ELF checks passed. Installed the new eight-worker skel with no boot partition writes.",
@@ -1022,6 +1027,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175t (records/2026-12-27-r175t.md) The R175t3 flight recorder recovered heartbeat-tmr with ifpc=a8404002, plen=0. Phase 2 follows PERF_CLR and its barrier. No post-wait power sample or panic text survived. Normal IRQ builds reject this release experiment.",
   "R175s (records/2026-12-27-r175s.md) Recover the IFPC word and complement separately from a damaged panic tail. Added SS3 return, duration and short-wait counters. Verified 0/4/8/12/16/24/32-byte monotonic clock requests against M4 Max behavior.",
   "R175r (records/2026-12-27-r175r.md) Host and sanitizer checks passed. Paired peak indices matched and 429 HTP evaluations completed in the final nine-token run. After idle, maps=0 close=9/0 fail=0.",
   "R175q (records/2026-12-27-r175q.md) Matched all rows over 300 alternating vectors, smoke and host sanitizer tests passed. tg64 reached 17.546 versus 13.173 tok/s. tg32 averaged 16.121 versus 12.462. Default CoreML peak indices matched. CDSP maps=0 close=50/0.",

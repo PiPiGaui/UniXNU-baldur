@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175s](records/2026-12-27-r175s.md) Y700 试验内核 R175s4 完成 1 次 WFI 和 3 次 SS3 定时休眠，8 核、SSH、165 Hz 内屏均恢复。系统累计补回约 36.024 秒。蓝牙休眠应答由 28 秒超时恢复到 1512–1516 毫秒。GPU 释放试验曾导致一次重启，日常保持供电。整机功耗和按键唤醒待测。
+**最近一次真机验证**　[R175t](records/2026-12-27-r175t.md) GPU 供电保持对照通过。专用轮询内核释放供电请求后重启一次，最后阶段标记为 a8404002，尚未确认 GX 断电。实机已恢复 R175t4 动态调频和中断，保留供电。8 秒定时休眠后 8 核、SSH、165 Hz 内屏和 Metal 全部恢复。
+
+**R175s 记录**　[R175s](records/2026-12-27-r175s.md) Y700 试验内核 R175s4 完成 1 次 WFI 和 3 次 SS3 定时休眠，8 核、SSH、165 Hz 内屏均恢复。系统累计补回约 36.024 秒。蓝牙休眠应答由 28 秒超时恢复到 1512–1516 毫秒。GPU 释放试验曾导致一次重启，日常保持供电。整机功耗和按键唤醒待测。
 
 **R175r 记录**　[R175r](records/2026-12-27-r175r.md) Y700 的 CoreML 28 层 3B 推理共用 196 个 LUT4 矩阵。正式服务八步解码 2.01 tok/s，另测十六步 1.92 tok/s。默认 MLModel 轮换输入的 MLP 24/24、LM 头 6/6 轮快于 CPU。独立 GGUF 短提示仍比 CPU 慢。
 
@@ -588,7 +590,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175s](records/2026-12-27-r175s.md) On the R175s4 trial kernel, one WFI and three SS3 timed sleeps restored all eight cores, SSH and the 165 Hz panel. The clock accounted for 36.024 s of sleep. Bluetooth acknowledged sleep in 1512–1516 ms after earlier 28 s timeouts. A GPU release probe reset the tablet on the first trial, so the desktop keeps GX powered. Power consumption and physical wake inputs remain untested.
+**Last device test**　[R175t](records/2026-12-27-r175t.md) The GPU control passed with GPU_SET held. Releasing the power request on a polling build reset the tablet once. The last marker was a8404002. GX power loss is unconfirmed. R175t4 restored dynamic clocks and interrupts with power held. All eight cores, SSH, the 165 Hz panel and Metal recovered after a timed eight-second sleep.
+
+**R175s baseline**　[R175s](records/2026-12-27-r175s.md) On the R175s4 trial kernel, one WFI and three SS3 timed sleeps restored all eight cores, SSH and the 165 Hz panel. The clock accounted for 36.024 s of sleep. Bluetooth acknowledged sleep in 1512–1516 ms after earlier 28 s timeouts. A GPU release probe reset the tablet on the first trial, so the desktop keeps GX powered. Power consumption and physical wake inputs remain untested.
 
 **R175r baseline**　[R175r](records/2026-12-27-r175r.md) The 28-layer CoreML 3B path shares 196 LUT4 matrices. Decode reached 2.01 tok/s over eight steps and 1.92 over sixteen. Default MLModel beat CPUOnly in 24/24 MLP and 6/6 LM-head pairs. The separate short GGUF test still trailed CPU.
 
