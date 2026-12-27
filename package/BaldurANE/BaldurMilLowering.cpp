@@ -26,6 +26,7 @@ static constexpr const char *names[] = {
     "max_pool",
     "reduce_mean",
     "reduce_sum",
+    "reduce_max",
 
     "add",
     "sub",
@@ -58,6 +59,7 @@ static constexpr const char *names[] = {
     "const",
     "quantize",
     "dequantize",
+    "tile",
 
     "$pack_nhwcp",
     "$unpack_nchw",
@@ -65,7 +67,7 @@ static constexpr const char *names[] = {
 };
 
 static_assert(sizeof(names) / sizeof(names[0]) == Dead);
-static_assert(Dequantize == 40);
+static_assert(Tile == 42);
 static_assert(sizeof(float) == 4);
 static_assert(std::numeric_limits<float>::is_iec559);
 
@@ -86,16 +88,19 @@ const char *baldur_mil_type_name(Type t)
     case BF16: return "bf16";
     case I64: return "int64";
     case F64: return "fp64";
+    case U4: return "uint4";
+    case I4: return "int4";
     default: return "unknown_dtype";
     }
 }
 
 static Code lookup(const std::string &s)
 {
-    if (s == "tensor_buffer_to_tensor" || s == "tensor_to_tensor_buffer")
+    if (s == "tensor_buffer_to_tensor" || s == "tensor_to_tensor_buffer" ||
+        s == "expand_dims" || s == "squeeze" || s == "identity")
         return Reshape;
 
-    for (U i = 0; i <= Dequantize; ++i)
+    for (U i = 0; i <= Tile; ++i)
         if (s == names[i])
             return Code(i);
 
@@ -127,7 +132,9 @@ U baldur_mil_element_bytes(Type t)
 {
     switch (t) {
     case F16: return 2;
-    case F32: return 4;
+    case F32:
+    case I32: return 4;
+    case I64: return 8;
     case I8:
     case U8:
     case B1: return 1;
@@ -448,7 +455,7 @@ static void validate(Step &s, const std::vector<Tensor> &t)
     };
 
     auto literal = [&](size_t i) {
-        need(!input(i).data.empty(),
+        need(input(i).isConstant(),
              "requires constant input");
     };
 
@@ -470,7 +477,7 @@ static void validate(Step &s, const std::vector<Tensor> &t)
     if (k == Constant) {
         args(0, 0);
         attrs(0, 0);
-        need(!y.data.empty(), "missing constant data");
+        need(y.isConstant(), "missing constant data");
         return;
     }
 
@@ -481,7 +488,7 @@ static void validate(Step &s, const std::vector<Tensor> &t)
     const int r = int(X.size());
 
     for (U id : s.y)
-        need(t[id].data.empty(),
+        need(!t[id].isConstant(),
              "runtime output contains constant payload");
 
     if (k != Cast && k != Quantize && k != Dequantize) {
@@ -714,7 +721,8 @@ static void validate(Step &s, const std::vector<Tensor> &t)
         break;
 
     case ReduceMean:
-    case ReduceSum: {
+    case ReduceSum:
+    case ReduceMax: {
         args(1, 1);
 
         need(f.empty() && a.size() >= 2 &&
@@ -821,7 +829,11 @@ static void validate(Step &s, const std::vector<Tensor> &t)
     case SliceIndex:
     case SliceSize: {
         args(1, 1);
-        attrs(X.size() * (k == SliceIndex ? 3 : 2), 0);
+        const bool hasSqueezeMask = (k == SliceIndex && a.size() == X.size() * 4);
+        if (!hasSqueezeMask)
+            attrs(X.size() * (k == SliceIndex ? 3 : 2), 0);
+        else
+            need(f.empty(), "wrong attribute count");
 
         D z;
 
@@ -836,6 +848,7 @@ static void validate(Step &s, const std::vector<Tensor> &t)
             a[j] = b;
 
             if (k == SliceIndex) {
+                const bool sq = hasSqueezeMask && (a[3*r + j] != 0);
                 int end = a[r+j];
                 int stride = a[2*r+j];
 
@@ -849,7 +862,8 @@ static void validate(Step &s, const std::vector<Tensor> &t)
                 need(end > b, "empty slice");
 
                 a[r+j] = end;
-                z.push_back((end-b+stride-1)/stride);
+                if (!sq)
+                    z.push_back((end-b+stride-1)/stride);
             } else {
                 int len = a[r+j];
 
@@ -865,6 +879,18 @@ static void validate(Step &s, const std::vector<Tensor> &t)
         }
 
         need(z == Y, "slice output shape");
+        break;
+    }
+
+    case Tile: {
+        args(1, 1);
+        attrs(X.size(), 0);
+        D z;
+        for (int j = 0; j < r; ++j) {
+            need(a[j] >= 1, "invalid tile repeat");
+            z.push_back(X[j] * a[j]);
+        }
+        need(z == Y, "tile output shape");
         break;
     }
 
@@ -1299,8 +1325,11 @@ static BaldurHtpGraph planLayout(
         q.shape = src[id].shape;
         q.strides = src[id].strides;
 
-        if (constant)
+        if (constant) {
             q.data = src[id].data;
+            q.lut = src[id].lut;
+            q.placeholderConst = src[id].placeholderConst;
+        }
 
         if (image)
             q.cpad = paddedChannels(q);
@@ -1324,7 +1353,7 @@ static BaldurHtpGraph planLayout(
             return want;
 
         if (other == Bad) {
-            need(!src[id].data.empty(),
+            need(src[id].isConstant(),
                  "layout planner missing producer");
 
             create(id, false, true);
@@ -1357,6 +1386,16 @@ static BaldurHtpGraph planLayout(
         z.y.clear();
 
         bool image = imageOp(s.code);
+
+        // 1x1 unpadded unit-stride Conv maps directly to HTP MM without NHWCp padding.
+        if (caps.skipWireSerialize && s.code == Conv && s.x.size() >= 2 && s.a.size() >= 10) {
+            const D &ws = src[s.x[1]].shape;
+            if (ws.size() == 4 && ws[2] == 1 && ws[3] == 1 &&
+                s.a[0] == 1 && s.a[1] == 1 && s.a[2] == 1 &&
+                s.a[6] == 0 && s.a[7] == 0 && s.a[8] == 0 && s.a[9] == 0) {
+                image = false;
+            }
+        }
 
         // Shape-preserving pointwise kernels can retain NHWCp.
         if (unary(s.code) && s.code != Softmax)
@@ -1847,7 +1886,8 @@ Report baldur_mil_check_support(
         if (!r.empty())
             return r;
 
-        serialize(g, caps);
+        if (!caps.skipWireSerialize)
+            serialize(g, caps);
 
         if (result)
             *result = std::move(g);

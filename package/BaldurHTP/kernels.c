@@ -94,7 +94,7 @@ static float dot(const H *a,const H *b,U k)
         x=Q6_Vsf_equals_Vqf32(
             Q6_Vqf32_vadd_VsfVsf(x,y));
 
-        for(int r=64;r;r>>=1)
+        for(int r=64;r>=4;r>>=1)
             x=Q6_Vsf_equals_Vqf32(
                 Q6_Vqf32_vadd_VsfVsf(
                     x,Q6_V_vror_VR(x,r)));

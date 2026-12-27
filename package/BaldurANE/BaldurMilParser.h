@@ -9,9 +9,11 @@ namespace baldur {
 // On failure, out is empty.
 // allowMissingWeights=true is only for validation passes (e.g. Selector 0x11)
 // where CoreML supplies MIL text without attaching weight.bin.
+// targetFunc optionally selects a named function in a multi-function MIL program.
 bool parseMil(std::string_view text, const B& weights,
               Mil& out, std::string& error,
-              bool allowMissingWeights = false);
+              bool allowMissingWeights = false,
+              std::string_view targetFunc = "");
 
 bool parseMilFiles(const std::string& modelPath,
                    const std::string& weightPath,
