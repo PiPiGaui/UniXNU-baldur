@@ -37,11 +37,47 @@ enum {
     LN, RMS, SM,
     SILU, GELU, RELU,
     ADD, MUL,
-    ATTN, CAUSAL, LUT4, FUSED_MM, MM12
+    ATTN, CAUSAL, LUT4, FUSED_MM, MM12, Q4_TILE
 };
 
 enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U,
-       BH_FEATURE_MM12 = 8U };
+       BH_FEATURE_MM12 = 8U, BH_FEATURE_Q4_TILE = 16U };
+
+/* One output tile covers 64 GGML Q4_0 rows. Each group of 32 input
+ * channels contributes eight vectors of packed nibbles and one vector
+ * of FP16 scales. No expansion of the original 18 bytes per block. */
+static inline void bh_tile_q4(B *dst, const B *src, U n, U k)
+{
+    for (U t=0; t<n; t+=64) {
+        for (U b=0; b<k/32; ++b, dst+=1152) {
+            for (U r=0; r<64; ++r) {
+                const B *s=src+((t+r)*(k/32)+b)*18;
+                __builtin_memcpy(dst+1024+4*(r%32)+2*(r/32),s,2);
+                for (U g=0; g<4; ++g)
+                    __builtin_memcpy(dst+512*(r/32)+128*g+4*(r%32),s+2+4*g,4);
+            }
+        }
+    }
+}
+
+/* vrmpy multiplies unsigned nibbles by signed bytes. Fold the -8
+ * zero point into one correction shared by every output row. */
+typedef struct {
+    U scale;
+    int32_t correction;
+    U words[8];
+} BhQ8Tile;
+_Static_assert(sizeof(BhQ8Tile)==40,"Q8 tile ABI");
+static inline void bh_tile_q8(BhQ8Tile *out, const B *src, U k)
+{
+    for (U b=0; b<k/32; ++b, src+=34) {
+        out[b].scale=(U)src[0]|((U)src[1]<<8);
+        int sum=0;
+        for (U i=0; i<32; ++i) sum+=(int8_t)src[2+i];
+        out[b].correction=-8*sum;
+        __builtin_memcpy(out[b].words,src+2,32);
+    }
+}
 
 /* Lossless subset of binary16. Scale by eight in the exponent, including
  * subnormals. Require one free exponent bit and three zero fraction bits.

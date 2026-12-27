@@ -4,8 +4,46 @@
 #include <assert.h>
 #include <stdio.h>
 
+static void check_tiles(void)
+{
+    enum { N=576, K=288, G=K/32 };
+    B raw[N*G*18], tiled[sizeof(raw)], q8[G*34];
+    BhQ8Tile x[G];
+    float dst[N];
+    for (U i=0;i<G;i++) {
+        uint16_t s=bh_half((float)(i+1)/1024);
+        __builtin_memcpy(q8+34*i,&s,2);
+        for (U j=0;j<32;j++) q8[34*i+2+j]=(B)(73*i+23*j);
+    }
+    for (U i=0;i<N*G;i++) {
+        uint16_t s=bh_half(((int)(i%25)-12)/256.f);
+        __builtin_memcpy(raw+18*i,&s,2);
+        for (U j=0;j<16;j++) raw[18*i+2+j]=(B)(37*i+7*j+i/17);
+    }
+    bh_tile_q4(tiled,raw,N,K);
+    bh_tile_q8(x,q8,K);
+    Job job={.d={.op=Q4_TILE,.m=1,.n=N,.k=K},.x=(B *)x,.w=tiled,.y=(B *)dst};
+    assert(!shape(job.d,&job.z) && job.z.wb==sizeof(raw));
+    assert(job.z.xb==sizeof(x) && job.z.yb==sizeof(dst));
+    for (U id=0;id<8;id++) assert(!run(job,id,8,NULL));
+    for (U i=0;i<N;i++) {
+        float expected=0;
+        for (U g=0;g<G;g++) {
+            const B *w=raw+(i*G+g)*18;
+            int dot=0;
+            for (U j=0;j<32;j++)
+                dot+=(((w[2+j%16]>>(4*(j/16)))&15)-8)*(int8_t)q8[g*34+2+j];
+            expected+=dot*((g+1)/1024.f)*(((int)((i*G+g)%25)-12)/256.f);
+        }
+        assert(dst[i]==expected);
+    }
+    job.d.n--;
+    assert(shape(job.d,&job.z)==BAD);
+}
+
 int main(void)
 {
+    check_tiles();
     /* Check both tie directions and exponent carries against native FP16. */
     for (U i=0; i<0x7bff; ++i) {
         union { uint16_t bits; H f; } a={(uint16_t)i}, b={(uint16_t)(i+1)};
@@ -150,5 +188,5 @@ int main(void)
     proj.rows[50].pairs[2].half=bh_half(0.125f);
     proj.rows[0].pairs[3]=proj.rows[0].pairs[2];
     assert(!bh_project_plan(&proj.s,compiled));
-    puts("PASS LUT4 / bias + ReLU / sparse permutation + projection / lossless MM12 / 8 partitions");
+    puts("PASS packed Q4_0 / LUT4 / bias + ReLU / sparse permutation + projection / lossless MM12 / 8 partitions");
 }

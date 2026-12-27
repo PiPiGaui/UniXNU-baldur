@@ -238,7 +238,7 @@ int shape(Op d,Shape *z)
 {
     U o=d.op,m=d.m,n=d.n,k=d.k;
 
-    if(!o||o>MM12) return UNSUP;
+    if(!o||o>Q4_TILE) return UNSUP;
 
     if(!k||k>8192||!m||m>65536||
        !n||n>65536||!__builtin_isfinite(d.a))
@@ -247,7 +247,15 @@ int shape(Op d,Shape *z)
     L a=2ull*m*k,b=0,c=a;
     *z=(Shape){0};
 
-    if(o==MM12) {
+    if(o==Q4_TILE) {
+        if(m!=1 || n%64 || k%32) return BAD;
+        z->dx=k/32*sizeof(BhQ8Tile);
+        z->dw=k/32*18;
+        a=z->dx;
+        b=(L)n*z->dw;
+        c=4*n;
+    }
+    else if(o==MM12) {
         if(m!=1 || n%4 || k%64) return BAD;
         z->dx=2*k;
         z->dw=3*k/2;
@@ -778,6 +786,57 @@ int bh_sparse_run(const BhSparse *s, const H *x, H *y, B *scratch)
     return 0;
 }
 
+static int q4_tiles(Job j,U id,U nt)
+{
+    if ((uintptr_t)j.x&3U) return BAD;
+    const BhQ8Tile *x=(const BhQ8Tile *)j.x;
+    const U blocks=j.d.k/32;
+    for (U t=id; t<j.d.n/64; t+=nt) {
+        const B *tile=j.w+t*blocks*1152;
+#ifdef __HVX__
+        if ((uintptr_t)tile&127U) return BAD;
+        const V *p=(const V *)tile;
+        V a=Q6_V_vzero(), b=a, mask=Q6_Vb_vsplat_R(15);
+        for (U k=0; k<blocks; ++k,p+=9) {
+            if (!(k&7U) && k+8<blocks)
+                Q6_l2fetch_AP((void *)(p+72),(128ull<<32)|(128ull<<16)|(9*mn(8,blocks-k-8)));
+            V l=Q6_V_vsplat_R(x[k].correction), h=l;
+            const U *q=x[k].words;
+            for (U g=0; g<4; ++g) {
+                V u=p[g], v=p[g+4];
+                l=Q6_Vw_vrmpyacc_VwVubRb(l,Q6_V_vand_VV(u,mask),q[g]);
+                h=Q6_Vw_vrmpyacc_VwVubRb(h,Q6_V_vand_VV(v,mask),q[g]);
+                l=Q6_Vw_vrmpyacc_VwVubRb(l,Q6_Vub_vlsr_VubR(u,4),q[g+4]);
+                h=Q6_Vw_vrmpyacc_VwVubRb(h,Q6_Vub_vlsr_VubR(v,4),q[g+4]);
+            }
+            HVX_VectorPair s=Q6_Wqf32_vmpy_VhfVhf(p[8],Q6_Vh_vsplat_R(x[k].scale));
+            V lo=Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(l),Q6_Vsf_equals_Vqf32(Q6_V_lo_W(s)));
+            V hi=Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(h),Q6_Vsf_equals_Vqf32(Q6_V_hi_W(s)));
+            a=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(lo,a));
+            b=Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(hi,b));
+        }
+        cp(j.y+t*256,&a,128);
+        cp(j.y+t*256+128,&b,128);
+#else
+        for (U r=0; r<64; ++r) {
+            float sum=0;
+            for (U k=0; k<blocks; ++k) {
+                const B *p=tile+k*1152;
+                const int8_t *q=(const int8_t *)x[k].words;
+                int dot=x[k].correction;
+                for (U i=0; i<16; ++i) {
+                    B v=p[512*(r/32)+128*(i/4)+4*(r%32)+i%4];
+                    dot+=(v&15)*q[i]+(v>>4)*q[i+16];
+                }
+                sum+=dot*scale((const B *)&x[k].scale)*scale(p+1024+4*(r%32)+2*(r/32));
+            }
+            cp(j.y+t*256+r*4,&sum,4);
+        }
+#endif
+    }
+    return 0;
+}
+
 int run(Job j,U id,U nt,B *v)
 {
     Op d=j.d;
@@ -787,6 +846,7 @@ int run(Job j,U id,U nt,B *v)
     const H *w=(const H*)j.w;
     H *y=(H*)j.y;
 
+    if(d.op==Q4_TILE) return q4_tiles(j,id,nt);
     if(d.op==MM12) {
         U row=z.dw;
 #ifdef __HVX__
