@@ -77,6 +77,7 @@ struct HtpBackend {
     FnRpcDeinit rpcDeinit = nullptr;
     uint64_t    skelHandle = 0;
     uint32_t    caps[8] = {};
+    uint32_t    features = 0;
     bool        live = false;
     bool        probedOk = false;
     double      lastUseSec = 0.0;
@@ -173,6 +174,10 @@ struct HtpBackend {
             if (rpcDeinit) rpcDeinit();
             return false;
         }
+        features = 0;
+        a.buf.pv = &features;
+        a.buf.nLen = sizeof(features);
+        if (invoke64(skelHandle, 0x05000100U, &a)) features = 0;
         live = true;
         probedOk = true;
         lastUseSec = nowSec();
@@ -655,9 +660,17 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
     if (!gState.htp.live || M == 0 || N == 0 || K == 0 || K > 8192 || M > 65536 || N > 65536) {
         return false;
     }
-    /* Tile N so each weight slice fits comfortably in <= 48 MiB zero-copy DMA. */
-    const size_t maxTileByBytes = (48U * 1024U * 1024U) / (K * 2U);
-    size_t tileN = std::min<size_t>(N, std::min<size_t>(8192U, maxTileByBytes ? maxTileByBytes : 1U));
+    const auto &lut = tw.lut;
+    const auto &ls = lut.lutShape;
+    const bool packed = transB && (gState.htp.features & BH_FEATURE_LUT4) &&
+        tw.type == baldur::F16 && lut.indexType == baldur::U4 && lut.valid() &&
+        N % 8 == 0 && K % 256 == 0 && ls.size() >= 3 &&
+        ls[0] == static_cast<int64_t>(N / 8) && ls[ls.size() - 2] == 16 && ls.back() == 1 &&
+        std::all_of(ls.begin() + 1, ls.end() - 2, [](auto d) { return d == 1; }) &&
+        lut.indices.size() >= N * K / 2 && lut.lut.size() >= N * 4;
+    const size_t rowBytes = packed ? K / 2 + 4 : K * 2;
+    const size_t maxRows = (48U * 1024U * 1024U) / rowBytes;
+    size_t tileN = std::min<size_t>(N, packed ? (maxRows & ~size_t(7)) : maxRows);
     if (tileN == 0) tileN = 1;
 
     const size_t xBytes = ((M * K * 2U + 127U) & ~size_t(127U));
@@ -677,7 +690,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
     std::vector<uint8_t> wInline, yInline;
     for (size_t n0 = 0; n0 < N; n0 += tileN) {
         const size_t curN = std::min(tileN, N - n0);
-        const size_t wBytes = ((curN * K * 2U + 127U) & ~size_t(127U));
+        const size_t wBytes = (curN * rowBytes + 127U) & ~size_t(127U);
         const size_t yBytes = ((M * curN * 2U + 127U) & ~size_t(127U));
 
         void *pw = nullptr;
@@ -689,7 +702,11 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
             pw = wInline.data();
         }
         auto *wp = static_cast<uint16_t *>(pw);
-        if (transB && tw.lut.valid()) {
+        if (packed) {
+            const size_t bytes = curN * K / 2;
+            memcpy(pw, lut.indices.data() + n0 * K / 2, bytes);
+            memcpy(static_cast<uint8_t *>(pw) + bytes, lut.lut.data() + n0 * 4, curN * 4);
+        } else if (transB && tw.lut.valid()) {
             if (!dequantizeLutRowsToFp16(tw, N, K, n0, curN, wp)) return false;
         } else if (transB && tw.type == baldur::F16 && tw.data.size() >= (n0 + curN) * K * 2U) {
             memcpy(wp, tw.data.data() + n0 * K * 2U, curN * K * 2U);
@@ -707,8 +724,8 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         } else {
             return false;
         }
-        if (wBytes > curN * K * 2U) {
-            memset(static_cast<uint8_t *>(pw) + curN * K * 2U, 0, wBytes - curN * K * 2U);
+        if (wBytes > curN * rowBytes) {
+            memset(static_cast<uint8_t *>(pw) + curN * rowBytes, 0, wBytes - curN * rowBytes);
         }
 
         void *py = nullptr;
@@ -721,11 +738,14 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         }
 
         Op op = {};
-        op.op = ::MM;
+        op.op = packed ? ::LUT4 : ::MM;
         op.m = static_cast<uint32_t>(M);
         op.n = static_cast<uint32_t>(curN);
         op.k = static_cast<uint32_t>(K);
         const int hrc = gState.htp.execOpsPreloaded({ op }, px, xBytes, pw, wBytes, py, yBytes);
+        if (packed && gVerbose && !hrc) {
+            fprintf(stderr, "baldur-aned: HTP LUT4 m=%zu n=%zu k=%zu bytes=%zu\n", M, curN, K, wBytes);
+        }
         if (hrc != 0) {
             if (gVerbose) {
                 fprintf(stderr, "baldur-aned: HTP MM(%zu,%zu,%zu) tile@%zu rc=0x%x\n",
@@ -859,13 +879,6 @@ bool executeProcedure(const Procedure &model,
         return vals[tid];
     };
 
-    for (size_t tid = 0; tid < g.tensors.size(); ++tid) {
-        const auto &t = g.tensors[tid];
-        if (!t.data.empty() && !t.lut.valid() && elemCount(t) <= 65536U) {
-            (void)ensureFloatConst(static_cast<uint32_t>(tid));
-        }
-    }
-
     /* E5RT passes the shared KV state to each layer. If every consumer
      * takes a contiguous range of whole leading slices, read only those
      * ranges when consumed. Keep a normal materialized input otherwise. */
@@ -927,12 +940,143 @@ bool executeProcedure(const Procedure &model,
 
     /* Execute lowered BHG1 steps, dispatching Conv1x1/Linear/Matmul/Activations/Eltwise on Hexagon HTP v81 */
     (void)gState.htp.ensureLive();
-    bool ranOnHtp = false;
+    /* A dense linear chain can keep all intermediates on the DSP.
+     * Only claim a whole graph when every edge is accounted for. */
+    auto linearPlan = [&]() -> bool {
+        if (!gState.htp.live || !(gState.htp.features & BH_FEATURE_FUSED_MM) ||
+            g.inputs.size() != 1 || g.outputs.size() != 1 || g.steps.size() < 2)
+            return false;
+        uint32_t last = g.inputs[0];
+        std::vector<Op> ops;
+        std::vector<uint8_t> wb;
+        size_t ny = 0;
+        auto padded = [](size_t n) { return (n + 127U) & ~size_t(127U); };
+        for (const auto &st : g.steps) {
+            if (st.x.empty() || st.x[0] != last || st.y.size() != 1) return false;
+            const auto &a = g.tensors[last];
+            last = st.y[0];
+            const auto &b = g.tensors[last];
+            if (a.type != baldur::F16 || b.type != baldur::F16 || a.cpad || b.cpad) return false;
+            if (st.code == baldur::Reshape && elemCount(a) == elemCount(b)) continue;
+            if (st.code == baldur::Relu && !ops.empty() && elemCount(a) == elemCount(b)) {
+                ops.back().r |= BH_RELU;
+                continue;
+            }
+            if (st.code != baldur::Linear || st.x.size() < 2 || st.x.size() > 3 ||
+                ops.size() >= 64 || a.shape.empty() || a.shape.back() <= 0) return false;
+            const auto &w = g.tensors[st.x[1]];
+            const size_t k = a.shape.back(), m = elemCount(a) / k;
+            if (w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] != a.shape.back() ||
+                w.type != baldur::F16 || w.cpad || k > 8192 || !m || m > 65536) return false;
+            const size_t n = w.shape[0];
+            if (n > 65536 || w.data.size() != 2*n*k || elemCount(b) != m*n ||
+                ny + padded(2*m*n) > (48U << 20) ||
+                wb.size() + padded(2*n*(k+1)) > (48U << 20)) return false;
+            Op op = {};
+            op.op = ::FUSED_MM;
+            op.m = m; op.n = n; op.k = k;
+            op.x = ops.empty() ? 0 : (0x80000000U | ops.back().y);
+            op.w = wb.size(); op.y = ny;
+            wb.insert(wb.end(), w.data.begin(), w.data.end());
+            if (st.x.size() == 3) {
+                const auto &bias = g.tensors[st.x[2]];
+                if (bias.type != baldur::F16 || bias.data.size() != 2*n) return false;
+                wb.insert(wb.end(), bias.data.begin(), bias.data.end());
+                op.r |= BH_BIAS;
+            }
+            wb.resize(padded(wb.size()));
+            ny += padded(2*m*n);
+            ops.push_back(op);
+        }
+        if (last != g.outputs[0] || ops.empty()) return false;
+        const auto &input = vals[g.inputs[0]];
+        if (input.size() != elemCount(g.tensors[g.inputs[0]])) return false;
+        std::vector<uint16_t> x(padded(input.size()*2)/2), y(ny/2);
+        for (size_t i = 0; i < input.size(); ++i) x[i] = fp32ToFp16(input[i]);
+        const int rc = gState.htp.execOps(ops, reinterpret_cast<const uint8_t *>(x.data()),
+            x.size()*2, wb.data(), wb.size(), reinterpret_cast<uint8_t *>(y.data()), ny);
+        if (gVerbose) fprintf(stderr, "baldur-aned: fused linear steps=%zu ops=%zu rpc=1 rc=%d\n",
+                              g.steps.size(), ops.size(), rc);
+        if (rc) return false;
+        auto &dst = vals[last];
+        dst.resize(elemCount(g.tensors[last]));
+        const uint16_t *p = y.data() + ops.back().y/2;
+        for (size_t i = 0; i < dst.size(); ++i) dst[i] = fp16ToFp32(p[i]);
+        return true;
+    };
+    bool ranOnHtp = linearPlan();
+    const bool fused = ranOnHtp;
+    if (!fused) {
+        for (size_t tid = 0; tid < g.tensors.size(); ++tid) {
+            const auto &t = g.tensors[tid];
+            if (!t.data.empty() && !t.lut.valid() && elemCount(t) <= 65536U)
+                (void)ensureFloatConst(static_cast<uint32_t>(tid));
+        }
+    }
+    /* A grouped-query KV slice is read once. Fold single-use reshapes
+     * and a head repeat into the right operand offsets of batched MM. */
+    struct KvView {
+        std::vector<uint8_t> raw;
+        size_t repeat = 1;
+        bool folded = false;
+    };
+    std::vector<KvView> kv(g.tensors.size());
+    auto deferKv = [&](uint32_t first, std::vector<uint8_t> &raw) {
+        const auto &dims = g.tensors[first].shape;
+        if (dims.size() != 4 || dims[0] != 1 || dims[1] <= 0 || dims[2] <= 0 || dims[3] <= 0)
+            return false;
+        uint32_t cur = first;
+        std::vector<uint32_t> views;
+        int repeat = 1;
+        for (;;) {
+            const baldur::Step *use = nullptr;
+            if (std::find(g.outputs.begin(), g.outputs.end(), cur) != g.outputs.end()) return false;
+            for (const auto &s : g.steps) {
+                for (auto id : s.x) if (id == cur) {
+                    if (use) return false;
+                    use = &s;
+                }
+            }
+            if (!use || use->y.size() != 1) return false;
+            const auto &a = g.tensors[cur];
+            const auto &b = g.tensors[use->y[0]];
+            if (a.type != baldur::F16 || a.cpad) return false;
+            if (use->code == baldur::Matmul && use->x.size() == 2 && use->x[1] == cur) {
+                if (repeat <= 1 || a.shape != baldur::D{1, dims[1]*repeat, dims[2], dims[3]} ||
+                    b.shape.size() != 4 || b.shape[0] != 1 || b.shape[1] != a.shape[1]) return false;
+                for (auto id : views) kv[id].folded = true;
+                kv[cur].repeat = repeat;
+                kv[cur].raw = std::move(raw);
+                return true;
+            }
+            if (use->code == baldur::Tile && repeat == 1 && b.shape.size() == 4 &&
+                a.shape == baldur::D{dims[1], 1, dims[2], dims[3]} &&
+                b.shape[0] == dims[1] && b.shape[2] == dims[2] && b.shape[3] == dims[3] &&
+                b.shape[1] > 1 && b.shape[1] <= 64 / dims[1]) {
+                repeat = b.shape[1];
+            } else if (use->code != baldur::Reshape || elemCount(a) != elemCount(b)) return false;
+            cur = use->y[0];
+            views.push_back(cur);
+            if (views.size() > g.steps.size()) return false;
+        }
+    };
+    double byOp[64] = {};
+    double stamp = gVerbose ? HtpBackend::nowSec() : 0;
+    unsigned previous = 63;
     for (const auto &st : g.steps) {
+        if (fused) break;
+        if (gVerbose) {
+            double now = HtpBackend::nowSec();
+            byOp[previous] += now - stamp;
+            stamp = now;
+            previous = std::min<unsigned>(63, st.code);
+        }
         if (st.y.empty()) continue;
         const uint32_t yid = st.y[0];
         const size_t yn = elemCount(g.tensors[yid]);
-        vals[yid].assign(yn, 0.0f);
+        if (kv[yid].folded) continue;
+        if (st.code != baldur::SliceIndex || st.x.empty() || !slicedInputs[st.x[0]])
+            vals[yid].assign(yn, 0.0f);
 
         if (st.code == baldur::Conv && st.x.size() >= 2 && st.a.size() >= 10) {
             const auto &tx = g.tensors[st.x[0]];
@@ -1045,7 +1189,9 @@ bool executeProcedure(const Procedure &model,
             const auto &tb = g.tensors[st.x[1]];
             const auto &ty = g.tensors[yid];
             const auto &av = ensureFloatConst(st.x[0]);
-            const auto &bv = ensureFloatConst(st.x[1]);
+            const auto &view = kv[st.x[1]];
+            const auto &bv = view.raw.empty() ? ensureFloatConst(st.x[1]) : vals[st.x[1]];
+            const auto *fp = view.raw.empty() ? nullptr : reinterpret_cast<const uint16_t *>(view.raw.data());
             const bool txA = (st.a.size() >= 1 && st.a[0] != 0);
             const bool txB = (st.a.size() >= 2 && st.a[1] != 0);
             const size_t ra = ta.shape.size(), rb = tb.shape.size(), ry = ty.shape.size();
@@ -1089,32 +1235,39 @@ bool executeProcedure(const Procedure &model,
                 const size_t wSlot = ((N * K * 2U + 127U) & ~size_t(127U));
                 const size_t ySlot = ((M * N * 2U + 127U) & ~size_t(127U));
                 const size_t xTot = totalBatches * xSlot;
-                const size_t wTot = totalBatches * wSlot;
+                const size_t wTot = (totalBatches / view.repeat) * wSlot;
                 const size_t yTot = totalBatches * ySlot;
                 if (xTot <= 48U * 1024U * 1024U && wTot <= 48U * 1024U * 1024U && yTot <= 48U * 1024U * 1024U) {
                     std::vector<uint8_t> xb(xTot, 0), wb(wTot, 0), yb(yTot, 0);
                     std::vector<Op> ops(totalBatches);
                     for (size_t b = 0; b < totalBatches; ++b) {
                         const float *aPtr = av.data() + batchOffset(b, ta.shape) * aMatSz;
-                        const float *bPtr = bv.data() + batchOffset(b, tb.shape) * bMatSz;
+                        const size_t wi = b / view.repeat;
                         auto *xp = reinterpret_cast<uint16_t *>(xb.data() + b * xSlot);
-                        auto *wp = reinterpret_cast<uint16_t *>(wb.data() + b * wSlot);
+                        auto *wp = reinterpret_cast<uint16_t *>(wb.data() + wi * wSlot);
                         if (!txA) {
                             for (size_t i = 0; i < M * K; ++i) xp[i] = fp32ToFp16(aPtr[i]);
                         } else {
                             for (size_t m = 0; m < M; ++m)
                                 for (size_t k = 0; k < K; ++k) xp[m * K + k] = fp32ToFp16(aPtr[k * M + m]);
                         }
-                        if (txB) {
-                            for (size_t i = 0; i < N * K; ++i) wp[i] = fp32ToFp16(bPtr[i]);
+                        if (fp) {
+                            if (b % view.repeat == 0) {
+                                const auto *p = fp + wi * bMatSz;
+                                if (txB) memcpy(wp, p, bMatSz * 2);
+                                else for (size_t n = 0; n < N; ++n)
+                                    for (size_t k = 0; k < K; ++k) wp[n * K + k] = p[k * N + n];
+                            }
                         } else {
-                            for (size_t n = 0; n < N; ++n)
-                                for (size_t k = 0; k < K; ++k) wp[n * K + k] = fp32ToFp16(bPtr[k * N + n]);
+                            const float *p = bv.data() + batchOffset(b, tb.shape) * bMatSz;
+                            if (txB) for (size_t i = 0; i < N*K; ++i) wp[i] = fp32ToFp16(p[i]);
+                            else for (size_t n = 0; n < N; ++n)
+                                for (size_t k = 0; k < K; ++k) wp[n * K + k] = fp32ToFp16(p[k * N + n]);
                         }
                         Op op = {};
                         op.op = ::MM;
                         op.x = static_cast<uint32_t>(b * xSlot);
-                        op.w = static_cast<uint32_t>(b * wSlot);
+                        op.w = static_cast<uint32_t>(wi * wSlot);
                         op.y = static_cast<uint32_t>(b * ySlot);
                         op.m = static_cast<uint32_t>(M);
                         op.n = static_cast<uint32_t>(N);
@@ -1135,14 +1288,15 @@ bool executeProcedure(const Procedure &model,
             if (!batchedOnHtp) {
                 for (size_t b = 0; b < totalBatches; ++b) {
                     const float *aPtr = av.data() + batchOffset(b, ta.shape) * aMatSz;
-                    const float *bPtr = bv.data() + batchOffset(b, tb.shape) * bMatSz;
+                    const size_t off = (batchOffset(b, tb.shape) / view.repeat) * bMatSz;
                     float *dst = vals[yid].data() + b * yMatSz;
                     for (size_t m = 0; m < M; ++m)
                         for (size_t n = 0; n < N; ++n) {
                             float acc = 0.0f;
                             for (size_t k = 0; k < K; ++k) {
                                 const float va = txA ? aPtr[k * M + m] : aPtr[m * K + k];
-                                const float vb = txB ? bPtr[n * K + k] : bPtr[k * N + n];
+                                const size_t bi = off + (txB ? n * K + k : k * N + n);
+                                const float vb = fp ? fp16ToFp32(fp[bi]) : bv[bi];
                                 acc += va * vb;
                             }
                             dst[m * N + n] = acc;
@@ -1413,6 +1567,8 @@ bool executeProcedure(const Procedure &model,
                 std::vector<uint8_t> raw;
                 if (!readIOSurfaceBytes(sid, yn * 2, raw, begin * 2, true) || raw.size() != yn * 2)
                     return false;
+                if (deferKv(yid, raw)) continue;
+                vals[yid].resize(yn);
                 const auto *data = reinterpret_cast<const uint16_t *>(raw.data());
                 for (size_t k = 0; k < yn; ++k) vals[yid][k] = fp16ToFp32(data[k]);
                 continue;
@@ -1463,6 +1619,13 @@ bool executeProcedure(const Procedure &model,
     if (outRanOnHtp) *outRanOnHtp = ranOnHtp;
 
     if (gVerbose) {
+        byOp[previous] += HtpBackend::nowSec() - stamp;
+        if (!fused && g.steps.size() > 10) {
+            fprintf(stderr, "baldur-aned: kernel_us");
+            for (unsigned i = 0; i < 64; ++i)
+                if (byOp[i] > 0.0001) fprintf(stderr, " %u=%.0f", i, byOp[i] * 1e6);
+            fputc('\n', stderr);
+        }
         auto logIO = [&](const char *tag, const baldur::V &ids) {
             for (size_t i = 0; i < ids.size() && i < 4; ++i) {
                 const auto &t = g.tensors[ids[i]];

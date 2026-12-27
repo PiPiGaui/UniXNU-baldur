@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175c](records/2026-12-27-r175c.md) 在 Y700 上经 CoreML、BaldurANE 和 Hexagon HTP v81 跑通了 Llama 3.2 3B 全 28 层。生成的 9 个词元与 M4 Max ANE 逐个相同，开头为 ` Paris. The capital of France is`。八路 HVX 配合按需读取 KV，解码平均 6986.0 ms。仍有 CPU 算子，尚未达到加速目标。
+**最近一次真机验证**　[R175d](records/2026-12-27-r175d.md) 在 Y700 上以 HVX 直接查表执行 LUT4，复用分组注意力的 KV，三层 MLP 合并为一次 FastRPC。Llama 3.2 3B 全 28 层正式服务平均每词元 1059.5 ms，较 R175c 快约 6.6 倍，九个 ID 与 M4 Max ANE 一致。独立 LM 头和 MLP 热跑仍慢于 CPU。
+
+**R175c 记录**　[R175c](records/2026-12-27-r175c.md) 在 Y700 上经 CoreML、BaldurANE 和 Hexagon HTP v81 跑通了 Llama 3.2 3B 全 28 层。生成的 9 个词元与 M4 Max ANE 逐个相同，开头为 ` Paris. The capital of France is`。八路 HVX 配合按需读取 KV，解码平均 6986.0 ms。仍有 CPU 算子，尚未达到加速目标。
 
 **R175b 记录**　[R175b](records/2026-12-27-r175b.md) 在 TB323FU 上实测 3B `lm_head`，CoreML 从 Hexagon HTP v81 读回 `argmax=64205 val=1.2881`，与 M4 Max ANE 基线一致。单核热跑 685.21 和 602.29 ms，CPU 对照 622.85 ms、1.2891。两版内核各完成 12 轮 CDSP 交替释放测试。开机自动启用的服务空闲 5 秒归还 HTP。全 28 层生成与内屏唤醒仍在验证，双 DSI 状态 bit 13 仍有残留。
 
@@ -560,7 +562,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175c](records/2026-12-27-r175c.md) ran all 28 Llama 3.2 3B layers through CoreML, BaldurANE and Hexagon HTP v81 on Y700. All nine tokens matched the M4 Max ANE run, starting with ` Paris. The capital of France is`. Eight HVX workers and sliced KV reads averaged 6986.0 ms per decode step. Some operations still run on the CPU.
+**Last device test**　[R175d](records/2026-12-27-r175d.md) uses native HVX LUT4 lookups and shares KV data across grouped attention heads. A three-layer MLP runs in one FastRPC call. The installed service decoded Llama 3.2 3B at 1059.5 ms per step across all 28 layers, about 6.6 times as fast as R175c, with all nine IDs matching M4 Max ANE. Warm standalone LM head and MLP runs still trail the CPU.
+
+**R175c baseline**　[R175c](records/2026-12-27-r175c.md) ran all 28 Llama 3.2 3B layers through CoreML, BaldurANE and Hexagon HTP v81 on Y700. All nine tokens matched the M4 Max ANE run, starting with ` Paris. The capital of France is`. Eight HVX workers and sliced KV reads averaged 6986.0 ms per decode step. Some operations still run on the CPU.
 
 **R175b baseline**　[R175b](records/2026-12-27-r175b.md) returned `argmax=64205 val=1.2881` through CoreML for the 3B LM head on Hexagon HTP v81, matching the M4 Max ANE baseline. Two warm single-worker runs took 685.21 and 602.29 ms. The CPU control took 622.85 ms at 1.2891. Both kernel builds passed 12 alternating CDSP release cycles each. The launch daemon releases the HTP after five idle seconds. Full 28-layer decoding and panel wake remain open. Both DSI hosts retain status bit 13.
 

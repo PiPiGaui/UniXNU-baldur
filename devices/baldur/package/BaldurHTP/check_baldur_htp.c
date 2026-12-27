@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: BSD-2-Clause
+/* Host reference checks for the v81 packed and fused op layouts. */
+#include "bh.h"
+#include <assert.h>
+#include <stdio.h>
+
+int main(void)
+{
+    enum { M = 3, N = 72, K = 256 };
+    H x[M*K], dense[N*K+N], y[M*N];
+    union { B bytes[N*K/2+4*N]; H half[N*K/4+2*N]; } weights = {0};
+    H *pal = weights.half + N*K/4;
+    for (U i=0; i<M*K; ++i) x[i] = ((int)(i%11)-5)*0.125f;
+    for (U i=0; i<2*N; ++i) pal[i] = ((int)(i%23)-11)*0.0625f;
+    for (U i=0; i<N*K; ++i) {
+        U ix = (i*7+i/13)%16;
+        weights.bytes[i/2] |= ix << (4*(i%2));
+        dense[i] = pal[i/(8*K)*16+ix];
+    }
+    for (U n=0; n<N; ++n) dense[N*K+n] = (int)(n%7)-3;
+    for (U kind=0; kind<2; ++kind) {
+        Job j = { .d = { .op = kind ? FUSED_MM : LUT4, .m=M, .n=N, .k=K,
+                          .r = kind ? BH_BIAS | BH_RELU : 0 },
+                  .x=(const B*)x, .w=kind ? (const B*)dense : weights.bytes, .y=(B*)y };
+        assert(!shape(j.d, &j.z));
+        assert(j.z.wb == (kind ? sizeof(dense) : sizeof(weights)));
+        assert(j.z.yb == sizeof(y) && j.z.xb == sizeof(x));
+        for (U worker=0; worker<8; ++worker) assert(!run(j,worker,8,NULL));
+        for (U m=0; m<M; ++m) for (U n=0; n<N; ++n) {
+            float f=0;
+            for (U k=0; k<K; ++k) f+=(float)x[m*K+k]*(float)dense[n*K+k];
+            if (kind) {
+                f+=dense[N*K+n];
+                if (f<0) f=0;
+            }
+            assert(y[m*N+n]==(H)f);
+        }
+        if (kind) j.d.r=4;
+        else j.d.k=K-1;
+        assert(shape(j.d,&j.z)==BAD);
+    }
+    puts("PASS LUT4 / bias + ReLU / 8 partitions");
+}
