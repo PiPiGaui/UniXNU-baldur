@@ -303,6 +303,12 @@ public:
     IOLock        *surfLock = nullptr;
     IOUserClient  *surfClient = nullptr;
     IOUserClient  *surfHolder = nullptr;
+    struct View {
+        uint64_t base, bytes;
+        uint32_t id;
+    } views[16] = {};
+    uint32_t nextView = 0;
+    uint8_t *columnBuf = nullptr;
 
     BanRequest      requests[BAN_SLOT_COUNT] = {};
     BanDaemonConfig config = {};
@@ -397,6 +403,9 @@ void
 AneUC::free()
 {
     if (surfClient) {
+        for (auto &v : views) {
+            if (v.id) aneReleaseSurface(surfClient, v.id);
+        }
         surfClient->clientClose();
         surfClient->release();
         surfClient = nullptr;
@@ -405,6 +414,7 @@ AneUC::free()
         surfHolder->release();
         surfHolder = nullptr;
     }
+    if (columnBuf) IOFreeData(columnBuf, BAN_PAYLOAD_CAP);
     if (surfLock) {
         IOLockFree(surfLock);
         surfLock = nullptr;
@@ -465,13 +475,13 @@ AneDevice::newUserClient(
             static_cast<IOOptionBits>(kIODirectionInOut) |
             static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
         uc->memory = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, opts, BAN_QUEUE_BYTES, 0x4000U);
+            kernel_task, opts, BAN_MAPPING_BYTES, 0x4000U);
         if (!uc->memory ||
             !(uc->shared = static_cast<BanSharedSlot *>(uc->memory->getBytesNoCopy()))) {
             uc->release();
             return kIOReturnNoMemory;
         }
-        bzero(uc->shared, BAN_QUEUE_BYTES);
+        bzero(uc->shared, BAN_MAPPING_BYTES);
     }
 
     if (!uc->attach(this)) {
@@ -583,6 +593,8 @@ writeStructOutput(IOExternalMethodArguments *a, const uint8_t *src, uint32_t siz
     return kIOReturnSuccess;
 }
 
+/* Internal operations, executed only on the calling application's thread. */
+enum { kPrefetch = 3U, kColumn = 4U };
 IOReturn
 AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
                         uint32_t length, uint8_t *bounce, uint64_t *totalSizeOut)
@@ -604,7 +616,16 @@ AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
 
     uint64_t base = 0ULL, allocSize = 0ULL;
     IOReturn lookupErr = kIOReturnSuccess;
-    bool ok = aneLookupSurface(surfClient, iosid, base, allocSize, nullptr, &lookupErr);
+    const bool local = current_task() == ownerTask;
+    bool cached = false;
+    if (local) for (const auto &v : views) {
+        if (v.id != iosid) continue;
+        base = v.base;
+        allocSize = v.bytes;
+        cached = true;
+        break;
+    }
+    bool ok = cached || aneLookupSurface(surfClient, iosid, base, allocSize, nullptr, &lookupErr);
     if (!ok && lookupErr == kIOReturnNotPermitted) {
         if (!surfHolder) {
             surfHolder = aneProcessSurfaceClient(proc_selfpid());
@@ -620,9 +641,23 @@ AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
 
     if (totalSizeOut) *totalSizeOut = allocSize;
     IOReturn rc = kIOReturnSuccess;
+    if (op == kPrefetch) {
+        if (allocSize <= length) {
+            length = static_cast<uint32_t>(allocSize);
+            op = BAN_SURF_READ;
+        } else {
+            op = BAN_SURF_QUERY;
+        }
+    }
+    if (op == kColumn && allocSize != 32ULL * length) op = BAN_SURF_WRITE;
     if (op == BAN_SURF_READ || op == BAN_SURF_WRITE) {
         if (offset > allocSize || length > allocSize - offset) {
             rc = kIOReturnOverrun;
+        } else if (length && local) {
+            const user_addr_t ptr = static_cast<user_addr_t>(base + offset);
+            const int err = op == BAN_SURF_READ ? copyin(ptr, bounce, length)
+                                                : copyout(bounce, ptr, length);
+            if (err) rc = kIOReturnVMError;
         } else if (length > 0U) {
             IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
                 static_cast<mach_vm_address_t>(base + offset),
@@ -643,11 +678,38 @@ AneUC::performSurfaceIo(uint32_t op, uint32_t iosid, uint64_t offset,
                 md->release();
             }
         }
+    } else if (op == kColumn && local && length && !(length & 1U)) {
+        /* A width-one FP16 view has one element in each 64-byte row.
+         * Expand in small blocks instead of sending the padding via MIG. */
+        if (!columnBuf) {
+            columnBuf = static_cast<uint8_t *>(IOMallocData(BAN_PAYLOAD_CAP));
+            if (columnBuf) bzero(columnBuf, BAN_PAYLOAD_CAP);
+        }
+        if (!columnBuf) rc = kIOReturnNoMemory;
+        for (uint32_t pos = 0; rc == kIOReturnSuccess && pos < length;) {
+            uint32_t n = length - pos;
+            if (n > BAN_PAYLOAD_CAP / 32U) n = BAN_PAYLOAD_CAP / 32U;
+            for (uint32_t i = 0; i < n; i += 2U)
+                memcpy(columnBuf + i * 32U, bounce + pos + i, 2U);
+            if (copyout(columnBuf, static_cast<user_addr_t>(base + pos * 32U), n * 32U))
+                rc = kIOReturnVMError;
+            pos += n;
+        }
     } else if (op != BAN_SURF_QUERY) {
         rc = kIOReturnBadArgument;
     }
 
-    aneReleaseSurface(surfClient, iosid);
+    /* Keep the lookup reference, not a borrowed VA. Releasing the
+     * reference and destroying its map must happen together. */
+    if (!cached) {
+        if (local && rc == kIOReturnSuccess && allocSize <= 2U * 1024U * 1024U) {
+            View &v = views[nextView++ % 16U];
+            if (v.id) aneReleaseSurface(surfClient, v.id);
+            v = {base, allocSize, iosid};
+        } else {
+            aneReleaseSurface(surfClient, iosid);
+        }
+    }
     IOLockUnlock(surfLock);
     return rc;
 }
@@ -761,6 +823,27 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
             }
         }
     }
+    BanPayload *packet = nullptr;
+    uint32_t expected[BAN_PAYLOAD_OUTPUTS] = {}, outputs = 0;
+    if (rc == kIOReturnSuccess && selector == 0x13U && current_task() == ownerTask &&
+        r.inputSize >= 0x360U && d->config.reserved == BAN_PAYLOAD_FLAG) {
+        uint32_t inputs = 0, first = 0;
+        memcpy(&inputs, slot.input + 0x3c, 4U);
+        memcpy(&outputs, slot.input + 0x44, 4U);
+        memcpy(&first, slot.input + 0x60, 4U);
+        if (inputs == 1U && first && outputs && outputs <= BAN_PAYLOAD_OUTPUTS) {
+            memcpy(expected, slot.input + 0x260, outputs * 4U);
+            packet = reinterpret_cast<BanPayload *>(d->shared + BAN_SLOT_COUNT) + index;
+            bzero(packet, offsetof(BanPayload, input));
+            uint64_t bytes = 0;
+            if (performSurfaceIo(kPrefetch, first, 0, BAN_PAYLOAD_CAP, packet->input, &bytes)
+                    == kIOReturnSuccess && bytes && bytes <= BAN_PAYLOAD_CAP) {
+                packet->inputSid = first;
+                packet->inputSize = static_cast<uint32_t>(bytes);
+            }
+            slot.meta.reserved = BAN_PAYLOAD_FLAG;
+        }
+    }
     bzero(slot.output, BAN_OUTPUT_MAX);
 
     IOLockLock(gLock);
@@ -850,6 +933,25 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
         rc = kIOReturnNotReady;
     }
 
+    if (packet && packet->outputCount && r.state == BAN_DONE && rc == kIOReturnSuccess) {
+        /* BAN_DONE retains the slot while we drop gLock for copyout. */
+        IOLockUnlock(gLock);
+        const uint32_t count = packet->outputCount;
+        if (count != outputs) rc = kIOReturnBadArgument;
+        for (uint32_t j = 0; rc == kIOReturnSuccess && j < outputs; ++j) {
+            const uint32_t bytes = packet->outputSize[j], sid = packet->outputSid[j];
+            unsigned t = 0;
+            while (t < outputs && expected[t] != sid) ++t;
+            if (!sid || !bytes || bytes > BAN_PAYLOAD_CAP || t == outputs) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            expected[t] = 0;
+            const uint32_t op = (packet->columns & (1U << j)) ? kColumn : BAN_SURF_WRITE;
+            rc = performSurfaceIo(op, sid, 0, bytes, packet->output[j], nullptr);
+        }
+        IOLockLock(gLock);
+    }
     r.owner = nullptr;
     r.state = (r.state == BAN_RUNNING) ? BAN_ABANDONED : BAN_FREE;
 

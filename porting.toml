@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) VM16K Y700 booted R175h on the internal display with daemon 10fb2ae1, v81 skel c09f6a71, libcdsprpc 1e82439c and five-second idle release.",
   "R175g (records/2026-12-27-r175g.md) Booted VM16K R175g with libcdsprpc 1e82439c, daemon c9544e47, skel 7dc77541 and five-second idle release on the internal panel.",
   "R175f (records/2026-12-27-r175f.md) Booted R175e and R175f on the internal panel with VM16K, default standby mode 3 and five-second ANE idle release.",
   "R175d (records/2026-12-27-r175d.md) Retained the R175b kernel. Installed daemon 4da92c02 and v81 skel c452a30f with eight workers and optional op discovery. Automatic release after five seconds returned maps to zero.",
@@ -187,6 +188,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) A negotiated extension of the existing relay passes one input and up to eight outputs, each at most 32 KiB. Each owner holds at most sixteen small surface references. Unmatched layouts use the existing I/O path.",
   "R175g (records/2026-12-27-r175g.md) Pinned eight 98500608-byte user allocations with input-only SMMU permissions. Ineligible tensors still use tiled DMA. All imports drained on idle.",
   "R156 enables VM16K (ARM_PGSHIFT=12, PAGE_SHIFT=14, PAGE_RATIO=4) via 0019-baldur-vm16k.patch and updates 0017-baldur-outside-bank.patch for 16 KiB logical page adoption; live TB323FU verified hw.pagesize=16384, vm.pagesize=16384, hw.memsize=13941866496 (~13.0 GiB), and 326656 outside pages adopted (5.0 GiB). See records/2026-12-25-r156.md.",
   "On y700g5-macos M2 the kernel ran with 13 GiB mapped and owned_memory_size = 0x200000000 (8 GiB). The baseline file confirms the high bank 0x8c0000000..0xc0000000 has no holes.",
@@ -259,6 +261,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) All five mode 3 wakes recovered 165 Hz with no underruns. Two first-window rotation medians exceeded 2 ms. Optical flicker remains unverified.",
   "R175f (records/2026-12-27-r175f.md) Dual LP FIFO packets and status acknowledgement restored two clean frames on ten wakes. No underruns. Four first rotation windows exceeded 2 ms. Optical flicker remains unverified.",
   "R175b (records/2026-12-27-r175b.md) Mode 3 restored nine clocks and 165 Hz without underruns. DSI status already read 0x2000 after reset and 0x2008 with video. Zero clean pairs passed the wake gate. A first 1436 us rotation median does not establish sustained recovery.",
   "R173 hardens BaldurDpu13.cpp MMIO accessors (rd/wr) to explicit non-writeback ARM64 inline asm ldr/str (W01 gate) so Gunyah EL2-trapped SMMU/display accesses never emit writeback forms, deployed live on TB323FU R173k. See records/2026-12-27-r173.md.",
@@ -868,6 +871,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) A bounded sparse HVX pipeline returned all 440 replies over five RPCs. The standalone LM head won eight of ten varied-input rounds. TestMlp256 remained slower than CPUOnly. A 28-layer run matched all nine M4 Max IDs at 827.2 ms per decode step.",
   "R175g (records/2026-12-27-r175g.md) The 28-layer model matched nine M4 Max IDs at 781.3 ms/step over eight decode steps. Eight direct FP16 imports halved LM head RPC count. The standalone head won two out of six paired CPU comparisons.",
   "R175f (records/2026-12-27-r175f.md) Twelve release and smoke pairs per kernel passed. The CoreML 28-layer run matched all nine reference tokens. Standalone llama.cpp produced identical output with a direct v81 Q4_0 adapter at 0.62 versus 10.02 tok/s in the short decode benchmark.",
   "R175d (records/2026-12-27-r175d.md) All 2744 LUT4 projections in 14 steps used native HVX lookup. The same nine generated IDs matched M4 Max. Production service averaged 1059.5 ms per step, versus 6986.0 ms with R175c. Three biased linear layers and two ReLUs shared one RPC.",
@@ -912,6 +916,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) Boot image margin 262515 bytes. All three AVB2 properties retained with 2368-byte VBMeta and the same 4096-byte header. Two independent 96 MiB readbacks matched f90e88be.",
   "R175g (records/2026-12-27-r175g.md) R175g boot_b has 264490 bytes of margin and 2368-byte VBMeta with all three properties unchanged. Two independent SHA-256 readbacks matched the candidate.",
   "R175f (records/2026-12-27-r175f.md) Three AVB properties and 2368-byte VBMeta. R175f retained 264870 bytes of margin. Both independent 96 MiB readbacks matched.",
   "R175b (records/2026-12-27-r175b.md) Stored and checked both previous boot images, verified AVB2 and independently read back each new 96 MiB image twice. R175b left 267104 bytes in the embedded payload.",
@@ -964,6 +969,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175h (records/2026-12-27-r175h.md) W01/W04 and host sanitizers passed including a channel permutation test. Both one- and eight-worker builds passed ELF checks. Twelve alternating two-second release and smoke pairs closed with zero remaining mappings.",
   "R175g (records/2026-12-27-r175g.md) Verified W01/W04 and host sanitizers. Full LM head comparison across 128256 values exposed a half-precision rounding carry bug. Correct rounding reduced maximum absolute error from 0.25097656 to 0.00195312.",
   "R175f (records/2026-12-27-r175f.md) W01, W04 and host sanitizers passed for both builds. Captured raw and acknowledged DSI states. Independent Q4_0 maximum absolute error on seven matrices was 3.81e-06.",
   "R175d (records/2026-12-27-r175d.md) Host ASan and UBSan covered LUT4, biased ReLU and partition tails. Live 64x128x128 GEMM matched all 8192 elements at 0.979 ms. Warm LM head and MLP medians were slower than CPU. Full-model CPU timing was affected by swap.",

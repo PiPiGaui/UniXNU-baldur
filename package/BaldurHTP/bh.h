@@ -40,7 +40,30 @@ enum {
     ATTN, CAUSAL, LUT4, FUSED_MM
 };
 
-enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U };
+enum { BH_FEATURE_LUT4 = 1U, BH_FEATURE_FUSED_MM = 2U, BH_FEATURE_SPARSE = 4U };
+
+/* A sparse linear chain shares one vector of 64 batch elements per
+ * channel. Keep the schedule and packed constants in a single buffer. */
+enum { BH_LAYERS=8, BH_COLS=512, BH_DEGREE=8, BH_BATCH=64, BH_LINE=128 };
+typedef struct {
+    U layers, k, n[BH_LAYERS], relu;
+} BhSparse;
+
+typedef struct {
+    float bias;
+    U count;
+    struct { uint16_t column, half; } pairs[BH_DEGREE];
+} BhRow;
+
+/* Six interleaving shuffle stages transpose tiles with reversed axis
+ * bits. Apply this involution once at pack time to both channel axes. */
+static inline U bh_channel(U c) {
+    return (c & ~63U) | ((c&1)<<5) | ((c&2)<<3) | ((c&4)<<1) |
+           ((c&8)>>1) | ((c&16)>>3) | ((c&32)>>5);
+}
+
+int bh_sparse_check(const BhSparse *spec, U nw, U nx, U ny);
+int bh_sparse_run(const BhSparse *spec, const H *x, H *y, B *scratch);
 /* FUSED_MM uses d.r for post-ops. N FP16 biases follow the matrix. */
 enum { BH_BIAS = 1U, BH_RELU = 2U };
 

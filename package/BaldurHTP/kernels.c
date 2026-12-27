@@ -556,6 +556,94 @@ static inline void store_mm(Op d,const H *w,B *dst,U i,U c,float f)
     ((H*)dst)[i*d.n+c]=f;
 }
 
+/* A 64 x 64 FP16 tile transpose. One shuffle interleaves pairs of
+ * adjacent rows. Six stages exchange all row bits with column bits. */
+#ifdef __HVX__
+static void transpose64(const V *src,U ss,V *dst,U ds,V *tmp)
+{
+    for(U step=0;step<6;++step) {
+        V *out=step==5 ? dst : tmp+64*(step&1);
+        U stride=step==5 ? ds : 1;
+        for(U i=0;i<32;++i) {
+            HVX_VectorPair v=Q6_W_vshuff_VVR(src[(2*i+1)*ss],src[2*i*ss],-2);
+            out[i*stride]=Q6_V_lo_W(v);
+            out[(i+32)*stride]=Q6_V_hi_W(v);
+        }
+        src=out;
+        ss=1;
+    }
+}
+#endif
+
+int bh_sparse_check(const BhSparse *s, U nw, U nx, U ny)
+{
+    if (!s || nw<sizeof(*s) || !s->layers || s->layers>BH_LAYERS ||
+        !s->k || s->k>BH_COLS || (s->k%64) || nx<s->k*BH_LINE) return BAD;
+    U k=s->k, rem=(nw-sizeof(*s))/sizeof(BhRow);
+    const BhRow *row=(const BhRow *)(s+1);
+    for(U i=0;i<s->layers;i++) {
+        U n=s->n[i];
+        if(!n || n>BH_COLS || (n%64) || n>rem) return BAD;
+        for(U j=0;j<n;j++,row++) {
+            if(row->count>BH_DEGREE) return BAD;
+            for(U t=0;t<row->count;t++)
+                if(row->pairs[t].column>=k) return BAD;
+        }
+        k=n;
+        rem-=n;
+    }
+    return ny<k*BH_LINE ? BAD : 0;
+}
+
+int bh_sparse_run(const BhSparse *s, const H *x, H *y, B *scratch)
+{
+    const BhRow *rows=(const BhRow *)(s+1);
+    U k=s->k;
+#ifdef __HVX__
+    V *a=(V *)scratch, *b=a+BH_COLS, *tmp=b+BH_COLS;
+    for(U t=0;t<k;t+=64)
+        transpose64((const V *)x+t/64,k/64,a+t,1,tmp);
+    for(U i=0;i<s->layers;i++) {
+        const U n=s->n[i];
+        const U relu=s->relu&(1U<<i);
+        for(U j=0;j<n;j++) {
+            const BhRow *row=rows+j;
+            U bits;
+            cp(&bits,&row->bias,4);
+            V bias=Q6_V_vsplat_R(bits);
+            V lo=bias, hi=bias, zero=Q6_V_vzero();
+            for(U t=0;t<row->count;t++) {
+                V w=Q6_Vh_vsplat_R(row->pairs[t].half);
+                madd(a[row->pairs[t].column],w,&lo,&hi);
+            }
+            V v=Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(hi,zero),Q6_Vqf32_vadd_VsfVsf(lo,zero)));
+            b[j]=relu ? Q6_Vh_vmax_VhVh(v,Q6_V_vzero()) : v;
+        }
+        V *swap=a; a=b; b=swap; k=n; rows+=n;
+    }
+    for(U t=0;t<k;t+=64)
+        transpose64(a+t,1,(V *)y+t/64,k/64,tmp);
+#else
+    const H *a=x;
+    for(U i=0;i<s->layers;i++) {
+        const U n=s->n[i];
+        H *b=i+1==s->layers ? y : (H *)(scratch+(i&1)*BANK);
+        for(U m=0;m<BH_BATCH;m++) for(U j=0;j<n;j++) {
+            const BhRow *row=rows+bh_channel(j);
+            float f=row->bias;
+            for(U t=0;t<row->count;t++) {
+                H w;
+                cp(&w,&row->pairs[t].half,2);
+                f+=(float)a[m*k+bh_channel(row->pairs[t].column)]*(float)w;
+            }
+            b[m*n+j]=((s->relu>>i)&1U) && f<0 ? 0 : f;
+        }
+        a=b; k=n; rows+=n;
+    }
+#endif
+    return 0;
+}
+
 int run(Job j,U id,U nt,B *v)
 {
     Op d=j.d;
