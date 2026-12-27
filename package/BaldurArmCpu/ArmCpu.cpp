@@ -92,6 +92,7 @@ volatile int32_t armcpu_psci[4];
 volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS];
 volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
+volatile int32_t armcpu_psci_osi_rc = -1000;
 }
 // The board XNU patch's hook in ml_arm_sleep (osfmk/arm64/cpu.c): called on each core on its way to sleep, the boot core last.
 extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
@@ -148,6 +149,13 @@ static void (*volatile gSleepTickResume) (void) = nullptr;
 struct ArmcpuSleepDeepContext {
   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS];
   uint32_t keep[ARMCPU_SLEEP_SPI_WORDS];
+  uint32_t gicdCtlr;
+  uint32_t gicdIgroupr[ARMCPU_SLEEP_SPI_WORDS];
+  uint32_t gicdIpriorityr[256];
+  uint32_t gicdIcfgr[64];
+  uint64_t gicdIrouter[24];
+  uint32_t gicdIrouterId[24];
+  uint32_t gicdIrouterCount;
   unsigned words;
   uint64_t start;
   bool tickSuspended;
@@ -158,6 +166,7 @@ static constexpr uint64_t kArmcpuPsciCpuSuspend = 0xc4000001ULL;
 static const uint32_t kVirtualTimerPpi = 27;
 static void cleanToMemory (const void *start, size_t length);
 static bool psciConduit (bool *hvc);
+static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c);
 static void armcpuPlatformSleep (boolean_t bootCpu);
 static void installBaldurRestart (void);
 
@@ -705,6 +714,18 @@ bool ArmCpu::start (IOService *provider)
     if (sleep == 1 && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc)) {
       gSleepEnabled = true;
       arm64_platform_sleep_hook = &armcpuPlatformSleep;
+      // PSCI 1.0 OSI mode (PSCI_SET_SUSPEND_MODE = 0x8400000F, mode=1) MUST be set
+      // on CPU0 before secondary CPUs are brought online (required for SM8850P SS3 0x0200C354).
+      unsigned wantOsi = 1;
+      PE_parse_boot_argn ("platform-sleep-osi", &wantOsi, sizeof (wantOsi));
+      if (wantOsi != 0) {
+        const int32_t pver = static_cast<int32_t> (psciCall (gSleepHvc, 0x84000000ULL, 0, 0, 0));
+        if (pver >= 0x10000 && static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000aULL, 0x8400000fULL, 0, 0)) == 0) {
+          armcpu_psci_osi_rc = static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000fULL, 1ULL, 0, 0));
+        } else {
+          armcpu_psci_osi_rc = -1;
+        }
+      }
       unsigned sleepPsci = 0;
       PE_parse_boot_argn ("platform-sleep-psci", &sleepPsci, sizeof (sleepPsci));
       if (sleepPsci != 0) {
@@ -1679,6 +1700,24 @@ static void sleepBootWait (void)
     if (deepState != 0) {
       memcpy (gSleepDeep->saved, saved, sizeof (saved));
       memcpy (gSleepDeep->keep, keep, sizeof (keep));
+      // Save full GIC Distributor state in case SS3 power-collapses GICD (0x17000000).
+      gSleepDeep->gicdCtlr = read32 (gDist, 0x000);
+      for (unsigned w = 1; w < words; w++) { gSleepDeep->gicdIgroupr[w] = read32 (gDist, 0x080 + 4 * w); }
+      const unsigned prioWords = words * 8 < 256 ? words * 8 : 256;
+      for (unsigned i = 8; i < prioWords; i++) { gSleepDeep->gicdIpriorityr[i] = read32 (gDist, 0x400 + 4 * i); }
+      const unsigned cfgWords = words * 2 < 64 ? words * 2 : 64;
+      for (unsigned i = 2; i < cfgWords; i++) { gSleepDeep->gicdIcfgr[i] = read32 (gDist, 0xc00 + 4 * i); }
+      const uint32_t usedSpi = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+      uint32_t nR = 0;
+      for (uint32_t i = 0; i < usedSpi && i < ARMCPU_SPI_SLOTS && nR < 24U; ++i) {
+        const uint32_t sid = gSpi[i].id;
+        if (sid >= 32U && sid < 1020U) {
+          gSleepDeep->gicdIrouterId[nR] = sid;
+          gSleepDeep->gicdIrouter[nR] = read64 (gDist, 0x6000 + 8 * sid);
+          ++nR;
+        }
+      }
+      gSleepDeep->gicdIrouterCount = nR;
       gSleepDeep->words = words;
       gSleepDeep->start = start;
       gSleepDeep->tickSuspended = tickSuspended;
@@ -1821,9 +1860,24 @@ void ArmCpu::sleepDeepFinish (void)
   armcpu_sleep_deep[ArmcpuDeepLastSource] = source;
   if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr) { (void)board->should_wake (source); }
   if (board != nullptr && board->restore != nullptr) { board->restore (); }
+  // Restore full GIC Distributor state if SS3 collapsed GICD (CTLR/IGROUPR/IPRIORITYR/ICFGR/IROUTER).
+  write32 (gDist, 0x000, gSleepDeep->gicdCtlr & ~3U);
+  (void)waitClear (gDist, 0x000, 1U << 31);
   for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
   (void)waitClear (gDist, 0, 1U << 31);
+  for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x080 + 4 * w, gSleepDeep->gicdIgroupr[w]); }
+  const unsigned prioWords = words * 8 < 256 ? words * 8 : 256;
+  for (unsigned i = 8; i < prioWords; i++) { write32 (gDist, 0x400 + 4 * i, gSleepDeep->gicdIpriorityr[i]); }
+  const unsigned cfgWords = words * 2 < 64 ? words * 2 : 64;
+  for (unsigned i = 2; i < cfgWords; i++) { write32 (gDist, 0xc00 + 4 * i, gSleepDeep->gicdIcfgr[i]); }
+  for (uint32_t i = 0; i < gSleepDeep->gicdIrouterCount && i < 24U; ++i) {
+    const uint32_t sid = gSleepDeep->gicdIrouterId[i];
+    if (sid >= 32U && sid < 1020U) { write64 (gDist, 0x6000 + 8 * sid, gSleepDeep->gicdIrouter[i]); }
+  }
+  write32 (gDist, 0x000, gSleepDeep->gicdCtlr | (1U << 4) | (1U << 1));
+  (void)waitClear (gDist, 0x000, 1U << 31);
   for (unsigned w = 1; w < words; w++) { if (gSleepDeep->saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, gSleepDeep->saved[w]); } }
+  if (gSpiIpi) { configureBootSpiIpis (gDist); }
   uint64_t rewakes = 0;
   restoreGicAfterPowerdown (&rewakes);
   st.last_intid = source;

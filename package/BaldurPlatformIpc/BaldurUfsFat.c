@@ -827,6 +827,9 @@ wuji_fat16_path_allowed(const char *path)
 		"image/peach/Data20.msc",
 		"image/adsp.mdt",
 		"image/adsp_dtb.mdt",
+		"image/cdsp.mdt",
+		"image/cdsp_dtb.mdt",
+		"image/cdspr.jsn",
 	};
 	if (!path || path[0] == '\0' || path[0] == '/' || has_dotdot(path)) {
 		return false;
@@ -887,6 +890,39 @@ wuji_fat16_path_allowed(const char *path)
 		}
 		if (match && path[dlen] == '0' &&
 		    path[dlen + 1U] >= '0' && path[dlen + 1U] <= '9') {
+			return true;
+		}
+	}
+	/* Allow strictly image/cdsp.b00 .. image/cdsp.b99 (decimal 2-digit split segments) */
+	static const char kCdspSegPrefix[] = "image/cdsp.b";
+	const size_t clen = sizeof(kCdspSegPrefix) - 1U;
+	if (path_len == clen + 2U) {
+		bool match = true;
+		for (size_t i = 0; i < clen; ++i) {
+			if (ascii_lower(path[i]) != kCdspSegPrefix[i]) {
+				match = false;
+				break;
+			}
+		}
+		if (match &&
+		    path[clen] >= '0' && path[clen] <= '9' &&
+		    path[clen + 1U] >= '0' && path[clen + 1U] <= '9') {
+			return true;
+		}
+	}
+	/* Allow strictly image/cdsp_dtb.b00 .. image/cdsp_dtb.b09 */
+	static const char kCdspDtbPrefix[] = "image/cdsp_dtb.b";
+	const size_t cdlen = sizeof(kCdspDtbPrefix) - 1U;
+	if (path_len == cdlen + 2U) {
+		bool match = true;
+		for (size_t i = 0; i < cdlen; ++i) {
+			if (ascii_lower(path[i]) != kCdspDtbPrefix[i]) {
+				match = false;
+				break;
+			}
+		}
+		if (match && path[cdlen] == '0' &&
+		    path[cdlen + 1U] >= '0' && path[cdlen + 1U] <= '9') {
 			return true;
 		}
 	}

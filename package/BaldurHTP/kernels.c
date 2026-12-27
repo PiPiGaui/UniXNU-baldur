@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "bh.h"
+
+#ifdef __hexagon__
+static float bh_sqrtf(float x) {
+    if (x <= 0.0f) return 0.0f;
+    union { float f; uint32_t u; } v = { x };
+    v.u = 0x1fbd1df5u + (v.u >> 1);
+    float y = v.f;
+    y = 0.5f * (y + x / y);
+    y = 0.5f * (y + x / y);
+    y = 0.5f * (y + x / y);
+    y = 0.5f * (y + x / y);
+    return y;
+}
+static float bh_expf(float x) {
+    if (x < -87.0f) return 0.0f;
+    if (x > 88.0f) return 3.4028234e38f;
+    /* Range reduction: exp(x) = 2^k * exp(r), |r| <= ln(2)/2 */
+    const float inv_ln2 = 1.4426950408889634f;
+    const float ln2_hi  = 0.693145751953125f;
+    const float ln2_lo  = 1.428606765330187e-6f;
+    float kf = x * inv_ln2;
+    int k = (int)(kf + (kf >= 0.0f ? 0.5f : -0.5f));
+    float r = (x - (float)k * ln2_hi) - (float)k * ln2_lo;
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f))));
+    union { float f; uint32_t u; } sc;
+    int e = k + 127;
+    if (e <= 0) return 0.0f;
+    if (e >= 255) return 3.4028234e38f;
+    sc.u = (uint32_t)e << 23;
+    return p * sc.f;
+}
+static float bh_erff(float x) {
+    /* Abramowitz & Stegun 7.1.26, max error < 1.5e-7 */
+    float s = x < 0.0f ? -1.0f : 1.0f;
+    float a = s * x;
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float p = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    return s * (1.0f - p * bh_expf(-a * a));
+}
+#define expf  bh_expf
+#define sqrtf bh_sqrtf
+#define erff  bh_erff
+#else
+#include <math.h>
+#endif
+
+
+#define cp __builtin_memcpy
+#define INF __builtin_inff()
+
+static U mn(U a,U b) { return a<b?a:b; }
+
+#ifdef __HVX__
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+
+typedef HVX_Vector V;
+_Static_assert(sizeof(V)==128,"HVX128 required");
+
+static inline V load128(const void *p)
+{
+    V v;
+    cp(&v,p,128);
+    return v;
+}
+#endif
+
+static float dot(const H *a,const H *b,U k)
+{
+    U i=0;
+    float s=0;
+
+#ifdef __HVX__
+    if(k>=64) {
+        V x=Q6_V_vzero();
+        V y=x;
+
+        for(;i+64<=k;i+=64) {
+            HVX_VectorPair p=
+                Q6_Wqf32_vmpy_VhfVhf(
+                    load128(a+i),load128(b+i));
+
+            x=Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vsf(
+                    Q6_V_lo_W(p),x));
+
+            y=Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vsf(
+                    Q6_V_hi_W(p),y));
+        }
+
+        x=Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_VsfVsf(x,y));
+
+        for(int r=64;r;r>>=1)
+            x=Q6_Vsf_equals_Vqf32(
+                Q6_Vqf32_vadd_VsfVsf(
+                    x,Q6_V_vror_VR(x,r)));
+
+        cp(&s,&x,4);
+    }
+#endif
+
+    for(;i<k;i++)
+        s+=(float)a[i]*(float)b[i];
+
+    return s;
+}
+
+static float scale(const B *p)
+{
+    H h;
+    cp(&h,p,2);
+    return h;
+}
+
+/* At most eight output channels per tile. */
+static void qtile(U op,U k,U dw,U nr,
+                  const B *x,const B *w,float *y)
+{
+    U ax=op==I8?32:34;
+    U bw=op==I8?32:op==Q4?18:34;
+    U off=op==I8?0:2;
+
+    for(U j=0;j<nr;j++) y[j]=0;
+
+    for(U b=0;b<k/32;b++,x+=ax,w+=bw) {
+        const int8_t *a=(const int8_t *)(x+off);
+        float dx=off?scale(x):1;
+
+#ifdef __HVX__
+        B l[128],h[128],u[128],v[128];
+
+        for(U j=0;j<8;j++) {
+            const B *p=w+mn(j,nr-1)*dw+off;
+            cp(l+16*j,p,16);
+
+            if(op!=Q4)
+                cp(h+16*j,p+16,16);
+
+            cp(u+16*j,a,16);
+            cp(v+16*j,a+16,16);
+        }
+
+        V lo=load128(l),hi;
+
+        if(op==Q4) {
+            V z=Q6_Vb_vsplat_R(8);
+
+            hi=Q6_Vb_vsub_VbVb(
+                Q6_Vub_vlsr_VubR(lo,4),z);
+
+            lo=Q6_Vb_vsub_VbVb(
+                Q6_V_vand_VV(
+                    lo,Q6_Vb_vsplat_R(15)),z);
+        } else {
+            hi=load128(h);
+        }
+
+        V t=Q6_Vw_vrmpyacc_VwVbVb(
+            Q6_Vw_vrmpy_VbVb(lo,load128(u)),
+            hi,load128(v));
+
+        t=Q6_Vw_vadd_VwVw(t,Q6_V_vror_VR(t,4));
+        t=Q6_Vw_vadd_VwVw(t,Q6_V_vror_VR(t,8));
+
+        int32_t sum[32];
+        cp(sum,&t,128);
+#endif
+
+        for(U j=0;j<nr;j++) {
+            const B *p=w+j*dw;
+
+#ifdef __HVX__
+            int z=sum[4*j];
+#else
+            int z=0;
+
+            for(U i=0;i<32;i++) {
+                int q=op==Q4
+                    ? ((p[2+(i&15)] >>
+                       (i>=16?4:0))&15)-8
+                    : (int8_t)p[off+i];
+
+                z+=a[i]*q;
+            }
+#endif
+
+            y[j]+=z*dx*(off?scale(p):1);
+        }
+    }
+}
+
+int shape(Op d,Shape *z)
+{
+    U o=d.op,m=d.m,n=d.n,k=d.k;
+
+    if(!o||o>CAUSAL) return UNSUP;
+
+    if(!k||k>8192||!m||m>65536||
+       !n||n>65536||!__builtin_isfinite(d.a))
+        return BAD;
+
+    L a=2ull*m*k,b=0,c=a;
+    *z=(Shape){0};
+
+    if(o<=I8) {
+        if(o>=Q4 && k%32) return BAD;
+
+        z->dx=o<=MM32?2*k:o==I8?k:k/32*34;
+        z->dw=o==Q4?k/32*18:z->dx;
+
+        a=(L)m*z->dx;
+        b=(L)n*z->dw;
+        c=(o==MM?2ull:4ull)*m*n;
+    }
+    else if(o<=AVGP) {
+        U h=d.ih,w=d.iw,r=d.r,s=d.s;
+        U t=d.t,p=d.p;
+
+        if(!h||!w||h>8192||w>8192||
+           !r||!s||r>31||s>31||
+           !t||t>8192||p>=r||p>=s||
+           h+2*p<r||w+2*p<s||
+           (o!=CONV&&n!=k))
+            return BAD;
+
+        z->oh=(h+2*p-r)/t+1;
+        z->ow=(w+2*p-s)/t+1;
+
+        a=2ull*h*w*k;
+        b=o==CONV?2ull*n*r*s*k:0;
+        c=2ull*z->oh*z->ow*n;
+    }
+    else if(o==LN||o==RMS) {
+        if(!(d.a>0)) return BAD;
+        b=(o==LN?4:2)*k;
+    }
+    else if(o==ADD||o==MUL) {
+        b=a;
+    }
+    else if(o>=ATTN) {
+        if(k>256||(o==CAUSAL&&m>n))
+            return UNSUP;
+
+        b=4ull*n*k;
+    }
+
+    if(a>LIMIT||b>LIMIT||c>LIMIT)
+        return UNSUP;
+
+    z->xb=(U)a;
+    z->wb=(U)b;
+    z->yb=(U)c;
+    return 0;
+}
+
+static int row(Op d,const H *x,const H *w,H *y)
+{
+    U k=d.k,o=d.op;
+    float mu=0,s=0,mx=-INF;
+
+    if(o==LN||o==RMS) {
+        if(o==LN) {
+            for(U i=0;i<k;i++)
+                mu+=(float)x[i];
+            mu/=k;
+        }
+
+        for(U i=0;i<k;i++) {
+            float f=(float)x[i]-mu;
+            s+=f*f;
+        }
+
+        s=1.0f/sqrtf(s/k+d.a);
+    }
+
+    if(o==SM) {
+        for(U i=0;i<k;i++) {
+            float f=x[i];
+
+            if(f!=f||f==INF)
+                return UNSUP;
+
+            if(f>mx) mx=f;
+        }
+
+        if(mx!=-INF)
+            for(U i=0;i<k;i++)
+                s+=expf((float)x[i]-mx);
+    }
+
+    for(U i=0;i<k;i++) {
+        float a=x[i];
+
+        switch(o) {
+        case LN:
+            y[i]=(a-mu)*s*w[i]+w[k+i];
+            break;
+        case RMS:
+            y[i]=a*s*w[i];
+            break;
+        case SM:
+            y[i]=s?expf(a-mx)/s:0;
+            break;
+        case SILU:
+            y[i]=a/(1.0f+expf(-a));
+            break;
+        case GELU:
+            y[i]=0.5f*a*
+                (1.0f+erff(0.7071067811865475f*a));
+            break;
+        case RELU:
+            y[i]=a<0?0:a;
+            break;
+        case ADD:
+            y[i]=a+w[i];
+            break;
+        case MUL:
+            y[i]=a*w[i];
+            break;
+        default:
+            return UNSUP;
+        }
+    }
+
+    return 0;
+}
+
+static void spatial(Op d,Shape z,U i,
+                    const H *x,const H *w,H *y)
+{
+    U k=d.k;
+
+    for(U j=0;j<d.n;j++) {
+        float a=d.op==MAXP?-INF:0;
+        U count=0;
+
+        for(U r=0;r<d.r;r++)
+        for(U s=0;s<d.s;s++) {
+            U h=i/z.ow*d.t+r-d.p;
+            U l=i%z.ow*d.t+s-d.p;
+
+            if(h>=d.ih||l>=d.iw)
+                continue;
+
+            const H *p=x+(h*d.iw+l)*k;
+
+            if(d.op==CONV) {
+                const H *f=
+                    w+((j*d.r+r)*d.s+s)*k;
+
+                a+=dot(p,f,k);
+            }
+            else if(d.op==AVGP) {
+                a+=p[j];
+            }
+            else if(p[j]>a) {
+                a=p[j];
+            }
+
+            count++;
+        }
+
+        y[i*d.n+j]=d.op==AVGP?a/count:a;
+    }
+}
+
+static int attn(Op d,U i,
+                const H *q,const H *kv,H *y,B *v)
+{
+    U k=d.k,n=d.n,h=mn(16,d.m-i);
+
+    H *kk=(H*)v;
+    H *vv=kk+64*256;
+    float *out=(float*)(vv+64*256);
+
+    float mx[16],den[16],score[64];
+
+    for(U r=0;r<h;r++) {
+        mx[r]=-INF;
+        den[r]=0;
+
+        for(U t=0;t<k;t++)
+            out[r*k+t]=0;
+    }
+
+    for(U b=0;b<n;b+=64) {
+        U l=mn(64,n-b);
+
+        cp(kk,kv+b*k,2*l*k);
+        cp(vv,kv+(n+b)*k,2*l*k);
+
+        for(U r=0;r<h;r++) {
+            U end=d.op==CAUSAL
+                ? n-d.m+i+r+1 : n;
+
+            if(b>=end) continue;
+
+            U len=mn(l,end-b);
+            float m=mx[r];
+            float *a=out+r*k;
+
+            for(U j=0;j<len;j++) {
+                float s=d.a*
+                    dot(q+(i+r)*k,kk+j*k,k);
+
+                if(!__builtin_isfinite(s))
+                    return UNSUP;
+
+                score[j]=s;
+                if(s>m) m=s;
+            }
+
+            float f=den[r]?expf(mx[r]-m):0;
+
+            den[r]*=f;
+            mx[r]=m;
+
+            for(U t=0;t<k;t++)
+                a[t]*=f;
+
+            for(U j=0;j<len;j++) {
+                float e=expf(score[j]-m);
+                den[r]+=e;
+
+                for(U t=0;t<k;t++)
+                    a[t]+=e*vv[j*k+t];
+            }
+        }
+    }
+
+    for(U r=0;r<h;r++)
+    for(U t=0;t<k;t++)
+        y[(i+r)*k+t]=out[r*k+t]/den[r];
+
+    return 0;
+}
+
+typedef struct {
+    U next;
+    volatile U ctrl;
+    U src,dst;
+} Desc;
+
+_Static_assert(sizeof(Desc)==16,"DMA descriptor");
+
+static void start(Desc *q,B *v,
+                  const B *src,U len)
+{
+#ifdef BH_DMA
+    q->next=0;
+    q->src=(U)(uintptr_t)src;
+    q->dst=(U)(uintptr_t)v;
+
+    /* 1D, src/dst bypass, done=0. */
+    q->ctrl=len|(3u<<28);
+
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    Q6_dmstart_A(q);
+#else
+    (void)q;
+
+#ifdef __HVX__
+    if(len>=128)
+        Q6_l2fetch_AP(
+            (void*)src,
+            (128ull<<32)|
+            (128ull<<16)|
+            (len/128));
+#endif
+
+    cp(v,src,len);
+#endif
+}
+
+static int finish(Desc *q)
+{
+#ifdef BH_DMA
+    (void)Q6_R_dmwait();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    return (q->ctrl>>31)?0:1;
+#else
+    (void)q;
+    return 0;
+#endif
+}
+
+int run(Job j,U id,U nt,B *v)
+{
+    Op d=j.d;
+    Shape z=j.z;
+
+    const H *x=(const H*)j.x;
+    const H *w=(const H*)j.w;
+    H *y=(H*)j.y;
+
+    if(d.op<=I8) {
+        U step=8*nt;
+        U c=8*id;
+        U bank=0;
+
+        if(c>=d.n) return 0;
+
+        Desc q __attribute__((aligned(128)));
+
+        start(&q,v,j.w+c*z.dw,
+              mn(8,d.n-c)*z.dw);
+
+        for(;c<d.n;c+=step,bank^=BANK) {
+            if(finish(&q)) return 1;
+
+            U next=c+step;
+            U nr=mn(8,d.n-c);
+
+            if(next<d.n)
+                start(&q,v+(bank^BANK),
+                      j.w+next*z.dw,
+                      mn(8,d.n-next)*z.dw);
+
+            for(U i=0;i<d.m;i++) {
+                U ix=i*d.n+c;
+
+                if(d.op<=MM32) {
+                    for(U t=0;t<nr;t++) {
+                        float f=dot(
+                            x+i*d.k,
+                            (const H*)(v+bank)+t*d.k,
+                            d.k);
+
+                        if(d.op==MM)
+                            y[ix+t]=f;
+                        else
+                            ((float*)j.y)[ix+t]=f;
+                    }
+                }
+                else {
+                    float a[8];
+
+                    qtile(d.op,d.k,z.dw,nr,
+                          j.x+i*z.dx,v+bank,a);
+
+                    for(U t=0;t<nr;t++)
+                        ((float*)j.y)[ix+t]=
+                            d.op==I8?a[t]*d.a:a[t];
+                }
+            }
+        }
+    }
+    else if(d.op<=AVGP) {
+        for(U i=id;i<z.oh*z.ow;i+=nt)
+            spatial(d,z,i,x,w,y);
+    }
+    else if(d.op>=ATTN) {
+        for(U i=id*16;i<d.m;i+=nt*16)
+            if(attn(d,i,x,w,y,v))
+                return UNSUP;
+    }
+    else {
+        for(U i=id;i<d.m;i+=nt) {
+            U p=i*d.k;
+            U off=(d.op==ADD||d.op==MUL)?p:0;
+
+            if(row(d,x+p,w+off,y+p))
+                return UNSUP;
+        }
+    }
+
+    return 0;
+}

@@ -582,22 +582,97 @@ static void test_protected_vrm_rail_blocklist(MmioRegion &db, MmioRegion &rsc) {
     assert(g_rsc_cmds.size() == 4U); /* L10B_E0, L7B_E0, L6B_E0, divclk1 only */
 }
 
+static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
+    std::fill(flight.buf.begin(), flight.buf.end(), 0);
+    gFlightRec = nullptr;
+    gFlightBase = nullptr;
+    if (gFlightWin.map) { gFlightWin.map->release(); gFlightWin.map = nullptr; }
+    gFlightWin.va = nullptr;
+    gLastFlightSummary[0] = '\0';
+
+    /* 1. Cold boot arms all 3 replicas with kFlightMagicLive */
+    initFlightRecorderOnce();
+    assert(gFlightRec != nullptr && gFlightBase != nullptr);
+    char summary[2048] = {};
+    assert(baldur_get_last_flight(summary, sizeof(summary)) > 0);
+    assert(strstr(summary, "prev=cold") != nullptr);
+
+    /* 2. Record heartbeat + panic ring tail into all 3 replicas */
+    baldur_flight_record_heartbeat(123456ULL, 420, 410, 384, 768, 1200, 0, 0, 4300, -120, 0, 1);
+    const char *msg = "panic(cpu 0): SError pc=0xfffffe0012345678 esr=0xbf000002 far=0x03d00048";
+    uint8_t ring[256] = {};
+    memcpy(ring, msg, strlen(msg));
+    baldur_flight_record_panic(ring, (uint32_t)strlen(msg), 256U);
+
+    /* 3. Corrupt DIFFERENT bits in ALL THREE replicas simultaneously (magic, panic_len, text, checksum) */
+    flight.buf[0U * kFlightRecStride + 0] ^= 0x01U; /* replica 0 magic: 0x424c504f (exact R172b 1-bit flip!) */
+    flight.buf[0U * kFlightRecStride + offsetof(BaldurFlightRec, panic_text) + 5] ^= 0x40U;
+    flight.buf[1U * kFlightRecStride + offsetof(BaldurFlightRec, panic_len)] ^= 0x80U;
+    flight.buf[1U * kFlightRecStride + offsetof(BaldurFlightRec, panic_text) + 20] ^= 0x08U;
+    flight.buf[2U * kFlightRecStride + offsetof(BaldurFlightRec, checksum)] ^= 0x10U;
+    flight.buf[2U * kFlightRecStride + offsetof(BaldurFlightRec, panic_text) + 40] ^= 0x04U;
+
+    /* 4. Simulate next boot: NO single replica is valid, so TMR bit-wise majority vote MUST reconstruct bit-exact panic! */
+    gFlightRec = nullptr;
+    gFlightBase = nullptr;
+    if (gFlightWin.map) { gFlightWin.map->release(); gFlightWin.map = nullptr; }
+    gFlightWin.va = nullptr;
+    gLastFlightSummary[0] = '\0';
+    initFlightRecorderOnce();
+
+    memset(summary, 0, sizeof(summary));
+    assert(baldur_get_last_flight(summary, sizeof(summary)) > 0);
+    assert(strstr(summary, "prev=panic-tmr") != nullptr);
+    assert(strstr(summary, "pc=0xfffffe0012345678") != nullptr);
+    assert(strstr(summary, "esr=0xbf000002") != nullptr);
+
+    /* 5. Torn-write test: replica 0 has 1-bit-flipped panic (BLPO), replicas 1 & 2 still hold older heartbeat (BLFR).
+     * Recovery MUST surface the torn panic-raw rather than letting 2 older heartbeats outvote it! */
+    baldur_flight_record_heartbeat(200000ULL, 430, 420, 384, 768, 1200, 0, 0, 4300, -100, 0, 1);
+    std::vector<uint8_t> hb_rep1(flight.buf.begin() + 1U * kFlightRecStride,
+                                 flight.buf.begin() + 1U * kFlightRecStride + sizeof(BaldurFlightRec));
+    std::vector<uint8_t> hb_rep2(flight.buf.begin() + 2U * kFlightRecStride,
+                                 flight.buf.begin() + 2U * kFlightRecStride + sizeof(BaldurFlightRec));
+    const char *torn_msg = "BALDUR ABORT esr=0x96000010 pc=0xfffffe00deadbeef far=0x03d00090";
+    memset(ring, 0, sizeof(ring));
+    memcpy(ring, torn_msg, strlen(torn_msg));
+    baldur_flight_record_panic(ring, (uint32_t)strlen(torn_msg), 256U);
+    /* Restore replicas 1 & 2 to older heartbeat and flip 1 bit in replica 0 magic */
+    memcpy(flight.buf.data() + 1U * kFlightRecStride, hb_rep1.data(), sizeof(BaldurFlightRec));
+    memcpy(flight.buf.data() + 2U * kFlightRecStride, hb_rep2.data(), sizeof(BaldurFlightRec));
+    flight.buf[0] ^= 0x01U;
+
+    gFlightRec = nullptr;
+    gFlightBase = nullptr;
+    if (gFlightWin.map) { gFlightWin.map->release(); gFlightWin.map = nullptr; }
+    gFlightWin.va = nullptr;
+    gLastFlightSummary[0] = '\0';
+    initFlightRecorderOnce();
+
+    memset(summary, 0, sizeof(summary));
+    assert(baldur_get_last_flight(summary, sizeof(summary)) > 0);
+    assert(strstr(summary, "prev=panic-raw") != nullptr);
+    assert(strstr(summary, "pc=0xfffffe00deadbeef") != nullptr);
+}
+
 int main(void) {
-    MmioRegion core{BALDUR_SPMI_CORE_PA,     std::vector<uint8_t>(0x3000U, 0)};
-    MmioRegion cmap{BALDUR_SPMI_CHNL_MAP_PA, std::vector<uint8_t>(0x8000U, 0)};
-    MmioRegion own0{BALDUR_SPMI_OWNER0_PA,   std::vector<uint8_t>(0x8000U, 0)};
-    MmioRegion own1{BALDUR_SPMI_OWNER1_PA,   std::vector<uint8_t>(0x8000U, 0)};
-    MmioRegion obs {BALDUR_SPMI_OBSRVR_PA,   std::vector<uint8_t>(0x400000U, 0)};
-    MmioRegion chn {BALDUR_SPMI_CHNLS_PA,    std::vector<uint8_t>(0x400000U, 0)};
-    MmioRegion smem{BALDUR_SMEM_PA,          std::vector<uint8_t>(BALDUR_SMEM_SIZE, 0)};
-    MmioRegion db  {BALDUR_CMD_DB_PA,        std::vector<uint8_t>(BALDUR_CMD_DB_SIZE, 0)};
-    MmioRegion rsc {BALDUR_APPS_RSC_DRV2_PA, std::vector<uint8_t>(BALDUR_APPS_RSC_DRV2_SIZE, 0)};
-    g_regions = {&core, &cmap, &own0, &own1, &obs, &chn, &smem, &db, &rsc};
+    MmioRegion core  {BALDUR_SPMI_CORE_PA,     std::vector<uint8_t>(0x3000U, 0)};
+    MmioRegion cmap  {BALDUR_SPMI_CHNL_MAP_PA, std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion own0  {BALDUR_SPMI_OWNER0_PA,   std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion own1  {BALDUR_SPMI_OWNER1_PA,   std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion obs   {BALDUR_SPMI_OBSRVR_PA,   std::vector<uint8_t>(0x400000U, 0)};
+    MmioRegion chn   {BALDUR_SPMI_CHNLS_PA,    std::vector<uint8_t>(0x400000U, 0)};
+    MmioRegion smem  {BALDUR_SMEM_PA,          std::vector<uint8_t>(BALDUR_SMEM_SIZE, 0)};
+    MmioRegion db    {BALDUR_CMD_DB_PA,        std::vector<uint8_t>(BALDUR_CMD_DB_SIZE, 0)};
+    MmioRegion rsc   {BALDUR_APPS_RSC_DRV2_PA, std::vector<uint8_t>(BALDUR_APPS_RSC_DRV2_SIZE, 0)};
+    MmioRegion flight{kFlightRecPa,            std::vector<uint8_t>(kFlightRecTotalSize, 0)};
+    g_regions = {&core, &cmap, &own0, &own1, &obs, &chn, &smem, &db, &rsc, &flight};
 
     test_spmi_v8_observer_and_bounds(core, cmap, own0, own1);
     test_smem_403_bounds_and_reset_reasons(smem);
     test_protected_vrm_rail_blocklist(db, rsc);
-    puts("check-baldur-pon: all SPMI v8 Observer, SMEM 403 PON & VRM blocklist tests passed");
+    test_tmr_flight_recorder_recovery(flight);
+    puts("check-baldur-pon: all SPMI v8 Observer, SMEM 403 PON, VRM blocklist & TMR Flight Recorder tests passed");
     return 0;
 }
 '''

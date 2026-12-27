@@ -1811,27 +1811,38 @@ int main(void) {
     assert(BALDUR_A840_GMU_RPMH_POWER_STATE == 0x1f7e9u);
     assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L == 0x1f840u);
     assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_H == 0x1f841u);
+    assert(BALDUR_A840_GMU_CGC_MODE_CNTL == 0x23b09u);
+    assert(BALDUR_A840_GMU_CGC_DELAY_CNTL == 0x23b0au);
+    assert(BALDUR_A840_GMU_CGC_HYST_CNTL == 0x23b0bu);
     assert(BALDUR_A840_GMU_AO_AHB_FENCE_CTRL == 0x23b10u);
-    assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 1852u);
-    assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x800u);
+    assert(BALDUR_A840_RBBM_CLOCK_CNTL_GLOBAL == 0x0009au);
+    assert(BALDUR_A840_RBBM_CGC_GLOBAL_LOAD_CMD == 0x0009bu);
+    assert(BALDUR_A840_RBBM_CGC_P2S_TRIG_CMD == 0x0009cu);
+    assert(BALDUR_A840_RBBM_CGC_P2S_STATUS == 0x0009fu);
+    assert(BALDUR_A840_GMU_OOB_PERF_SET_REQ == (1u << 28));
+    assert(BALDUR_A840_GMU_OOB_PERF_SET_ACK == (1u << 30));
+    assert(BALDUR_A840_GMU_OOB_PERF_SET_CLR == (1u << 29));
+    assert(BALDUR_A840_DYN_TRIPLET_COUNT == 110u);
+    assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 2392u);
+    assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x2000u);
 
-    uint8_t buf[2048];
+    uint8_t buf[4096];
     memset(buf, 0xCC, sizeof(buf));
     struct mock_gpu g = { 0xdeadbeefu, 0u, 0u };
     size_t written = 0;
 
     /* Reject undersized buffer cleanly */
-    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x7u, buf, 1851u, &written) == -1);
+    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x7u, buf, 2391u, &written) == -1);
 
     /* Pack with slice_mask=0x6 (first active slice = 1) */
     assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x6u, buf, sizeof(buf), &written) == 0);
     assert(written == BALDUR_A840_PWRUP_TOTAL_BYTES);
     assert(g.aperture == 0u);
-    assert(g.reads == 84u + 48u + 65u);
+    assert(g.reads == 84u + 48u + 110u);
 
     const uint32_t *w = (const uint32_t *)(const void *)buf;
     assert(w[0] == 0u && w[1] == 0u && w[2] == 0u);
-    assert(w[3] == (84u | (48u << 8) | (65u << 16)));
+    assert(w[3] == (84u | (48u << 8) | (110u << 16)));
     /* First IFPC entry (0x0440) and last CP_PROTECT_GLOBAL (0x088f) */
     assert(w[4] == 0x0440u && w[5] == (0xA0000000u ^ 0x0440u));
     assert(w[4 + 83 * 2] == 0x088fu && w[4 + 83 * 2 + 1] == (0xA0000000u ^ 0x088fu));
@@ -1842,6 +1853,13 @@ int main(void) {
     const uint32_t *dyn = pw + 48 * 2;
     assert(dyn[0] == (1u << 12) && dyn[1] == 0x8600u);
     assert(dyn[2] == (0xA0000000u ^ ((1u << 12) | (1u << 16)) ^ 0x8600u));
+    /* Verify CP_PROTECT_PIPE(0..15) are all included for PIPE_BR (1), PIPE_BV (2), PIPE_LPAC (3) */
+    unsigned prot_pipe_hits = 0;
+    for (unsigned t = 0; t < BALDUR_A840_DYN_TRIPLET_COUNT; ++t) {
+        const uint32_t reg = dyn[t * 3 + 1];
+        if (reg >= 0x08a0u && reg <= 0x08afu) ++prot_pipe_hits;
+    }
+    assert(prot_pipe_hits == 16u * 3u);
     /* Tail bytes untouched */
     assert(buf[BALDUR_A840_PWRUP_TOTAL_BYTES] == 0xCCu);
 
@@ -1853,7 +1871,7 @@ int main(void) {
     assert(baldur_a840_ifpc_should_pause(1u, 0u, false, false, 100u, 500u, true));   /* <150ms quiet stays paused */
     assert(!baldur_a840_ifpc_should_pause(1u, 0u, false, false, 150u, 500u, true));  /* >=150ms quiet resumes IFPC */
 
-    puts("PASS R172 A840 GMU IFPC offsets, 84/48/65 pwrup_reglist (1852 B), and load-gate policy");
+    puts("PASS R173 A840 GMU IFPC+HWCG offsets, OOB_PERFCOUNTER_SET, 84/48/110 pwrup_reglist (2392 B), and load-gate policy");
     return 0;
 }
 """

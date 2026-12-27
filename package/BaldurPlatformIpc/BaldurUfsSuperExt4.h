@@ -66,6 +66,9 @@ struct baldur_super_ctx {
 /* Allowlist check for strictly read-only vendor firmware basenames. */
 bool baldur_super_fw_name_allowed(const char *fw_name);
 
+/* Allowlist check for strictly read-only dsp_a/dsp_b partition relative paths. */
+bool baldur_dsp_fw_name_allowed(const char *rel_path);
+
 /*
  * Locate and read /firmware/<fw_name> from Android `super` -> vendor_<slot>.
  * If out_buf == NULL, queries the exact file size into *out_size and returns 0.
@@ -83,6 +86,23 @@ int baldur_super_ext4_read_vendor_fw(struct baldur_super_ctx *s,
                                      size_t out_cap,
                                      size_t *out_size,
                                      char *slot_used_out);
+
+/*
+ * Read an allowlisted relative path (e.g. "cdsp/fastrpc_shell_unsigned_3")
+ * directly from a raw GPT ext4 partition (such as UFS LUN 4 `dsp_a`/`dsp_b`).
+ * If out_buf == NULL, queries the exact file size into *out_size and returns 0.
+ * Never performs any write operation.
+ */
+int baldur_raw_ext4_read_file(struct baldur_super_ctx *s,
+                              baldur_super_block_read_fn read_fn,
+                              void *read_ctx,
+                              uint64_t part_first_lba,
+                              uint64_t part_blocks,
+                              const char *rel_path,
+                              uint8_t *out_buf,
+                              size_t out_cap,
+                              size_t *out_size,
+                              uint32_t *sb_magic_out);
 
 #ifdef __cplusplus
 }

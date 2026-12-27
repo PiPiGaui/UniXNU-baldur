@@ -1132,9 +1132,12 @@ static unsigned hostConnector(unsigned current, unsigned requested, const UsbTre
 	return requested;
 }
 
+extern "C" bool baldur_system_is_sleeping(void) __attribute__((weak_import));
+
 void walkHostTreePower(IOService *parent, unsigned depth, UsbTree *tree = nullptr)
 {
 	if (!parent || depth > 14U) return;
+	if (baldur_system_is_sleeping && baldur_system_is_sleeping()) return;
 	OSIterator *it = parent->getChildIterator(gIOServicePlane);
 	if (!it) return;
 	while (OSObject *o = it->getNextObject()) {

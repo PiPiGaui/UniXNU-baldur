@@ -34,9 +34,30 @@ bool baldur_super_fw_name_allowed(const char *fw_name)
 		"gen80200_zap.mbn",
 		"novatek_ts_fw.bin",
 		"aw882xx_acf.bin",
+		"dsp/cdsp/fastrpc_shell_unsigned_3",
+		"dsp/cdsp/fastrpc_shell_unsigned",
+		"dsp/fastrpc_shell_unsigned_3",
+		"dsp/cdsp/fastrpc_shell_3",
+		"lib/rfsa/adsp/fastrpc_shell_unsigned_3",
 	};
 	for (size_t i = 0; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
 		if (strcmp(fw_name, kAllowed[i]) == 0) return true;
+	}
+	return false;
+}
+
+bool baldur_dsp_fw_name_allowed(const char *rel_path)
+{
+	if (!rel_path || !rel_path[0]) return false;
+	static const char *const kDspAllowed[] = {
+		"cdsp/fastrpc_shell_unsigned_3",
+		"cdsp/fastrpc_shell_unsigned",
+		"fastrpc_shell_unsigned_3",
+		"cdsp/fastrpc_shell_3",
+		"adsp/fastrpc_shell_unsigned_3",
+	};
+	for (size_t i = 0; i < sizeof(kDspAllowed) / sizeof(kDspAllowed[0]); ++i) {
+		if (strcmp(rel_path, kDspAllowed[i]) == 0) return true;
 	}
 	return false;
 }
@@ -397,11 +418,38 @@ int baldur_super_ext4_read_vendor_fw(struct baldur_super_ctx *s,
 		rc = ext4_mount(s);
 		if (rc != BALDUR_SUPER_OK) continue;
 
-		uint32_t fw_dir_ino = 0U, file_ino = 0U;
-		rc = ext4_dir_lookup(s, 2U, "firmware", &fw_dir_ino);
-		if (rc != BALDUR_SUPER_OK) continue;
-		rc = ext4_dir_lookup(s, fw_dir_ino, fw_name, &file_ino);
-		if (rc != BALDUR_SUPER_OK) continue;
+		uint32_t file_ino = 0U;
+		if (strchr(fw_name, '/') == NULL) {
+			uint32_t fw_dir_ino = 0U;
+			rc = ext4_dir_lookup(s, 2U, "firmware", &fw_dir_ino);
+			if (rc != BALDUR_SUPER_OK) continue;
+			rc = ext4_dir_lookup(s, fw_dir_ino, fw_name, &file_ino);
+			if (rc != BALDUR_SUPER_OK) continue;
+		} else {
+			uint32_t cur_ino = 2U;
+			const char *p = fw_name;
+			rc = BALDUR_SUPER_OK;
+			while (*p) {
+				while (*p == '/') ++p;
+				if (!*p) break;
+				const char *slash = strchr(p, '/');
+				const size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+				if (clen == 0U || clen >= 64U) {
+					rc = BALDUR_SUPER_EINVAL;
+					break;
+				}
+				char comp[64];
+				memcpy(comp, p, clen);
+				comp[clen] = '\0';
+				uint32_t next_ino = 0U;
+				rc = ext4_dir_lookup(s, cur_ino, comp, &next_ino);
+				if (rc != BALDUR_SUPER_OK) break;
+				cur_ino = next_ino;
+				p = slash ? (slash + 1) : (p + clen);
+			}
+			if (rc != BALDUR_SUPER_OK || cur_ino == 2U) continue;
+			file_ino = cur_ino;
+		}
 
 		uint8_t finode[128];
 		rc = ext4_read_inode(s, file_ino, finode);
@@ -427,4 +475,90 @@ int baldur_super_ext4_read_vendor_fw(struct baldur_super_ctx *s,
 		return ext4_walk_extents(s, finode + 40U, 60U, 3U, file_extent_cb, &farg, &visited);
 	}
 	return rc;
+}
+
+int baldur_raw_ext4_read_file(struct baldur_super_ctx *s,
+                              baldur_super_block_read_fn read_fn,
+                              void *read_ctx,
+                              uint64_t part_first_lba,
+                              uint64_t part_blocks,
+                              const char *rel_path,
+                              uint8_t *out_buf,
+                              size_t out_cap,
+                              size_t *out_size,
+                              uint32_t *sb_magic_out)
+{
+	if (sb_magic_out) *sb_magic_out = 0U;
+	if (!s || !read_fn || !rel_path || !out_size || part_blocks < 4ULL) {
+		return BALDUR_SUPER_EINVAL;
+	}
+	*out_size = 0U;
+	if (!baldur_dsp_fw_name_allowed(rel_path)) {
+		return BALDUR_SUPER_EACCES;
+	}
+	if (part_blocks > (UINT64_MAX / BALDUR_SUPER_BLK_BYTES)) {
+		return BALDUR_SUPER_ERANGE;
+	}
+
+	memset(s, 0, sizeof(*s));
+	s->read_fn = read_fn;
+	s->read_ctx = read_ctx;
+	s->super_first_lba = part_first_lba;
+	s->super_blocks = part_blocks;
+	s->part_ext_count = 1U;
+	s->part_exts[0].logical_off = 0ULL;
+	s->part_exts[0].phys_off = 0ULL;
+	s->part_exts[0].length = part_blocks * (uint64_t)BALDUR_SUPER_BLK_BYTES;
+	s->part_bytes = s->part_exts[0].length;
+
+	if (sb_magic_out) {
+		uint8_t probe[64];
+		if (part_read_raw(s, 1024ULL, sizeof(probe), probe) == BALDUR_SUPER_OK) {
+			/* Pack low 16b ext4 magic (@+0x38) and high 16b of offset 1024 word0 (e.g. EROFS 0xE0F5E1E2) */
+			const uint32_t w0 = rd_le32(probe + 0U);
+			const uint16_t ext4m = rd_le16(probe + 0x38U);
+			*sb_magic_out = ((w0 & 0xFFFFU) << 16) | ext4m;
+		}
+	}
+
+	int rc = ext4_mount(s);
+	if (rc != BALDUR_SUPER_OK) return rc;
+
+	uint32_t cur_ino = 2U;
+	const char *p = rel_path;
+	while (*p) {
+		while (*p == '/') ++p;
+		if (!*p) break;
+		const char *slash = strchr(p, '/');
+		const size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+		if (clen == 0U || clen >= 64U) return BALDUR_SUPER_EINVAL;
+		char comp[64];
+		memcpy(comp, p, clen);
+		comp[clen] = '\0';
+		uint32_t next_ino = 0U;
+		rc = ext4_dir_lookup(s, cur_ino, comp, &next_ino);
+		if (rc != BALDUR_SUPER_OK) return rc;
+		cur_ino = next_ino;
+		p = slash ? (slash + 1) : (p + clen);
+	}
+	if (cur_ino == 2U) return BALDUR_SUPER_ENOENT;
+
+	uint8_t finode[128];
+	rc = ext4_read_inode(s, cur_ino, finode);
+	if (rc != BALDUR_SUPER_OK) return rc;
+	const uint32_t flags = rd_le32(finode + 32U);
+	if ((flags & 0x80000U) == 0U) return BALDUR_SUPER_ENOENT;
+	const uint64_t fsize = (uint64_t)rd_le32(finode + 4U) |
+	                       ((uint64_t)rd_le32(finode + 108U) << 32);
+	if (fsize == 0ULL || fsize > BALDUR_SUPER_MAX_FW_BYTES) {
+		return BALDUR_SUPER_EFBIG;
+	}
+	*out_size = (size_t)fsize;
+	if (!out_buf) return BALDUR_SUPER_OK;
+	if (out_cap < (size_t)fsize) return BALDUR_SUPER_ERANGE;
+
+	memset(out_buf, 0, (size_t)fsize);
+	struct file_copy_arg farg = { out_buf, (size_t)fsize };
+	uint32_t visited = 0U;
+	return ext4_walk_extents(s, finode + 40U, 60U, 3U, file_extent_cb, &farg, &visited);
 }

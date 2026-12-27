@@ -64,14 +64,15 @@ bool mapMmio(MapWin &w, uint64_t pa, uint64_t sz)
 
 inline uint32_t rd(uintptr_t b, uint32_t o)
 {
-	uint32_t v = *reinterpret_cast<volatile uint32_t *>(b + o);
+	uint32_t v;
+	__asm__ volatile("ldr %w0, [%1]" : "=&r"(v) : "r"(b + o) : "memory");
 	__asm__ volatile("dsb ld" ::: "memory");
 	return v;
 }
 
 inline void wr(uintptr_t b, uint32_t o, uint32_t v)
 {
-	*reinterpret_cast<volatile uint32_t *>(b + o) = v;
+	__asm__ volatile("str %w0, [%1]" :: "r"(v), "r"(b + o) : "memory");
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 

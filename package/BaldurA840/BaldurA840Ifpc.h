@@ -23,14 +23,46 @@
 #define BALDUR_A840_GMU_RPMH_POWER_STATE     0x1f7e9u
 #define BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L  0x1f840u
 #define BALDUR_A840_GMU_ALWAYS_ON_COUNTER_H  0x1f841u
+#define BALDUR_A840_GMU_CGC_MODE_CNTL        0x23b09u
+#define BALDUR_A840_GMU_CGC_DELAY_CNTL       0x23b0au
+#define BALDUR_A840_GMU_CGC_HYST_CNTL        0x23b0bu
 #define BALDUR_A840_GMU_AO_AHB_FENCE_CTRL    0x23b10u
 #define BALDUR_A840_GMU_AHB_FENCE_STATUS     0x23b13u
 #define BALDUR_A840_GMU_AHB_FENCE_STATUS_CLR 0x23b14u
 #define BALDUR_A840_GMU_RBBM_INT_UNMASKED    0x23b15u
 
+/* A8XX GMU IFPC collapse residency counter (XOCLK_4 via SELECT_XOCLK_1 = 0x4, a8xx_gpu.c:695). */
+#define BALDUR_A840_GMU_PWR_CTR_SEL_XOCLK_1  0x1fc41u
+#define BALDUR_A840_GMU_PWR_CTR_XOCLK_4_L    0x1fca8u
+#define BALDUR_A840_GMU_PWR_CTR_XOCLK_4_H    0x1fca9u
+
+/* SM8850P gx_clkctl_gx_gdsc (0x03D64000 + 0x4024 = 0x03D68024, gxclkctl-kaanapali.c + gdsc.c). */
+#define BALDUR_A840_GX_GDSC_PAGE_PA          0x03d68000u
+#define BALDUR_A840_GX_GDSCR_OFF             0x0024u
+#define BALDUR_A840_GX_CFG_GDSCR_OFF         0x0028u
+#define BALDUR_A840_GX_GDSC_INIT_MASK        0x00fff006u /* HW_CTRL|SW_OVR|EN_REST|EN_FEW|CLK_DIS */
+#define BALDUR_A840_GX_GDSC_INIT_VAL         0x0022f000u /* en_rest=2, en_few=2, clk_dis=0xf */
+#define BALDUR_A840_GX_GDSC_RETAIN_FF_EN     (1u << 11)
+#define BALDUR_A840_GX_GDSC_PWR_UP_COMPLETE  (1u << 16)
+
+/* A8XX RBBM Hardware Clock Gating (HWCG) dword offsets (a6xx.xml variants="A8XX-"). */
+#define BALDUR_A840_RBBM_CLOCK_CNTL_GLOBAL   0x0009au
+#define BALDUR_A840_RBBM_CGC_GLOBAL_LOAD_CMD 0x0009bu
+#define BALDUR_A840_RBBM_CGC_P2S_TRIG_CMD    0x0009cu
+#define BALDUR_A840_RBBM_CGC_P2S_STATUS      0x0009fu
+#define BALDUR_A840_RBBM_CGC_P2S_TXDONE      (1u << 0)
+#define BALDUR_A840_GMU_CGC_DELAY_VAL        0x00110111u
+#define BALDUR_A840_GMU_CGC_HYST_VAL         0x00055555u
+
+/* A8XX non-legacy OOB interrupt bitmasks (a6xx_gmu.c:372-390):
+ * - OOB_GPU_SET: boot hw_init & transient GX MMIO access only.
+ * - OOB_PERFCOUNTER_SET: runtime IFPC inhibit / allow (a6xx_gmu_ifpc_update). */
 #define BALDUR_A840_GMU_OOB_GPU_SET_REQ      (1u << 30)
 #define BALDUR_A840_GMU_OOB_GPU_SET_ACK      (1u << 31)
 #define BALDUR_A840_GMU_OOB_GPU_SET_CLR      (1u << 31)
+#define BALDUR_A840_GMU_OOB_PERF_SET_REQ     (1u << 28)
+#define BALDUR_A840_GMU_OOB_PERF_SET_ACK     (1u << 30)
+#define BALDUR_A840_GMU_OOB_PERF_SET_CLR     (1u << 29)
 #define BALDUR_A840_GMU_GX_OFF_MASK          0x3u
 
 #define BALDUR_A840_HFI_MSG_FEATURE_CTRL     11u
@@ -39,20 +71,20 @@
 
 #define BALDUR_A840_CP_APERTURE_CNTL_HOST    0x081cu
 
-/* pwrup_reglist counts & exact byte size (1852 B <= 2048 B scratch+0x800 slot). */
+/* pwrup_reglist counts & exact byte size (2392 B <= 8192 B dedicated pwrup BO). */
 #define BALDUR_A840_IFPC_GLOBAL_COUNT        20u
 #define BALDUR_A840_IFPC_PROTECT_COUNT       64u
 #define BALDUR_A840_IFPC_REG_COUNT           (BALDUR_A840_IFPC_GLOBAL_COUNT + BALDUR_A840_IFPC_PROTECT_COUNT) /* 84 */
 #define BALDUR_A840_PWRUP_FIXED_COUNT        28u
 #define BALDUR_A840_PWRUP_BICUBIC_COUNT      20u
 #define BALDUR_A840_PWRUP_REG_COUNT          (BALDUR_A840_PWRUP_FIXED_COUNT + BALDUR_A840_PWRUP_BICUBIC_COUNT) /* 48 */
-#define BALDUR_A840_DYN_ENTRY_COUNT          31u
-#define BALDUR_A840_DYN_TRIPLET_COUNT        65u
+#define BALDUR_A840_DYN_ENTRY_COUNT          46u
+#define BALDUR_A840_DYN_TRIPLET_COUNT        110u
 #define BALDUR_A840_PWRUP_HEADER_BYTES       16u
 #define BALDUR_A840_PWRUP_TOTAL_BYTES \
 	(BALDUR_A840_PWRUP_HEADER_BYTES + \
 	 (BALDUR_A840_IFPC_REG_COUNT + BALDUR_A840_PWRUP_REG_COUNT) * 8u + \
-	 BALDUR_A840_DYN_TRIPLET_COUNT * 12u) /* 16 + 1056 + 780 = 1852 B */
+	 BALDUR_A840_DYN_TRIPLET_COUNT * 12u) /* 16 + 1056 + 1320 = 2392 B */
 
 static const uint32_t baldur_a840_ifpc_globals[BALDUR_A840_IFPC_GLOBAL_COUNT] = {
 	0x0440u, /* RBBM_NC_MODE_CNTL */
@@ -134,6 +166,21 @@ static const struct baldur_a840_dyn_reg baldur_a840_dyn_regs[BALDUR_A840_DYN_ENT
 	{ 0x08b4u, 0xfeu }, /* CP_HW_FAULT_STATUS_MASK_PIPE */
 	{ 0x08b8u, 0xfeu }, /* CP_INTERRUPT_STATUS_MASK_PIPE */
 	{ 0x084eu, 0x0eu }, /* CP_PROTECT_CNTL_PIPE */
+	{ 0x08a0u, 0x0eu }, /* CP_PROTECT_PIPE(0) */
+	{ 0x08a1u, 0x0eu }, /* CP_PROTECT_PIPE(1) */
+	{ 0x08a2u, 0x0eu }, /* CP_PROTECT_PIPE(2) */
+	{ 0x08a3u, 0x0eu }, /* CP_PROTECT_PIPE(3) */
+	{ 0x08a4u, 0x0eu }, /* CP_PROTECT_PIPE(4) */
+	{ 0x08a5u, 0x0eu }, /* CP_PROTECT_PIPE(5) */
+	{ 0x08a6u, 0x0eu }, /* CP_PROTECT_PIPE(6) */
+	{ 0x08a7u, 0x0eu }, /* CP_PROTECT_PIPE(7) */
+	{ 0x08a8u, 0x0eu }, /* CP_PROTECT_PIPE(8) */
+	{ 0x08a9u, 0x0eu }, /* CP_PROTECT_PIPE(9) */
+	{ 0x08aau, 0x0eu }, /* CP_PROTECT_PIPE(10) */
+	{ 0x08abu, 0x0eu }, /* CP_PROTECT_PIPE(11) */
+	{ 0x08acu, 0x0eu }, /* CP_PROTECT_PIPE(12) */
+	{ 0x08adu, 0x0eu }, /* CP_PROTECT_PIPE(13) */
+	{ 0x08aeu, 0x0eu }, /* CP_PROTECT_PIPE(14) */
 	{ 0x08afu, 0x0eu }, /* CP_PROTECT_PIPE(15) */
 	{ 0x8e09u, 0x02u }, /* RB_GC_GMEM_PROTECT */
 	{ 0x8e0au, 0x02u }, /* RB_LPAC_GMEM_PROTECT */

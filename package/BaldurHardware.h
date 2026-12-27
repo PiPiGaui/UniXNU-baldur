@@ -321,4 +321,40 @@
 #define BALDUR_IRIS_IOVA_START           0x25800000U
 #define BALDUR_IRIS_IOVA_END             0xE0000000U
 
+/* =========================================================================
+ * 11. Compute DSP / NPU: SM8850P Hexagon HTP v81 (cdsp.mdt, PAS 18 & 37)
+ * ========================================================================= */
+#define BALDUR_IPCC_PA                   0x01106000ULL /* MPROC IPCC (SPI 246 / INTID 278) */
+#define BALDUR_IPCC_SPI                  246U
+#define BALDUR_IPCC_INTID                (32U + BALDUR_IPCC_SPI)
+#define BALDUR_TCSR_MUTEX3_PA            0x01F43000ULL /* SMEM HW mutex #3 */
+#define BALDUR_AOSS_QMP_PA               0x0C300000ULL /* AOSS QMP mailbox RAM (1 KiB) */
+#define BALDUR_AOSS_QMP_SIZE             0x00004000ULL
+
+#define BALDUR_CDSP_PA                   0x9B500000ULL /* cdsp_region (25.00 MiB, no-map) */
+#define BALDUR_CDSP_SIZE                 0x01900000ULL
+#define BALDUR_CDSP_DTB_PA               0x9CE00000ULL /* q6_cdsp_dtb_region (512 KiB, no-map) */
+#define BALDUR_CDSP_DTB_SIZE             0x00080000ULL
+#define BALDUR_CDSP_PAS_ID               18U
+#define BALDUR_CDSP_DTB_PAS_ID           37U
+#define BALDUR_CDSP_SMEM_PID             5U
+#define BALDUR_CDSP_SMP2P_IN_ITEM        94U  /* slave-kernel (CDSP -> APPS) */
+#define BALDUR_CDSP_SMP2P_OUT_ITEM       432U /* master-kernel (APPS -> CDSP) */
+#define BALDUR_CDSP_CRASH_SMEM_ITEM      601U /* global SMEM crash reason */
+#define BALDUR_CDSP_GLINK_DESC_ITEM      478U
+#define BALDUR_CDSP_GLINK_TX_ITEM        479U
+#define BALDUR_CDSP_GLINK_RX_ITEM        480U
+
+/* Apps-SMMU compute-cb@1 (reg=1, dma-coherent, qcom,dsp-iova-format=<1> SID<<56|iova) */
+#define BALDUR_CDSP_CB1_REG              1U
+#define BALDUR_CDSP_SID_POS              56U
+#define BALDUR_CDSP_CB1_SID0             0x19C1U
+#define BALDUR_CDSP_CB1_MASK0            0x0000U
+#define BALDUR_CDSP_CB1_SID1             0x1961U
+#define BALDUR_CDSP_CB1_MASK1            0x0000U
+#define BALDUR_CDSP_CB1_SID2             0x0C21U
+#define BALDUR_CDSP_CB1_MASK2            0x0000U
+#define BALDUR_CDSP_CB1_SID3             0x0C01U
+#define BALDUR_CDSP_CB1_MASK3            0x0040U
+
 #endif /* BALDUR_HARDWARE_H */

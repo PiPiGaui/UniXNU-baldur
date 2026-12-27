@@ -11,8 +11,6 @@
 #include "wuji_adsp_iface.h"
 #include "wuji_audio.h"
 
-extern "C" volatile uint32_t baldur_aoss_qmp_owner = 0U;
-
 extern "C" void
 baldur_audio_start(void)
 {

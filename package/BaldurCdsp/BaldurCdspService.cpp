@@ -1,0 +1,193 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * IOKit Service ("BaldurCdsp") & UserClient ("BaldurCdspUserClient") exposing
+ * zero-copy Hexagon HTP v81 FastRPC sessions to macOS userspace (libcdsprpc.dylib).
+ */
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+
+#include "BaldurCdsp.h"
+#include "BaldurCdspAbi.h"
+
+class BaldurCdsp : public IOService {
+	OSDeclareDefaultStructors(BaldurCdsp)
+public:
+	bool startCdsp() {
+		setProperty("IOUserClientClass", "BaldurCdspUserClient");
+		setProperty("BaldurCdspAbiVersion", static_cast<uint64_t>(BALDUR_CDSP_ABI_VERSION), 32U);
+		setProperty("BaldurCdspArch", "Hexagon-HTP-v81");
+		registerService();
+		return true;
+	}
+};
+OSDefineMetaClassAndStructors(BaldurCdsp, IOService)
+
+class BaldurCdspUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(BaldurCdspUserClient)
+	void *sess_ = nullptr;
+public:
+	bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
+		if (!IOUserClient::initWithTask(task, security, type, properties)) {
+			return false;
+		}
+		return true;
+	}
+
+	bool start(IOService *provider) override {
+		if (!OSDynamicCast(BaldurCdsp, provider) || !IOUserClient::start(provider)) {
+			return false;
+		}
+		sess_ = baldur_cdsp_session_open();
+		return sess_ != nullptr;
+	}
+
+	IOReturn clientClose() override {
+		if (sess_) {
+			baldur_cdsp_session_close(sess_);
+			sess_ = nullptr;
+		}
+		terminate();
+		return kIOReturnSuccess;
+	}
+
+	void free() override {
+		if (sess_) {
+			baldur_cdsp_session_close(sess_);
+			sess_ = nullptr;
+		}
+		IOUserClient::free();
+	}
+
+	/* Zero-copy mapping of an allocated CDSP SMMU DMA buffer into caller's task. */
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+		if (!sess_ || type == 0U || !options || !memory) {
+			return kIOReturnBadArgument;
+		}
+		auto *desc = static_cast<IOBufferMemoryDescriptor *>(
+		    baldur_cdsp_session_lookup_dma_desc(sess_, type));
+		if (!desc) {
+			return kIOReturnNotFound;
+		}
+		*options = kIOMapDefaultCache; /* compute-cb@1 is dma-coherent WBWA */
+		*memory  = desc;               /* caller consumes retained reference */
+		return kIOReturnSuccess;
+	}
+
+	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+	                        IOExternalMethodDispatch *, OSObject *, void *) override {
+		if (!sess_ || !args) return kIOReturnBadArgument;
+
+		switch (selector) {
+		case BALDUR_CDSP_SEL_GET_STATUS: {
+			if (!args->structureOutput ||
+			    args->structureOutputSize < sizeof(struct baldur_cdsp_status_out)) {
+				return kIOReturnBadArgument;
+			}
+			auto *out = static_cast<struct baldur_cdsp_status_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_get_status(out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+		}
+		case BALDUR_CDSP_SEL_INIT_ATTACH:
+		case BALDUR_CDSP_SEL_INIT_CREATE: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_attach_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_attach_out)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_attach_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_attach_out *>(args->structureOutput);
+			const int rc = (selector == BALDUR_CDSP_SEL_INIT_ATTACH)
+			    ? baldur_cdsp_session_attach(sess_, req, out)
+			    : baldur_cdsp_session_create_pd(sess_, req, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		case BALDUR_CDSP_SEL_ALLOC_DMA: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_alloc_dma_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_alloc_dma_out)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_alloc_dma_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_alloc_dma_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_alloc_dma(sess_, req->size, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnNoMemory;
+		}
+		case BALDUR_CDSP_SEL_FREE_DMA: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_free_dma_req)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_free_dma_req *>(args->structureInput);
+			const int rc = baldur_cdsp_session_free_dma(sess_, req->handle);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnNotFound;
+		}
+		case BALDUR_CDSP_SEL_INVOKE: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_invoke_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_invoke_out)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_invoke_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_invoke_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_invoke(sess_, req, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		case BALDUR_CDSP_SEL_GET_DSP_INFO: {
+			if (!args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_dsp_info_out)) {
+				return kIOReturnBadArgument;
+			}
+			auto *out = static_cast<struct baldur_cdsp_dsp_info_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_get_dsp_info(sess_, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		case BALDUR_CDSP_SEL_MEM_MAP:
+		case BALDUR_CDSP_SEL_MEM_UNMAP: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_mem_map_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_mem_map_out)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_mem_map_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_mem_map_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_mem_map(sess_, req,
+			    selector == BALDUR_CDSP_SEL_MEM_UNMAP, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		case BALDUR_CDSP_SEL_LISTENER_START: {
+			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_listener_req) ||
+			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_listener_out)) {
+				return kIOReturnBadArgument;
+			}
+			const auto *req = static_cast<const struct baldur_cdsp_listener_req *>(args->structureInput);
+			auto *out = static_cast<struct baldur_cdsp_listener_out *>(args->structureOutput);
+			const int rc = baldur_cdsp_session_listener_start(sess_, req, out);
+			args->structureOutputSize = sizeof(*out);
+			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+		}
+		default:
+			return kIOReturnUnsupported;
+		}
+	}
+};
+OSDefineMetaClassAndStructors(BaldurCdspUserClient, IOUserClient)
+
+extern "C" bool
+baldur_cdsp_service_publish(void)
+{
+	BaldurCdsp *svc = OSTypeAlloc(BaldurCdsp);
+	if (!svc || !svc->init() || !svc->attach(IOService::getPlatform())) {
+		if (svc) svc->release();
+		return false;
+	}
+	if (!svc->start(IOService::getPlatform()) || !svc->startCdsp()) {
+		svc->detach(IOService::getPlatform());
+		svc->release();
+		return false;
+	}
+	return true;
+}

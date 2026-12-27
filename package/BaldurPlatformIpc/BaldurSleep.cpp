@@ -31,6 +31,7 @@ extern "C" {
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[ARMCPU_SLEEP_DEEP_SLOTS] __attribute__((weak_import));
 extern volatile int32_t armcpu_sleep_last_cpu_off_rc __attribute__((weak_import));
+extern volatile int32_t armcpu_psci_osi_rc __attribute__((weak_import));
 int armcpu_sleep_register(const struct armcpu_sleep_board *board) __attribute__((weak_import));
 int armcpu_sleep_register_poll(int (*poll_wake)(void), uint32_t poll_ms) __attribute__((weak_import));
 int armcpu_sleep_wake_after_control(int set, uint32_t seconds) __attribute__((weak_import));
@@ -63,6 +64,7 @@ static SleepWakePollHw gWakeHw = { nullptr, nullptr, -1, nullptr, nullptr, 0U, 0
 static IONotifier     *gSleepNotifier = nullptr;
 static thread_call_t   gSleepRetryCall = nullptr;
 static uint32_t        gSleepStarted = 0U;
+static volatile uint32_t gSystemSleeping = 0U;
 static volatile uint32_t gWillSleepCount = 0U;
 static volatile uint32_t gDidWakeCount = 0U;
 static uint64_t        gCntFrqHz = 19200000ULL;
@@ -158,6 +160,7 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 		acknowledgeSleepWakeNotification(messageArgument);
 		return kIOReturnSuccess;
 	case kIOMessageSystemWillSleep:
+		__atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&gWillSleepCount, 1U, __ATOMIC_RELAXED);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(true);
@@ -165,6 +168,7 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 		acknowledgeSleepWakeNotification(messageArgument);
 		return kIOReturnSuccess;
 	case kIOMessageSystemHasPoweredOn:
+		__atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELAXED);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(false);
@@ -265,22 +269,23 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	if (&armcpu_sleep_last_cpu_off_rc != nullptr) {
 		offRc = armcpu_sleep_last_cpu_off_rc;
 	}
+	const int32_t osiRc = (&armcpu_psci_osi_rc != nullptr) ? armcpu_psci_osi_rc : -1000;
 	const uint64_t asleepMs = gCntFrqHz ? (st.asleep_ticks * 1000ULL) / gCntFrqHz : 0ULL;
 	const int wakeAfter = armcpu_sleep_wake_after_control ? armcpu_sleep_wake_after_control(0, 0U) : 0;
 	char buf[512];
 	int n = snprintf(buf, sizeof(buf),
 	    "enabled=%d notifier=%u will=%u woke=%u phase=%u entries=%u reason=%u last_intid=%u "
-	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d "
-	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u",
+	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d osi=%d "
+	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d tref=%u src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u",
 	    en, gSleepNotifier ? 1U : 0U,
 	    __atomic_load_n(&gWillSleepCount, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDidWakeCount, __ATOMIC_RELAXED),
 	    st.phase, st.entries, st.last_reason, st.last_intid,
 	    (unsigned long long)asleepMs, st.ticks, st.spurious, st.masked, st.unarmed,
-	    st.cpu_off_failures, offRc,
+	    st.cpu_off_failures, offRc, osiRc,
 	    deep[ArmcpuDeepState], deep[ArmcpuDeepAttempts], deep[ArmcpuDeepPowerdowns],
 	    deep[ArmcpuDeepInline], deep[ArmcpuDeepErrors], (int32_t)deep[ArmcpuDeepLastRc],
-	    deep[ArmcpuDeepLastSource],
+	    deep[ArmcpuDeepTickRefused], deep[ArmcpuDeepLastSource],
 	    wakeAfter, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U, gWakeHw.lastWakeSrc);
 	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
@@ -329,6 +334,12 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
     NULL, 0, sleep_psci_ctl, "IU", "PSCI CPU_SUSPEND power_state for boot core during platform-sleep=1 (0=WFI)");
 
 } /* namespace */
+
+extern "C" bool
+baldur_system_is_sleeping(void)
+{
+	return __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0U;
+}
 
 extern "C" void
 baldur_sleep_start(void)
