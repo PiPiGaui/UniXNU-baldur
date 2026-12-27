@@ -92,6 +92,9 @@ const char *baldur_mil_type_name(Type t)
 
 static Code lookup(const std::string &s)
 {
+    if (s == "tensor_buffer_to_tensor" || s == "tensor_to_tensor_buffer")
+        return Reshape;
+
     for (U i = 0; i <= Dequantize; ++i)
         if (s == names[i])
             return Code(i);
@@ -1294,6 +1297,7 @@ static BaldurHtpGraph planLayout(
 
         q.type = src[id].type;
         q.shape = src[id].shape;
+        q.strides = src[id].strides;
 
         if (constant)
             q.data = src[id].data;

@@ -298,6 +298,66 @@ static void testMalformed() {
     std::puts("PASS malformed MIL and weight truncation");
 }
 
+static void testCoreMLv10() {
+    const char* coreml10 = R"MIL(
+program(1.0)
+[buildInfo = dict<tensor<string, []>, tensor<string, []>>({{"coremlc-version", "3520.5.1"}})]
+{
+    func main<ios16>(tensor<fp16, [1, 4]> x) {
+        tensor<fp16, [4, 4]> W = const()[name = tensor<string, []>("W"), val = tensor<fp16, [4, 4]>(BLOBFILE(path = tensor<string, []>("@model_path/weights/weight.bin"), offset = tensor<uint64, []>(64)))];
+        tensor<fp16, [1, 4]> y = linear(weight = W, x = x)[name = tensor<string, []>("lin0")];
+    } -> (y);
+}
+)MIL";
+    Mil m;
+    std::string err;
+    assert(!parseMil(coreml10, {}, m, err, false));
+    assert(parseMil(coreml10, {}, m, err, true));
+    supported(m);
+    assert(m.nodes.size() == 2);
+    assert(m.nodes[0].op == "const");
+    assert(m.nodes[1].op == "linear");
+
+    const char* e5rtMil = R"MIL(
+program(1.3)
+[buildInfo = dict<string, string>({{"coremlc-version", "3520.5.1"}})]
+{
+    func main_ane<ios16>(tensor_buffer<fp16, shape=[1, 4], strides=[32, 1], interleave_factors=[1, 1]> x) {
+        tensor<fp16, [1, 4]> x0 = tensor_buffer_to_tensor<ios17>(input = x)[milId = uint64(0)];
+        tensor<fp16, [1, 4]> y0 = linear(bias = tensor<fp16, [4]>([0x1p+0, 0x1p+0, 0x1p+0, 0x1p+0]), weight = tensor<fp16, [4, 4]>(BLOBFILE(path = string("@model_path/weights1.bin"), offset = uint64(64))), x = x0)[milId = uint64(1), name = string("lin0")];
+        tensor_buffer<fp16, shape=[1, 4], strides=[32, 1], interleave_factors=[1, 1]> y = tensor_to_tensor_buffer<ios17>(input = y0, interleave_factors = tensor<uint8, [2]>([1, 1]), strides = tensor<int64, [2]>([32, 1]))[milId = uint64(2)];
+    } -> (y);
+}
+)MIL";
+    assert(parseMil(e5rtMil, {}, m, err, true));
+    supported(m);
+    std::vector<int64_t> milIds;
+    for (const auto& nd : m.nodes) {
+        if (nd.milId >= 0) milIds.push_back(nd.milId);
+    }
+    assert(milIds == (std::vector<int64_t>{0, 1, 2}));
+    assert(m.tensors[m.inputs[0]].strides == D({32, 1}));
+    assert(m.tensors[m.outputs[0]].strides == D({32, 1}));
+
+    Caps caps;
+    caps.abi = BHG_ABI;
+    caps.types[Linear] = 1U << F16;
+    caps.types[Reshape] = 1U << F16;
+    caps.types[Constant] = 1U << F16;
+    caps.ioTypes = 1U << F16;
+    caps.maxArgBytes = 1024U * 1024U;
+    caps.workspaceBytes = 1024U * 1024U;
+    caps.dma = true;
+    caps.hmxFp16 = true;
+    BaldurHtpGraph graph;
+    Report issues;
+    assert(baldur_mil_lower(m, caps, graph, issues));
+    assert(issues.empty());
+    assert(graph.tensors[graph.inputs[0]].strides == D({32, 1}));
+    assert(graph.tensors[graph.outputs[0]].strides == D({32, 1}));
+    std::puts("PASS CoreML program(1.0) + E5RT tensor_buffer/milId + allowMissingWeights + lowering");
+}
+
 int main() {
     testConv();
     testLinear();
@@ -305,6 +365,7 @@ int main() {
     testTuple();
     testFallback();
     testMalformed();
+    testCoreMLv10();
 
     std::puts("PASS BaldurMilParser");
     return 0;

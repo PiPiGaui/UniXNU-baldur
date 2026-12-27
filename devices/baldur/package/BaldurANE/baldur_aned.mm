@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
+#include <time.h>
 #include <unordered_map>
 #include <vector>
 
@@ -74,8 +75,47 @@ struct HtpBackend {
     uint64_t    skelHandle = 0;
     uint32_t    caps[8] = {};
     bool        live = false;
+    bool        probedOk = false;
+    double      lastUseSec = 0.0;
+    double      idleReleaseSec = 5.0;
+    struct DmaBuf {
+        void  *ptr = nullptr;
+        size_t cap = 0;
+    };
+    DmaBuf      dmaX, dmaW, dmaY;
 
-    bool init() {
+    static double nowSec() {
+        struct timespec ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+    }
+
+    void *ensureDma(DmaBuf &b, size_t need) {
+        if (!rpcAlloc || !rpcFree || need == 0 || need > 64U * 1024U * 1024U) return nullptr;
+        const size_t aligned = (need + 4095U) & ~size_t(4095U);
+        if (b.ptr && b.cap >= aligned) return b.ptr;
+        if (b.ptr) {
+            rpcFree(b.ptr);
+            b.ptr = nullptr;
+            b.cap = 0;
+        }
+        void *p = rpcAlloc(25, 0, static_cast<int>(aligned));
+        if (!p) return nullptr;
+        b.ptr = p;
+        b.cap = aligned;
+        return p;
+    }
+
+    void freeDma() {
+        if (rpcFree) {
+            if (dmaX.ptr) { rpcFree(dmaX.ptr); dmaX = {}; }
+            if (dmaW.ptr) { rpcFree(dmaW.ptr); dmaW = {}; }
+            if (dmaY.ptr) { rpcFree(dmaY.ptr); dmaY = {}; }
+        }
+    }
+
+    bool loadLibrary() {
+        if (dl) return true;
         dl = dlopen("/usr/local/lib/libcdsprpc.dylib", RTLD_NOW | RTLD_LOCAL);
         if (!dl) {
             fprintf(stderr, "baldur-aned: libcdsprpc.dylib not loaded (%s)\n", dlerror());
@@ -92,17 +132,31 @@ struct HtpBackend {
             fprintf(stderr, "baldur-aned: missing libcdsprpc symbols\n");
             return false;
         }
+        return true;
+    }
+
+    bool openSession(bool logReady = true) {
+        if (live) {
+            lastUseSec = nowSec();
+            return true;
+        }
+        if (!loadLibrary()) return false;
         RemoteUnsignedCfg cfg = { 3, 1 };
         int rc = sessCtrl(2U /* DSPRPC_CONTROL_UNSIGNED_MODULE */, &cfg, sizeof(cfg));
         if (rc != 0) {
-            fprintf(stderr, "baldur-aned: UNSIGNED_MODULE failed rc=0x%x\n", rc);
+            if (gVerbose) fprintf(stderr, "baldur-aned: UNSIGNED_MODULE failed rc=0x%x\n", rc);
             return false;
         }
         const char *uri =
             "file:///libbaldur_htp_skel.so?baldur_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         rc = open64(uri, &skelHandle);
         if (rc != 0 || skelHandle == 0) {
-            fprintf(stderr, "baldur-aned: HTP skel open failed rc=0x%x (will run fallback/probe mode)\n", rc);
+            if (rpcDeinit) rpcDeinit();
+            skelHandle = 0;
+            if (logReady || gVerbose) {
+                fprintf(stderr, "baldur-aned: HTP skel open busy/failed rc=0x%x (will retry/fallback)\n", rc);
+                fflush(stderr);
+            }
             return false;
         }
         RemoteArg a = {};
@@ -113,12 +167,55 @@ struct HtpBackend {
             fprintf(stderr, "baldur-aned: HTP get_caps failed rc=0x%x abi=%u arch=%u\n", rc, caps[0], caps[1]);
             close64(skelHandle);
             skelHandle = 0;
+            if (rpcDeinit) rpcDeinit();
             return false;
         }
         live = true;
-        fprintf(stderr, "baldur-aned: Hexagon HTP v%u LIVE (HVX=%uB workers=%u max_ops=%u)\n",
-                caps[1], caps[2], caps[3], caps[7]);
+        probedOk = true;
+        lastUseSec = nowSec();
+        if (logReady || gVerbose) {
+            fprintf(stderr, "baldur-aned: Hexagon HTP v%u LIVE (HVX=%uB workers=%u max_ops=%u)\n",
+                    caps[1], caps[2], caps[3], caps[7]);
+            fflush(stderr);
+        }
         return true;
+    }
+
+    void releaseSession() {
+        if (!live && !skelHandle) return;
+        freeDma();
+        if (live && close64 && skelHandle) {
+            close64(skelHandle);
+        }
+        skelHandle = 0;
+        live = false;
+        if (rpcDeinit) rpcDeinit();
+        if (gVerbose) {
+            fprintf(stderr, "baldur-aned: released idle CDSP/HTP session (available for direct libcdsprpc)\n");
+            fflush(stderr);
+        }
+    }
+
+    bool init() {
+        const bool ok = openSession(true);
+        if (ok && idleReleaseSec > 0.0) {
+            releaseSession();
+        }
+        return ok;
+    }
+
+    bool ensureLive() {
+        if (live) {
+            lastUseSec = nowSec();
+            return true;
+        }
+        return openSession(false);
+    }
+
+    void maybeReleaseIdle() {
+        if (live && idleReleaseSec > 0.0 && (nowSec() - lastUseSec) >= idleReleaseSec) {
+            releaseSession();
+        }
     }
 
     int execOps(const std::vector<Op> &ops,
@@ -126,25 +223,52 @@ struct HtpBackend {
                 const uint8_t *w, size_t nw,
                 uint8_t *y, size_t ny) {
         if (!live || ops.empty()) return -1;
+        /* Use zero-copy rpcmem SMMU DMA buffers whenever any arg exceeds the 64 KiB
+         * inline FastRPC limit (or when rpcmem_alloc is available for large tensors). */
+        const bool needDmaX = (nx > 65536U);
+        const bool needDmaW = (nw > 65536U);
+        const bool needDmaY = (ny > 65536U);
+        void *px = const_cast<uint8_t *>(x);
+        void *pw = const_cast<uint8_t *>(w);
+        void *py = y;
+        if (needDmaX) {
+            px = ensureDma(dmaX, nx);
+            if (!px) return -2;
+            memcpy(px, x, nx);
+        }
+        if (needDmaW) {
+            pw = ensureDma(dmaW, nw);
+            if (!pw) return -2;
+            memcpy(pw, w, nw);
+        }
+        if (needDmaY) {
+            py = ensureDma(dmaY, ny);
+            if (!py) return -2;
+        }
+        static uint8_t dummyW[128] = {};
+        if (!pw || nw == 0) {
+            pw = dummyW;
+            nw = sizeof(dummyW);
+        }
         RemoteArg a[4] = {};
         a[0].buf.pv = const_cast<Op *>(ops.data());
         a[0].buf.nLen = ops.size() * sizeof(Op);
-        a[1].buf.pv = const_cast<uint8_t *>(x);
+        a[1].buf.pv = px;
         a[1].buf.nLen = nx;
-        a[2].buf.pv = const_cast<uint8_t *>(w);
+        a[2].buf.pv = pw;
         a[2].buf.nLen = nw;
-        a[3].buf.pv = y;
+        a[3].buf.pv = py;
         a[3].buf.nLen = ny;
-        return invoke64(skelHandle, 0x03030100U, a);
+        const int rc = invoke64(skelHandle, 0x03030100U, a);
+        if (rc == 0) {
+            lastUseSec = nowSec();
+            if (needDmaY) memcpy(y, py, ny);
+        }
+        return rc;
     }
 
     void shutdown() {
-        if (live && close64 && skelHandle) {
-            close64(skelHandle);
-            skelHandle = 0;
-        }
-        live = false;
-        if (rpcDeinit) rpcDeinit();
+        releaseSession();
         if (dl) {
             dlclose(dl);
             dl = nullptr;
@@ -405,6 +529,30 @@ bool executeCompiledModel(const CompiledModel &model,
         for (int32_t d : t.shape) n *= (d > 0 ? static_cast<size_t>(d) : 1U);
         return n;
     };
+    auto stridedSpan = [&](const baldur::Tensor &t) -> size_t {
+        const size_t n = elemCount(t);
+        if (t.strides.size() != t.shape.size() || t.shape.empty()) return n;
+        size_t maxIdx = 0;
+        for (size_t d = 0; d < t.shape.size(); ++d) {
+            if (t.shape[d] > 1 && t.strides[d] > 0) {
+                maxIdx += static_cast<size_t>(t.shape[d] - 1) * static_cast<size_t>(t.strides[d]);
+            }
+        }
+        return (maxIdx + 1 > n) ? (maxIdx + 1) : n;
+    };
+    auto stridedOffset = [](size_t flat, const baldur::D &shape, const baldur::D &strides) -> size_t {
+        if (strides.size() != shape.size() || shape.empty()) return flat;
+        size_t off = 0;
+        size_t rem = flat;
+        for (size_t d = shape.size(); d-- > 0;) {
+            const size_t dim = shape[d] > 0 ? static_cast<size_t>(shape[d]) : 1U;
+            const size_t idx = rem % dim;
+            rem /= dim;
+            const size_t st = strides[d] > 0 ? static_cast<size_t>(strides[d]) : 1U;
+            off += idx * st;
+        }
+        return off;
+    };
 
     for (size_t tid = 0; tid < g.tensors.size(); ++tid) {
         const auto &t = g.tensors[tid];
@@ -424,21 +572,28 @@ bool executeCompiledModel(const CompiledModel &model,
         const uint32_t tid = g.inputs[i];
         const auto &t = g.tensors[tid];
         const size_t n = elemCount(t);
+        const size_t span = stridedSpan(t);
         const size_t eb = baldur::baldur_mil_element_bytes(t.type);
         std::vector<uint8_t> raw;
-        if (!readIOSurfaceBytes(inSurfaces[i], n * eb, raw) || raw.size() < n * eb) {
+        if (!readIOSurfaceBytes(inSurfaces[i], span * eb, raw) || raw.size() < span * eb) {
             return false;
         }
         vals[tid].resize(n, 0.0f);
         if (t.type == baldur::F16) {
             const auto *p = reinterpret_cast<const uint16_t *>(raw.data());
-            for (size_t k = 0; k < n; ++k) vals[tid][k] = fp16ToFp32(p[k]);
+            for (size_t k = 0; k < n; ++k) {
+                vals[tid][k] = fp16ToFp32(p[stridedOffset(k, t.shape, t.strides)]);
+            }
         } else if (t.type == baldur::F32) {
-            memcpy(vals[tid].data(), raw.data(), n * 4);
+            const auto *p = reinterpret_cast<const float *>(raw.data());
+            for (size_t k = 0; k < n; ++k) {
+                vals[tid][k] = p[stridedOffset(k, t.shape, t.strides)];
+            }
         }
     }
 
-    /* Execute lowered BHG1 steps, dispatching Linear/Matmul on Hexagon HTP v81 HVX when live */
+    /* Execute lowered BHG1 steps, dispatching Linear/Matmul/Activations/Eltwise on Hexagon HTP v81 */
+    (void)gState.htp.ensureLive();
     bool ranOnHtp = false;
     for (const auto &st : g.steps) {
         if (st.y.empty()) continue;
@@ -509,24 +664,76 @@ bool executeCompiledModel(const CompiledModel &model,
                     }
                 }
             }
-        } else if (st.code == baldur::Relu && !st.x.empty()) {
+        } else if ((st.code == baldur::Relu || st.code == baldur::Silu || st.code == baldur::Gelu) && !st.x.empty()) {
             const auto &xv = vals[st.x[0]];
-            for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i] > 0.0f ? xv[i] : 0.0f;
+            bool stepOnHtp = false;
+            if (gState.htp.live && yn >= 64 && xv.size() >= yn) {
+                const size_t k = (yn <= 8192) ? yn : 256U;
+                if (yn % k == 0 && yn / k <= 65536) {
+                    const size_t m = yn / k;
+                    std::vector<uint8_t> xb(((yn * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> yb(((yn * 2 + 127) & ~127U), 0);
+                    auto *xp = reinterpret_cast<uint16_t *>(xb.data());
+                    for (size_t i = 0; i < yn; ++i) xp[i] = fp32ToFp16(xv[i]);
+                    Op op = {};
+                    op.op = (st.code == baldur::Relu) ? ::RELU
+                          : (st.code == baldur::Silu) ? ::SILU : ::GELU;
+                    op.m = static_cast<uint32_t>(m);
+                    op.n = 1U;
+                    op.k = static_cast<uint32_t>(k);
+                    if (gState.htp.execOps({ op }, xb.data(), xb.size(), nullptr, 0, yb.data(), yb.size()) == 0) {
+                        const auto *yp = reinterpret_cast<const uint16_t *>(yb.data());
+                        for (size_t i = 0; i < yn; ++i) vals[yid][i] = fp16ToFp32(yp[i]);
+                        stepOnHtp = true;
+                        ranOnHtp = true;
+                    }
+                }
+            }
+            if (!stepOnHtp) {
+                if (st.code == baldur::Relu) {
+                    for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i] > 0.0f ? xv[i] : 0.0f;
+                } else if (st.code == baldur::Silu) {
+                    for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i] / (1.0f + expf(-xv[i]));
+                } else {
+                    for (size_t i = 0; i < yn && i < xv.size(); ++i)
+                        vals[yid][i] = 0.5f * xv[i] * (1.0f + erff(xv[i] * 0.70710678f));
+                }
+            }
         } else if (st.code == baldur::Sigmoid && !st.x.empty()) {
             const auto &xv = vals[st.x[0]];
             for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = 1.0f / (1.0f + expf(-xv[i]));
-        } else if (st.code == baldur::Silu && !st.x.empty()) {
-            const auto &xv = vals[st.x[0]];
-            for (size_t i = 0; i < yn && i < xv.size(); ++i) vals[yid][i] = xv[i] / (1.0f + expf(-xv[i]));
-        } else if (st.code == baldur::Gelu && !st.x.empty()) {
-            const auto &xv = vals[st.x[0]];
-            for (size_t i = 0; i < yn && i < xv.size(); ++i) {
-                vals[yid][i] = 0.5f * xv[i] * (1.0f + erff(xv[i] * 0.70710678f));
-            }
         } else if ((st.code == baldur::Add || st.code == baldur::Sub || st.code == baldur::Mul) && st.x.size() >= 2) {
             const auto &a = vals[st.x[0]];
             const auto &b = vals[st.x[1]];
-            if (!a.empty() && !b.empty()) {
+            bool stepOnHtp = false;
+            if (gState.htp.live && (st.code == baldur::Add || st.code == baldur::Mul) &&
+                yn >= 64 && a.size() == yn && b.size() == yn) {
+                const size_t k = (yn <= 8192) ? yn : 256U;
+                if (yn % k == 0 && yn / k <= 65536) {
+                    const size_t m = yn / k;
+                    std::vector<uint8_t> xb(((yn * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> wb(((yn * 2 + 127) & ~127U), 0);
+                    std::vector<uint8_t> yb(((yn * 2 + 127) & ~127U), 0);
+                    auto *xp = reinterpret_cast<uint16_t *>(xb.data());
+                    auto *wp = reinterpret_cast<uint16_t *>(wb.data());
+                    for (size_t i = 0; i < yn; ++i) {
+                        xp[i] = fp32ToFp16(a[i]);
+                        wp[i] = fp32ToFp16(b[i]);
+                    }
+                    Op op = {};
+                    op.op = (st.code == baldur::Add) ? ::ADD : ::MUL;
+                    op.m = static_cast<uint32_t>(m);
+                    op.n = 1U;
+                    op.k = static_cast<uint32_t>(k);
+                    if (gState.htp.execOps({ op }, xb.data(), xb.size(), wb.data(), wb.size(), yb.data(), yb.size()) == 0) {
+                        const auto *yp = reinterpret_cast<const uint16_t *>(yb.data());
+                        for (size_t i = 0; i < yn; ++i) vals[yid][i] = fp16ToFp32(yp[i]);
+                        stepOnHtp = true;
+                        ranOnHtp = true;
+                    }
+                }
+            }
+            if (!stepOnHtp && !a.empty() && !b.empty()) {
                 for (size_t i = 0; i < yn; ++i) {
                     const float av = a[i % a.size()];
                     const float bv = b[i % b.size()];
@@ -543,17 +750,24 @@ bool executeCompiledModel(const CompiledModel &model,
     }
     if (outRanOnHtp) *outRanOnHtp = ranOnHtp;
 
-    /* Write outputs back to IOSurfaces */
+    /* Write outputs back to IOSurfaces (respecting E5RT tensor_buffer strides when set) */
     for (size_t i = 0; i < g.outputs.size(); ++i) {
         const uint32_t tid = g.outputs[i];
         const auto &t = g.tensors[tid];
         const size_t n = elemCount(t);
+        const size_t span = stridedSpan(t);
         if (t.type == baldur::F16) {
-            std::vector<uint16_t> out16(n, 0);
-            for (size_t k = 0; k < n && k < vals[tid].size(); ++k) out16[k] = fp32ToFp16(vals[tid][k]);
+            std::vector<uint16_t> out16(span, 0);
+            for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
+                out16[stridedOffset(k, t.shape, t.strides)] = fp32ToFp16(vals[tid][k]);
+            }
             if (!writeIOSurfaceBytes(outSurfaces[i], out16.data(), out16.size() * 2)) return false;
         } else {
-            if (!writeIOSurfaceBytes(outSurfaces[i], vals[tid].data(), n * 4)) return false;
+            std::vector<float> out32(span, 0.0f);
+            for (size_t k = 0; k < n && k < vals[tid].size(); ++k) {
+                out32[stridedOffset(k, t.shape, t.strides)] = vals[tid][k];
+            }
+            if (!writeIOSurfaceBytes(outSurfaces[i], out32.data(), out32.size() * 4)) return false;
         }
     }
     return true;
@@ -594,6 +808,139 @@ NSDictionary *makeOkDict(uint64_t ph, uint64_t ih, uint64_t state, uint64_t attr
         d[@"modelCacheURLIdentifier"] = cacheId;
     }
     return d;
+}
+
+NSDictionary *makeLiveTensorDesc(const baldur::Tensor &t, NSString *symName) {
+    const uint64_t eb = baldur::baldur_mil_element_bytes(t.type) ?: 2ULL;
+    NSString *typeStr = @"Float16";
+    if (t.type == baldur::F32) typeStr = @"Float32";
+    else if (t.type == baldur::I8) typeStr = @"Int8";
+    else if (t.type == baldur::U8) typeStr = @"UInt8";
+
+    uint64_t batches = 1, channels = 1, depth = 1, height = 1, width = 1;
+    const size_t r = t.shape.size();
+    if (r == 1) {
+        width = static_cast<uint64_t>(t.shape[0]);
+    } else if (r == 2) {
+        height = static_cast<uint64_t>(t.shape[0]);
+        width  = static_cast<uint64_t>(t.shape[1]);
+    } else if (r == 3) {
+        channels = static_cast<uint64_t>(t.shape[0]);
+        height   = static_cast<uint64_t>(t.shape[1]);
+        width    = static_cast<uint64_t>(t.shape[2]);
+    } else if (r >= 4) {
+        batches  = static_cast<uint64_t>(t.shape[0]);
+        channels = static_cast<uint64_t>(t.shape[1]);
+        height   = static_cast<uint64_t>(t.shape[r - 2]);
+        width    = static_cast<uint64_t>(t.shape[r - 1]);
+        for (size_t d = 2; d + 2 < r; ++d) depth *= static_cast<uint64_t>(t.shape[d]);
+    }
+
+    uint64_t rowStride = width * eb;
+    if (t.strides.size() == r && r >= 2 && t.strides[r - 2] > 0) {
+        rowStride = static_cast<uint64_t>(t.strides[r - 2]) * eb;
+    }
+    const uint64_t planeStride = height * rowStride;
+    const uint64_t depthStride = planeStride;
+    const uint64_t batchStride = channels * depth * planeStride;
+
+    return @{
+        @"BatchStride": @(batchStride),
+        @"Batches": @(batches),
+        @"Channels": @(channels),
+        @"Depth": @(depth),
+        @"DepthStride": @(depthStride),
+        @"Height": @(height),
+        @"Interleave": @(1),
+        @"Name": symName,
+        @"PlaneCount": @(1),
+        @"PlaneStride": @(planeStride),
+        @"RowStride": @(rowStride),
+        @"Symbol": symName,
+        @"Type": typeStr,
+        @"Width": @(width),
+    };
+}
+
+uint64_t writeCompiledModelAttributes(const CompiledModel &cm, uint32_t attrSid, uint64_t fallbackLen) {
+    if (!attrSid) return fallbackLen;
+
+    NSString *procName = cm.mil.funcName.empty()
+        ? @"main"
+        : ([NSString stringWithUTF8String:cm.mil.funcName.c_str()] ?: @"main");
+
+    NSMutableArray *inSyms = [NSMutableArray array];
+    NSMutableArray *inIdx  = [NSMutableArray array];
+    NSMutableArray *inAlign = [NSMutableArray array];
+    NSMutableArray *liveIn = [NSMutableArray array];
+    for (size_t i = 0; i < cm.graph.inputs.size(); ++i) {
+        NSString *sym = (i < cm.mil.inputNames.size() && !cm.mil.inputNames[i].empty())
+            ? ([NSString stringWithUTF8String:cm.mil.inputNames[i].c_str()] ?: [NSString stringWithFormat:@"in%zu", i])
+            : [NSString stringWithFormat:@"in%zu", i];
+        [inSyms addObject:sym];
+        [inIdx addObject:@(i)];
+        [inAlign addObject:@(0)];
+        [liveIn addObject:makeLiveTensorDesc(cm.graph.tensors[cm.graph.inputs[i]], sym)];
+    }
+
+    NSMutableArray *outSyms = [NSMutableArray array];
+    NSMutableArray *outIdx  = [NSMutableArray array];
+    NSMutableArray *outAlign = [NSMutableArray array];
+    NSMutableArray *liveOut = [NSMutableArray array];
+    for (size_t i = 0; i < cm.graph.outputs.size(); ++i) {
+        NSString *raw = (i < cm.mil.outputNames.size() && !cm.mil.outputNames[i].empty())
+            ? ([NSString stringWithUTF8String:cm.mil.outputNames[i].c_str()] ?: [NSString stringWithFormat:@"out%zu", i])
+            : [NSString stringWithFormat:@"out%zu", i];
+        NSString *sym = [raw hasSuffix:@"@output"] ? raw : [raw stringByAppendingString:@"@output"];
+        [outSyms addObject:sym];
+        [outIdx addObject:@(i)];
+        [outAlign addObject:@(0)];
+        [liveOut addObject:makeLiveTensorDesc(cm.graph.tensors[cm.graph.outputs[i]], sym)];
+    }
+
+    NSDictionary *attrs = @{
+        @"ANEFModelDescription": @{
+            @"ANEFModelInput16KAlignmentArray": inAlign,
+            @"ANEFModelOutput16KAlignmentArray": outAlign,
+            @"ANEFModelProcedures": @[
+                @{
+                    @"ANEFModelInputSymbolIndexArray": inIdx,
+                    @"ANEFModelOutputSymbolIndexArray": outIdx,
+                    @"ANEFModelProcedureID": @(0),
+                }
+            ],
+            @"kANEFModelInputSymbolsArrayKey": inSyms,
+            @"kANEFModelOutputSymbolsArrayKey": outSyms,
+            @"kANEFModelProcedureNameToIDMapKey": @{
+                procName: @(0),
+            },
+        },
+        @"NetworkStatusList": @[
+            @{
+                @"LiveInputList": liveIn,
+                @"LiveOutputList": liveOut,
+                @"Name": procName,
+            }
+        ],
+    };
+
+    NSError *jerr = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:attrs options:0 error:&jerr];
+    if (!json || json.length == 0) return fallbackLen;
+    if (writeIOSurfaceBytes(attrSid, json.bytes, json.length)) {
+        if (gVerbose) {
+            fprintf(stderr, "baldur-aned:   wrote modelAttributes JSON (%lu B) to ioSID=%u (proc=%s)\n",
+                    static_cast<unsigned long>(json.length), attrSid, procName.UTF8String);
+            fflush(stderr);
+        }
+        return static_cast<uint64_t>(json.length);
+    }
+    if (gVerbose) {
+        fprintf(stderr, "baldur-aned:   WARN failed to write modelAttributes JSON (%lu B) to ioSID=%u\n",
+                static_cast<unsigned long>(json.length), attrSid);
+        fflush(stderr);
+    }
+    return fallbackLen;
 }
 
 NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
@@ -654,7 +1001,9 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
                 memcpy(&sent, raw.data() + 64, 4);
                 isWeightSentinel = (sent == 0xDEADBEEFU || sent == 0xF00DFACEU);
             }
-            const bool isWeightName = cs && (strstr(cs, "weight.bin") != nullptr || strcmp(cs, "data") == 0);
+            const bool isWeightName = cs && (strstr(cs, "weight") != nullptr ||
+                                             strstr(cs, ".bin") != nullptr ||
+                                             strcmp(cs, "data") == 0);
             if (isMilBody || (isMilName && !isWeightSentinel)) {
                 milText.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
             } else if (isWeightSentinel || isWeightName) {
@@ -667,6 +1016,8 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
     const std::string uuidStr = uuidObj ? std::string(uuidObj.UTF8String) : std::string();
     NSNumber *inAttrLenObj = [req[@"modelAttributeLength"] isKindOfClass:NSNumber.class] ? req[@"modelAttributeLength"] : nil;
     const uint64_t inAttrLen = inAttrLenObj ? inAttrLenObj.unsignedLongLongValue : 0ULL;
+    NSNumber *attrSidObj = [req[@"ioSIDModelAttributes"] isKindOfClass:NSNumber.class] ? req[@"ioSIDModelAttributes"] : nil;
+    const uint32_t attrSid = attrSidObj ? attrSidObj.unsignedIntValue : 0U;
 
     /* Case 1: Evaluation request (has inputArrayCount & outputArrayCount) */
     NSNumber *inCntObj  = req[@"inputArrayCount"];
@@ -708,10 +1059,9 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         return makeErrorDict(3);
     }
 
-    /* Case 2: Unload request (cmd == 3 with programHandle and no model files) */
+    /* Case 2: Unload execution instance (cmd == 3). Keep compiled graph cached
+     * for E5RT cmd=5/cmd=2 cache hits until explicit purge (cmd == 6) or cap eviction. */
     if (cmd == 3 && progObj && numFiles == 0U) {
-        std::lock_guard<std::mutex> lk(gState.mu);
-        gState.models.erase(progObj.unsignedLongLongValue);
         return makeOkDict(0ULL, 0ULL, 0ULL, inAttrLen, uuidObj);
     }
 
@@ -763,29 +1113,65 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         const size_t nSteps = cm.graph.steps.size();
         const size_t nIn    = cm.graph.inputs.size();
         const size_t nOut   = cm.graph.outputs.size();
+        const uint64_t outAttrLen = writeCompiledModelAttributes(cm, attrSid, inAttrLen);
+        if (gState.models.size() >= 64U && gState.models.find(ph) == gState.models.end()) {
+            uint64_t oldestPh = UINT64_MAX;
+            for (const auto &kv : gState.models) {
+                if (kv.first < oldestPh) oldestPh = kv.first;
+            }
+            if (oldestPh != UINT64_MAX) {
+                gState.models.erase(oldestPh);
+                for (auto bit = gState.byHash.begin(); bit != gState.byHash.end();) {
+                    if (bit->second == oldestPh) bit = gState.byHash.erase(bit);
+                    else ++bit;
+                }
+            }
+        }
         gState.models[ph] = std::move(cm);
         if (!uuidStr.empty()) gState.byHash[uuidStr] = ph;
         gState.compiledOk++;
         fprintf(stderr, "baldur-aned: COMPILED/LOADED MIL OK! cmd=%lld handle=0x%llx steps=%zu in=%zu out=%zu htp=%d\n",
                 cmd, static_cast<unsigned long long>(ph), nSteps, nIn, nOut,
-                gState.htp.live ? 1 : 0);
+                (gState.htp.live || gState.htp.probedOk) ? 1 : 0);
         fflush(stderr);
         const uint64_t st = (cmd == 1) ? 2ULL : 3ULL;
-        return makeOkDict(ph, ph | 0x80000000ULL, st, inAttrLen, uuidObj);
+        return makeOkDict(ph, ph | 0x80000000ULL, st, outAttrLen, uuidObj);
     }
 
-    /* Case 6: Load by existing UUID or modelCacheURLIdentifier when files weren't re-sent */
+    /* Case 6: Purge compiled model (cmd == 6) */
     NSString *cacheIdObj = [req[@"modelCacheURLIdentifier"] isKindOfClass:NSString.class] ? req[@"modelCacheURLIdentifier"] : nil;
-    const std::string lookupKey = !uuidStr.empty() ? uuidStr : (cacheIdObj ? std::string(cacheIdObj.UTF8String) : std::string());
-    if (!lookupKey.empty()) {
+    const std::string cacheIdStr = cacheIdObj ? std::string(cacheIdObj.UTF8String) : std::string();
+    if (cmd == 6) {
         std::lock_guard<std::mutex> lk(gState.mu);
-        auto hit = gState.byHash.find(lookupKey);
+        if (!cacheIdStr.empty()) {
+            auto hit = gState.byHash.find(cacheIdStr);
+            if (hit != gState.byHash.end()) {
+                gState.models.erase(hit->second);
+                gState.byHash.erase(hit);
+            }
+        }
+        return makeOkDict(0ULL, 0ULL, 0ULL, inAttrLen, cacheIdObj ? cacheIdObj : uuidObj);
+    }
+
+    /* Case 7: Load by modelCacheURLIdentifier (cmd=2 from CoreML E5RT) or uuid */
+    if (!cacheIdStr.empty() || !uuidStr.empty()) {
+        std::lock_guard<std::mutex> lk(gState.mu);
+        auto hit = !cacheIdStr.empty() ? gState.byHash.find(cacheIdStr) : gState.byHash.end();
+        if (hit == gState.byHash.end() && !uuidStr.empty()) {
+            hit = gState.byHash.find(uuidStr);
+        }
         if (hit != gState.byHash.end()) {
             const uint64_t ph = hit->second;
-            fprintf(stderr, "baldur-aned: LOADED CACHED MODEL OK! cmd=%lld handle=0x%llx key=%s\n",
-                    cmd, static_cast<unsigned long long>(ph), lookupKey.c_str());
-            fflush(stderr);
-            return makeOkDict(ph, ph | 0x80000000ULL, 3ULL, inAttrLen, cacheIdObj ? cacheIdObj : uuidObj);
+            auto mit = gState.models.find(ph);
+            if (mit != gState.models.end()) {
+                if (!uuidStr.empty()) gState.byHash[uuidStr] = ph;
+                const uint64_t outAttrLen = writeCompiledModelAttributes(mit->second, attrSid, inAttrLen);
+                fprintf(stderr, "baldur-aned: LOADED CACHED MODEL OK! cmd=%lld handle=0x%llx key=%s\n",
+                        cmd, static_cast<unsigned long long>(ph), hit->first.c_str());
+                fflush(stderr);
+                return makeOkDict(ph, ph | 0x80000000ULL, 3ULL, outAttrLen, cacheIdObj ? cacheIdObj : uuidObj);
+            }
+            gState.byHash.erase(hit);
         }
     }
 
@@ -807,6 +1193,206 @@ kern_return_t dispatchSlot(uint64_t clientID,
             fflush(stderr);
         }
         slot.meta.outScalarCount = 0U;
+
+        /* Selector 0x11: validateNetworkCreate:uuid:function:directoryPath:scratchPadPath:milTextData:
+         * 2040-byte (0x7f8) binary request struct:
+         *   +0x000 uint64_t version
+         *   +0x008 char     uuid[0x28]
+         *   +0x030 char     function[0x28]
+         *   +0x058 char     scratchPadPath[0x100]
+         *   +0x158 uint32_t outputIOSurfaceID
+         *   +0x15c uint32_t fileIOSID[32]
+         *   +0x1dc uint32_t pad
+         *   +0x1e0 uint64_t outputIOSurfaceSize
+         *   +0x1e8 uint64_t fileSizes[32]
+         *   +0x2e8 char     fileNames[32][0x28]
+         *   +0x7e8 uint32_t numFiles
+         *   +0x7ec uint32_t milTextIOSurfaceID
+         *   +0x7f0 uint64_t milTextLength
+         * Reply: writes binary plist (NSPropertyListBinaryFormat_v1_0) validation dictionary
+         * into outputIOSurfaceID and returns byte length in outScalars[0]. */
+        if (sel == 0x11U && inLen == 0x7f8U) {
+            struct ValidateReq0x11 {
+                uint64_t version;
+                char     uuid[0x28];
+                char     function[0x28];
+                char     scratchPadPath[0x100];
+                uint32_t outputIOSurfaceID;
+                uint32_t fileIOSID[32];
+                uint32_t pad_1dc;
+                uint64_t outputIOSurfaceSize;
+                uint64_t fileSizes[32];
+                char     fileNames[32][0x28];
+                uint32_t numFiles;
+                uint32_t milTextIOSurfaceID;
+                uint64_t milTextLength;
+            } vreq = {};
+            static_assert(sizeof(vreq) == 0x7f8U, "sel 0x11 request ABI");
+            memcpy(&vreq, slot.input, sizeof(vreq));
+            vreq.uuid[sizeof(vreq.uuid) - 1] = '\0';
+            vreq.function[sizeof(vreq.function) - 1] = '\0';
+            vreq.scratchPadPath[sizeof(vreq.scratchPadPath) - 1] = '\0';
+
+            if (gVerbose) {
+                fprintf(stderr, "baldur-aned: [client=%llu] sel=0x11 VALIDATE ver=%llu uuid=\"%s\" fn=\"%s\" outSid=%u(sz=%llu) files=%u milSid=%u(len=%llu)\n",
+                        static_cast<unsigned long long>(clientID),
+                        static_cast<unsigned long long>(vreq.version),
+                        vreq.uuid, vreq.function,
+                        vreq.outputIOSurfaceID,
+                        static_cast<unsigned long long>(vreq.outputIOSurfaceSize),
+                        vreq.numFiles, vreq.milTextIOSurfaceID,
+                        static_cast<unsigned long long>(vreq.milTextLength));
+                fflush(stderr);
+            }
+
+            std::string milText;
+            baldur::B weightBytes;
+            if (vreq.milTextIOSurfaceID != 0U && vreq.milTextLength > 0ULL &&
+                vreq.milTextLength <= 16ULL * 1024ULL * 1024ULL) {
+                std::vector<uint8_t> raw;
+                if (readIOSurfaceBytes(vreq.milTextIOSurfaceID,
+                                       static_cast<size_t>(vreq.milTextLength), raw) &&
+                    !raw.empty()) {
+                    milText.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+                }
+            }
+            const uint32_t nf = vreq.numFiles <= 32U ? vreq.numFiles : 32U;
+            for (uint32_t i = 0U; i < nf; ++i) {
+                char fnBuf[0x29] = {};
+                memcpy(fnBuf, vreq.fileNames[i], 0x28U);
+                const uint32_t fsid = vreq.fileIOSID[i];
+                const uint64_t fsz  = vreq.fileSizes[i];
+                if (gVerbose) {
+                    fprintf(stderr, "baldur-aned:   val file[%u] name=\"%s\" iosid=%u len=%llu\n",
+                            i, fnBuf, fsid, static_cast<unsigned long long>(fsz));
+                    fflush(stderr);
+                }
+                if (!fsid || fsz == 0ULL || fsz > 64ULL * 1024ULL * 1024ULL) continue;
+                std::vector<uint8_t> raw;
+                if (!readIOSurfaceBytes(fsid, static_cast<size_t>(fsz), raw) || raw.empty()) continue;
+                const bool isMilBody = raw.size() >= 8 && memcmp(raw.data(), "program(", 8) == 0;
+                bool isWeightSentinel = false;
+                if (raw.size() >= 68) {
+                    uint32_t sent = 0;
+                    memcpy(&sent, raw.data() + 64, 4);
+                    isWeightSentinel = (sent == 0xDEADBEEFU || sent == 0xF00DFACEU);
+                }
+                if (milText.empty() && (isMilBody || strstr(fnBuf, "model.mil") != nullptr)) {
+                    milText.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
+                } else if (weightBytes.empty() && (isWeightSentinel || strstr(fnBuf, "weight") != nullptr || strstr(fnBuf, ".bin") != nullptr)) {
+                    weightBytes = std::move(raw);
+                }
+            }
+
+            NSMutableDictionary *valDict = [NSMutableDictionary dictionary];
+            valDict[@"resultsVersion"] = @(vreq.version);
+
+            if (milText.empty()) {
+                valDict[@"-1"] = @{
+                    @"support": @NO,
+                    @"errorMsg": @"Missing MIL text",
+                };
+            } else {
+                baldur::Mil mil;
+                std::string parseErr;
+                const bool parsed = baldur::parseMil(milText, weightBytes, mil, parseErr,
+                                                     weightBytes.empty());
+                if (!parsed) {
+                    if (gVerbose) {
+                        fprintf(stderr, "baldur-aned:   VALIDATE parseMil failed: %s\n--- MIL (%zuB) ---\n%.*s\n--- END MIL ---\n",
+                                parseErr.c_str(), milText.size(),
+                                static_cast<int>(milText.size() < 2048 ? milText.size() : 2048),
+                                milText.c_str());
+                        fflush(stderr);
+                    }
+                    valDict[@"-1"] = @{
+                        @"support": @NO,
+                        @"errorMsg": [NSString stringWithUTF8String:parseErr.c_str()] ?: @"parseMil failed",
+                    };
+                } else {
+                    const baldur::Caps caps = makeBaldurHtpCaps();
+                    baldur::BaldurHtpGraph graph;
+                    baldur::Report issues;
+                    const bool lowered = baldur::baldur_mil_lower(mil, caps, graph, issues);
+                    std::unordered_map<uint32_t, std::string> badByNode;
+                    std::string graphErr;
+                    for (const auto &iss : issues) {
+                        if (gVerbose) {
+                            fprintf(stderr, "baldur-aned:   VALIDATE issue src=%u op=%s reason=%s\n",
+                                    iss.source, iss.op.c_str(), iss.reason.c_str());
+                            fflush(stderr);
+                        }
+                        if (iss.source != baldur::Bad) {
+                            badByNode[iss.source] = iss.reason;
+                        } else if (graphErr.empty()) {
+                            graphErr = iss.op + ": " + iss.reason;
+                        }
+                    }
+                    bool hasExplicitMilIds = false;
+                    for (const auto &nd : mil.nodes) {
+                        if (nd.milId >= 0) {
+                            hasExplicitMilIds = true;
+                            break;
+                        }
+                    }
+                    uint32_t okNodes = 0U, badNodes = 0U;
+                    for (size_t i = 0; i < mil.nodes.size(); ++i) {
+                        if (hasExplicitMilIds && mil.nodes[i].milId < 0) continue;
+                        const int64_t keyId = hasExplicitMilIds ? mil.nodes[i].milId : static_cast<int64_t>(i);
+                        NSString *idxKey = [NSString stringWithFormat:@"%lld", keyId];
+                        auto it = badByNode.find(static_cast<uint32_t>(i));
+                        if (it != badByNode.end()) {
+                            badNodes++;
+                            valDict[idxKey] = @{
+                                @"support": @NO,
+                                @"errorMsg": [NSString stringWithUTF8String:it->second.c_str()] ?: @"unsupported",
+                            };
+                        } else if (!mil.nodes[i].unsupported.empty()) {
+                            badNodes++;
+                            valDict[idxKey] = @{
+                                @"support": @NO,
+                                @"errorMsg": [NSString stringWithUTF8String:mil.nodes[i].unsupported.c_str()] ?: @"unsupported",
+                            };
+                        } else {
+                            okNodes++;
+                            valDict[idxKey] = @{
+                                @"support": @YES,
+                                @"errorMsg": @"",
+                            };
+                        }
+                    }
+                    if (!lowered && badNodes == 0U && !graphErr.empty()) {
+                        valDict[@"-1"] = @{
+                            @"support": @NO,
+                            @"errorMsg": [NSString stringWithUTF8String:graphErr.c_str()] ?: @"graph unsupported",
+                        };
+                    }
+                    valDict[@"supportOptimizedIOBuffer"] = @YES;
+                    fprintf(stderr, "baldur-aned: VALIDATE(0x11) DONE! nodes=%zu ok=%u bad=%u lowered=%d\n",
+                            mil.nodes.size(), okNodes, badNodes, lowered ? 1 : 0);
+                    fflush(stderr);
+                }
+            }
+
+            NSError *plistErr = nil;
+            NSData *bplist = [NSPropertyListSerialization dataWithPropertyList:valDict
+                                                                        format:NSPropertyListBinaryFormat_v1_0
+                                                                       options:0
+                                                                         error:&plistErr];
+            if (!bplist || bplist.length == 0 || vreq.outputIOSurfaceID == 0U ||
+                (vreq.outputIOSurfaceSize > 0ULL && bplist.length > vreq.outputIOSurfaceSize)) {
+                *outLen = 0;
+                return kIOReturnNoSpace;
+            }
+            if (!writeIOSurfaceBytes(vreq.outputIOSurfaceID, bplist.bytes, bplist.length)) {
+                *outLen = 0;
+                return kIOReturnIOError;
+            }
+            slot.meta.outScalars[0] = static_cast<uint64_t>(bplist.length);
+            slot.meta.outScalarCount = 1U;
+            *outLen = 0;
+            return KERN_SUCCESS;
+        }
 
         /* Selector 0x13: doEvaluateWithModel:options:request:qos:completionEvent:error:
          * Kernel BaldurVirtAne inline-copies the 0x1ac0B evaluation struct into slot.input:
@@ -955,11 +1541,11 @@ kern_return_t dispatchSlot(uint64_t clientID,
 int main(int argc, char **argv) {
     BanDaemonConfig cfg = {};
     cfg.interfaceVersion  = 3U;
-    cfg.boardType         = 0x90ULL;
+    cfg.boardType         = 0x110ULL;
     cfg.outputSurfaceSize = 0x10000ULL;
     cfg.capabilityMask    = 0x4ULL;
     strlcpy(cfg.architecture, "h16g", sizeof(cfg.architecture));
-    strlcpy(cfg.variant, "a0", sizeof(cfg.variant));
+    strlcpy(cfg.variant, "h16c", sizeof(cfg.variant));
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--quiet") == 0) gVerbose = false;
@@ -968,6 +1554,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--board") == 0 && i + 1 < argc) cfg.boardType = strtoull(argv[++i], nullptr, 0);
         else if (strcmp(argv[i], "--arch") == 0 && i + 1 < argc) strlcpy(cfg.architecture, argv[++i], sizeof(cfg.architecture));
         else if (strcmp(argv[i], "--var") == 0 && i + 1 < argc) strlcpy(cfg.variant, argv[++i], sizeof(cfg.variant));
+        else if (strcmp(argv[i], "--idle-release") == 0 && i + 1 < argc) gState.htp.idleReleaseSec = strtod(argv[++i], nullptr);
     }
 
     signal(SIGINT, onSignal);
@@ -1012,17 +1599,22 @@ int main(int argc, char **argv) {
         return 4;
     }
 
-    fprintf(stderr, "baldur-aned: READY! service=%s ver=%u board=0x%llx arch=%s/%s htp_live=%d\n",
+    fprintf(stderr, "baldur-aned: READY! service=%s ver=%u board=0x%llx arch=%s/%s htp_probed=%d idle_release=%.1fs\n",
             BALDUR_ANE_SERVICE, cfg.interfaceVersion,
             static_cast<unsigned long long>(cfg.boardType),
-            cfg.architecture, cfg.variant, gState.htp.live ? 1 : 0);
+            cfg.architecture, cfg.variant, gState.htp.probedOk ? 1 : 0,
+            gState.htp.idleReleaseSec);
     fflush(stderr);
 
     while (!gStop) {
         uint64_t req[4] = {};
         uint32_t cnt = 4U;
         kr = IOConnectCallScalarMethod(conn, BAN_WAIT_REQ, nullptr, 0U, req, &cnt);
-        if (kr == kIOReturnTimeout) continue;
+        if (kr == kIOReturnTimeout) {
+            std::lock_guard<std::mutex> lk(gState.mu);
+            gState.htp.maybeReleaseIdle();
+            continue;
+        }
         if (kr != KERN_SUCCESS || cnt != 4U) {
             if (!gStop) fprintf(stderr, "baldur-aned: WAIT_REQ ended kr=0x%x\n", kr);
             break;
