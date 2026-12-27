@@ -113,7 +113,8 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("NativeSandboxGrantProcess",
                 "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,"
                 "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"
-                "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal,baldur-rotate");
+                "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal,baldur-rotate,"
+                "mediaanalysisd,photoanalysisd,Photos,siriinferenced,mlruntimed,com.apple.photos");
     __atomic_store_n(&bootAccel, static_cast<IOService *>(this), __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&nativeTrial, __ATOMIC_SEQ_CST)) {
         applyNativeTrial(this);

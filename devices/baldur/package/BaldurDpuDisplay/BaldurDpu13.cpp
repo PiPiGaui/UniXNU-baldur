@@ -1705,7 +1705,11 @@ bool dfpsCommitPlanLocked(const struct baldur_dpu_dfps_plan *p, bool restoreAblR
 		return false;
 	}
 	/* Enter common active scanline window [512..1535] well away from VBlank latch. */
-	if (!waitActiveScanlineWindow(512U, 1535U, 40000U)) {
+	const bool slowFrame = (__atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE) <= 30U) ||
+	    (!restoreAblRaw && p && p->target_hz <= 30U);
+	const uint32_t scanWaitUs = slowFrame ? 80000U : 40000U;
+	const unsigned retireMaxMs = slowFrame ? 180U : 120U;
+	if (!waitActiveScanlineWindow(512U, 1535U, scanWaitUs)) {
 		return false;
 	}
 
@@ -1795,7 +1799,7 @@ bool dfpsCommitPlanLocked(const struct baldur_dpu_dfps_plan *p, bool restoreAblR
 	/* Recheck scanline before firing the 4-write atomic commit in case of preemption. */
 	const uint32_t preTrigLine = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_LINE_COUNT) & 0xFFFFU;
 	if (preTrigLine < 256U || preTrigLine > 2400U) {
-		(void)waitActiveScanlineWindow(512U, 1535U, 40000U);
+		(void)waitActiveScanlineWindow(512U, 1535U, scanWaitUs);
 	}
 
 	/* Phase C: Trigger one shared shadow commit (DSI timing flush + CTL INTF summary flush). */
@@ -1807,7 +1811,7 @@ bool dfpsCommitPlanLocked(const struct baldur_dpu_dfps_plan *p, bool restoreAblR
 
 	/* Wait for CTL_FLUSH retirement AND at least 2 frame advances on both INTF1 + INTF2. */
 	bool retired = false;
-	for (unsigned w = 0U; w < 120U; ++w) {
+	for (unsigned w = 0U; w < retireMaxMs; ++w) {
 		IOSleep(1);
 		if (!panelAwake() || !mdssClocksAlive()) break;
 		const uint32_t fl = rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH);
@@ -3153,6 +3157,11 @@ sleepDfpsEnabled(void)
 	return cached != 0;
 }
 
+extern "C" void native_ufs_set_screen_off(uint32_t off) __attribute__((weak_import));
+extern "C" void baldur_touch_display_power_notify(bool off) __attribute__((weak_import));
+extern "C" void wuji_wifi_display_power_notify(bool off) __attribute__((weak_import));
+extern "C" void baldur_pm_state_notify(void) __attribute__((weak_import));
+
 extern "C" void
 sheng_display_standby_notify(bool off)
 {
@@ -3161,15 +3170,15 @@ sheng_display_standby_notify(bool off)
 	bool blHandled = false;
 
 	/* Before entering sleep: blank backlight immediately, then drop DPU scanout
-	 * from 165/144/120/90 Hz down to 60 Hz while MDSS clocks are still awake.
+	 * from 165/144/120/90/60 Hz down to 30 Hz while MDSS clocks are still awake.
 	 * Keep notify_gop=false so WindowServer's CoreGraphics mode stays untouched. */
 	if (off && !wasAsleep) {
 		(void)baldur_backlight_power(false);
 		blHandled = true;
 		if (sleepDfpsEnabled() && baldur_dpu_dfps_ready() && panelAwake() && mdssClocksAlive()) {
 			const uint32_t curHz = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
-			if (curHz > 60U) {
-				if (baldur_dpu_refresh_set_ex(60U, false) == 0) {
+			if (curHz > 30U) {
+				if (baldur_dpu_refresh_set_ex(30U, false) == 0) {
 					__atomic_store_n(&gDpu.preSleepHz, curHz, __ATOMIC_RELEASE);
 					/* Cancel the 500 ms DFPS watchdog so it does not wake a core in sleep. */
 					if (gDpu.dfpsLock) {
@@ -3178,7 +3187,7 @@ sheng_display_standby_notify(bool off)
 						if (gDpu.dfpsWatchCall) {
 							(void)thread_call_cancel(gDpu.dfpsWatchCall);
 						}
-						snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "sleep-60(from=%u)", curHz);
+						snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "sleep-30(from=%u)", curHz);
 						IOLockUnlock(gDpu.dfpsLock);
 						setDfpsWatchIrq(false);
 					}
@@ -3225,14 +3234,21 @@ sheng_display_standby_notify(bool off)
 		}
 		baldur_cpufreq_wake_now();
 	} else {
-		/* Restore pre-sleep scanout Hz before unblanking backlight so wake is glitch-free. */
+		/* Restore pre-sleep scanout Hz before unblanking backlight so wake is glitch-free.
+		 * Always restore out of 30 Hz even in Low Power Mode (target 60 Hz in LPM). */
 		if (prior != slp) {
 			const bool inLowPower = baldur_power_mode_get() == 1;
-			if (!inLowPower) {
-				const uint32_t restoreHz = __atomic_exchange_n(&gDpu.preSleepHz, 0U, __ATOMIC_ACQ_REL);
-				if (restoreHz > 60U && sleepDfpsEnabled() &&
-				    baldur_dpu_dfps_ready() && __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE) == 60U) {
-					(void)baldur_dpu_refresh_set_ex(restoreHz, false);
+			const uint32_t restoreHz = __atomic_exchange_n(&gDpu.preSleepHz, 0U, __ATOMIC_ACQ_REL);
+			if (sleepDfpsEnabled() && baldur_dpu_dfps_ready()) {
+				const uint32_t curLive = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+				uint32_t wakeHz = 0U;
+				if (curLive == 30U) {
+					wakeHz = inLowPower ? 60U : (restoreHz > 30U ? restoreHz : 120U);
+				} else if (!inLowPower && curLive == 60U && restoreHz > 60U) {
+					wakeHz = restoreHz;
+				}
+				if (wakeHz != 0U && wakeHz != curLive) {
+					(void)baldur_dpu_refresh_set_ex(wakeHz, false);
 				}
 			}
 			(void)baldur_backlight_power(true);
@@ -3245,10 +3261,14 @@ sheng_display_standby_notify(bool off)
 			(void)baldur_backlight_power(!off);
 		}
 		baldur_c4_auto_update(off, baldur_power_mode_get() == 1);
+		if (native_ufs_set_screen_off) native_ufs_set_screen_off(off ? 1U : 0U);
 		if (baldur_a840_display_power_notify) baldur_a840_display_power_notify();
 		// The connector owns a separate lock. Drop the IRQ lock before notifying it.
 		if (baldur_dp_display_power) baldur_dp_display_power();
+		if (baldur_touch_display_power_notify) baldur_touch_display_power_notify(off);
+		if (wuji_wifi_display_power_notify) wuji_wifi_display_power_notify(off);
 		if (wuji_bt_display_power_notify) wuji_bt_display_power_notify(off);
+		if (baldur_pm_state_notify) baldur_pm_state_notify();
 	}
 }
 
@@ -3886,6 +3906,54 @@ baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us, uint32_t left, uint3
 	    __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED),
 	    sampled ? "partial" : (continuous ? "unknown-no-dsi-irq" : "unknown-no-window"));
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+}
+
+extern "C" size_t
+baldur_dpu_format_standby_audit(char *buf, size_t cap)
+{
+	if (!buf || cap < 64U) return 0U;
+	const uintptr_t cc = __atomic_load_n(&gDpu.dispCc.va, __ATOMIC_ACQUIRE);
+	const bool awake = panelAwake();
+	const bool clks = mdssClocksAlive();
+	uint32_t gdsc = 0U, int2 = 0U, ahb = 0U, mdp = 0U, dpLink = 0U, dpAux = 0U;
+	if (cc) {
+		gdsc   = rd(cc, 0x9000U);
+		int2   = rd(cc, BALDUR_DPU_DISPCC_INT2_GDSCR);
+		ahb    = rd(cc, 0x80C4U);
+		mdp    = rd(cc, 0x8010U);
+		dpLink = rd(cc, 0x805CU);
+		dpAux  = rd(cc, 0x8074U);
+	}
+	uint32_t dsiCtrl[2] = {}, dsiSt[2] = {}, dsiDma[2] = {}, dsiLaneSt[2] = {}, dsiLane[2] = {};
+	uint32_t dsiIntr[2] = {}, dsiClk[2] = {}, dsiClkSt[2] = {};
+	uint32_t i1En = 0U, i1St = 0U, i2En = 0U, i2St = 0U;
+	if (awake && clks && gDpu.mdss.va) {
+		i1En = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + 0x000U);
+		i1St = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + 0x26CU);
+		i2En = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + 0x000U);
+		i2St = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + 0x26CU);
+		for (unsigned i = 0U; i < 2U; ++i) {
+			if (!gDpu.dsi[i].va) continue;
+			dsiCtrl[i]   = rd(gDpu.dsi[i].va, 0x004U);
+			dsiSt[i]     = rd(gDpu.dsi[i].va, 0x008U);
+			dsiDma[i]    = rd(gDpu.dsi[i].va, 0x03CU);
+			dsiLaneSt[i] = rd(gDpu.dsi[i].va, 0x0A8U);
+			dsiLane[i]   = rd(gDpu.dsi[i].va, 0x0ACU);
+			dsiIntr[i]   = rd(gDpu.dsi[i].va, 0x110U);
+			dsiClk[i]    = rd(gDpu.dsi[i].va, 0x11CU);
+			dsiClkSt[i]  = rd(gDpu.dsi[i].va, 0x120U);
+		}
+	}
+	int n = snprintf(buf, cap,
+	    "stage1b awake=%u clks=%u live=%uHz dispcc(gdsc=%x int2=%x ahb=%x mdp=%x dplink=%x dpaux=%x) "
+	    "intf1(en=%x st=%x) intf2(en=%x st=%x) "
+	    "dsi0(ctrl=%x st=%x dma=%x lst=%x lctl=%x intr=%x clk=%x clkst=%x) "
+	    "dsi1(ctrl=%x st=%x dma=%x lst=%x lctl=%x intr=%x clk=%x clkst=%x)",
+	    (unsigned)awake, (unsigned)clks, __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE),
+	    gdsc, int2, ahb, mdp, dpLink, dpAux, i1En, i1St, i2En, i2St,
+	    dsiCtrl[0], dsiSt[0], dsiDma[0], dsiLaneSt[0], dsiLane[0], dsiIntr[0], dsiClk[0], dsiClkSt[0],
+	    dsiCtrl[1], dsiSt[1], dsiDma[1], dsiLaneSt[1], dsiLane[1], dsiIntr[1], dsiClk[1], dsiClkSt[1]);
+	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
 extern "C" size_t

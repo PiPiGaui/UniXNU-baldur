@@ -1089,7 +1089,8 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     StartupWindow startup;
     ExitTrace stopped{"service-loop-exit", &startup};
     uint64_t windowStart = 0, previousErrors = 0;
-    const NGPWait wait = {500};
+    NGPWait wait = {500};
+    uint32_t consecTimeouts = 0;
     fprintf(stderr, "rotate: waiting for %ux%u BGRX frames\n", W, H);
     while (!stopping) @autoreleasepool {
         MirrorSwap frame = {};
@@ -1100,7 +1101,14 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         RotationTrace timing{};
         if (profile) timing.poll = now();
         kern_return_t kr = IOConnectCallStructMethod(connection, selector, &wait, sizeof wait, &frame, &size);
-        if (kr == kIOReturnTimeout) { ++timeouts; policy.idle(); continue; }
+        if (kr == kIOReturnTimeout) {
+            ++timeouts;
+            if (++consecTimeouts >= 2u) wait.timeout_ms = 5000u;
+            policy.idle();
+            continue;
+        }
+        consecTimeouts = 0;
+        wait.timeout_ms = 500u;
         if (mirror && (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument)) {
             fprintf(stderr, "rotate: DP wait unavailable (0x%08x), using ordinary swaps\n", unsigned(kr));
             mirror = false;

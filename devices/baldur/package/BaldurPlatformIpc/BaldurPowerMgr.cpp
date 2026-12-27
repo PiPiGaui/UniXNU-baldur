@@ -1211,6 +1211,73 @@ baldur_on_demand_sleep_request(uint32_t reason)
 	baldur_request_display_sleep(false);
 }
 
+static IOLock *gPmStateLock = nullptr;
+static volatile uint64_t gPmStateGen = 1ULL;
+extern "C" int baldur_power_source_state(void) __attribute__((weak_import));
+
+static uint64_t
+pack_pm_state(void)
+{
+	const uint64_t gen = __atomic_load_n(&gPmStateGen, __ATOMIC_ACQUIRE);
+	const uint32_t scrOff = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U;
+	const int ext = (&baldur_power_source_state != nullptr) ? baldur_power_source_state() : 1;
+	const uint64_t ac = (ext != 0) ? 1ULL : 0ULL; /* unknown (-1) fails safe as AC */
+	return (gen << 8) | (ac << 1) | (uint64_t)scrOff;
+}
+
+extern "C" void
+baldur_pm_state_notify(void)
+{
+	IOLock *l = getAtomicLock(&gPmStateLock);
+	if (!l) return;
+	IOLockLock(l);
+	__atomic_fetch_add(&gPmStateGen, 1ULL, __ATOMIC_RELEASE);
+	IOLockWakeup(l, (void *)&gPmStateGen, false);
+	IOLockUnlock(l);
+}
+
+static int
+screen_state_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int v = (int)(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U);
+	return sysctl_handle_int(oidp, &v, 0, req);
+}
+
+static int
+pm_wait_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	IOLock *l = getAtomicLock(&gPmStateLock);
+	if (!l) return ENOMEM;
+	uint64_t cur = pack_pm_state();
+	if (!req->newptr) {
+		/* Non-blocking read for `sysctl -a` / `sysctl hw`. */
+		return SYSCTL_OUT(req, &cur, sizeof(cur));
+	}
+	uint64_t seen = cur;
+	if (req->newlen != sizeof(seen)) return EINVAL;
+	int err = SYSCTL_IN(req, &seen, sizeof(seen));
+	if (err) return err;
+	cur = pack_pm_state();
+	if (cur == seen) {
+		uint64_t dl = 0ULL;
+		clock_interval_to_deadline(30000U, NSEC_PER_MSEC, &dl);
+		IOLockLock(l);
+		cur = pack_pm_state();
+		int wr = THREAD_AWAKENED;
+		if (cur == seen) {
+			wr = IOLockSleepDeadline(l, (void *)&gPmStateGen, dl, THREAD_INTERRUPTIBLE);
+			cur = pack_pm_state();
+		}
+		IOLockUnlock(l);
+		if (wr == THREAD_INTERRUPTED && cur == seen) {
+			return EINTR;
+		}
+	}
+	return SYSCTL_OUT(req, &cur, sizeof(cur));
+}
+
 static int
 sleep_req_read SYSCTL_HANDLER_ARGS
 {
@@ -1288,6 +1355,16 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_wait,
     CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sleep_wait_ctl, "Q",
     "Blocking wait for next display sleep/lock request (input=last seen, output=latest)");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_screen_state,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, screen_state_read, "I",
+    "0 screen ON, 1 screen OFF");
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_pm_wait,
+    CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pm_wait_ctl, "Q",
+    "Blocking wait for screen/AC power state change ((gen << 8) | (ac << 1) | screen_off)");
 #endif
 
 extern "C" size_t
@@ -1312,6 +1389,7 @@ baldur_platform_ipc_start(void)
 	(void)getAtomicLock(&gUfsLock);
 #ifdef KERNEL
 	(void)getAtomicLock(&gSleepReqLock);
+	(void)getAtomicLock(&gPmStateLock);
 	if (&baldur_demand_sleep_hook != nullptr) {
 		__atomic_store_n(&baldur_demand_sleep_hook, &baldur_on_demand_sleep_request, __ATOMIC_RELEASE);
 	}

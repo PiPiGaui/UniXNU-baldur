@@ -8,6 +8,9 @@
 //      auto-switches the built-in panel 165 Hz <-> 60 Hz (saving >50% active
 //      GPU/DPU/WindowServer wattage in Low Power Mode, restoring exact user Hz
 //      immediately on exit).
+//   3. Blocks in kernel `hw.baldur_pm_wait` (0.0% idle CPU) for screen/AC power
+//      transitions and freezes background photo/media analysis hogs on battery
+//      screen-off after a 20 s grace window, thawing instantly on wake/AC/exit.
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -15,6 +18,8 @@
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
 #include <math.h>
 #include <notify.h>
 #include <pthread.h>
@@ -33,8 +38,275 @@ extern char **environ;
 
 static volatile sig_atomic_t gStop = 0;
 
-static void onSignal(int) {
-    gStop = 1;
+static constexpr size_t kMaxFrozen = 32;
+static const char *const kFrozenStatePath = "/var/run/baldur-powerd.frozen";
+static const char *const kFrozenStateTmpPath = "/var/run/baldur-powerd.frozen.tmp";
+static const char *const kNoFreezeOptOutPath = "/etc/baldur-no-freeze";
+
+struct FrozenEntry {
+    pid_t pid;
+    uint64_t startSec;
+    uint64_t startUsec;
+};
+
+static FrozenEntry gFrozen[kMaxFrozen] = {};
+static size_t gFrozenCount = 0;
+static volatile pid_t gCrashPids[kMaxFrozen] = {};
+static dispatch_queue_t gFreezeQueue = NULL;
+static dispatch_source_t gGraceTimer = NULL;
+static dispatch_source_t gResweepTimer = NULL;
+static dispatch_source_t gSigSources[3] = {};
+static bool gLastScreenOff = false;
+static bool gLastOnAc = true;
+static bool gFreezeActive = false;
+
+static void onFatalSignal(int sig) {
+    /* Async-signal-safe emergency thaw so frozen daemons are never stranded. */
+    for (size_t i = 0; i < kMaxFrozen; ++i) {
+        pid_t p = gCrashPids[i];
+        if (p > 1) {
+            (void)kill(p, SIGCONT);
+            gCrashPids[i] = 0;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static bool isFreezeTargetBasename(const char *name) {
+    if (!name || !name[0]) return false;
+    return strcmp(name, "mediaanalysisd") == 0 ||
+           strcmp(name, "photoanalysisd") == 0 ||
+           strcmp(name, "photolibraryd") == 0;
+}
+
+static bool matchFreezeTargetPid(pid_t pid, struct proc_bsdinfo *infoOut) {
+    if (pid <= 1) return false;
+    struct proc_bsdinfo info = {};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info)) {
+        return false;
+    }
+    if (info.pbi_uid < 500) return false;
+    char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+    const char *base = NULL;
+    if (proc_pidpath(pid, pathBuf, sizeof(pathBuf)) > 0) {
+        const char *slash = strrchr(pathBuf, '/');
+        base = slash ? (slash + 1) : pathBuf;
+    }
+    if (!base || !base[0]) {
+        base = info.pbi_name[0] ? info.pbi_name : info.pbi_comm;
+    }
+    if (!isFreezeTargetBasename(base)) return false;
+    if (infoOut) *infoOut = info;
+    return true;
+}
+
+static void syncCrashPidsAndFileLocked(void) {
+    for (size_t i = 0; i < kMaxFrozen; ++i) {
+        gCrashPids[i] = (i < gFrozenCount) ? gFrozen[i].pid : 0;
+    }
+    if (gFrozenCount == 0) {
+        (void)unlink(kFrozenStatePath);
+        return;
+    }
+    int fd = open(kFrozenStateTmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) {
+        close(fd);
+        return;
+    }
+    for (size_t i = 0; i < gFrozenCount; ++i) {
+        fprintf(fp, "%d %llu %llu\n", (int)gFrozen[i].pid,
+                (unsigned long long)gFrozen[i].startSec,
+                (unsigned long long)gFrozen[i].startUsec);
+    }
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+    (void)rename(kFrozenStateTmpPath, kFrozenStatePath);
+}
+
+static void recoverOrphanFrozenOnStartup(void) {
+    FILE *fp = fopen(kFrozenStatePath, "r");
+    if (!fp) return;
+    int pidInt = 0;
+    unsigned long long sec = 0, usec = 0;
+    unsigned recovered = 0;
+    while (fscanf(fp, "%d %llu %llu", &pidInt, &sec, &usec) == 3) {
+        pid_t pid = (pid_t)pidInt;
+        struct proc_bsdinfo info = {};
+        if (!matchFreezeTargetPid(pid, &info)) continue;
+        if ((uint64_t)info.pbi_start_tvsec == sec && (uint64_t)info.pbi_start_tvusec == usec) {
+            if (kill(pid, SIGCONT) == 0) ++recovered;
+        }
+    }
+    fclose(fp);
+    (void)unlink(kFrozenStatePath);
+    if (recovered > 0) {
+        fprintf(stderr, "baldur-powerd: recovered %u orphan frozen process(es) on startup\n", recovered);
+    }
+}
+
+static void cancelFreezeTimersLocked(void) {
+    if (gGraceTimer) {
+        dispatch_source_cancel(gGraceTimer);
+        gGraceTimer = NULL;
+    }
+    if (gResweepTimer) {
+        dispatch_source_cancel(gResweepTimer);
+        gResweepTimer = NULL;
+    }
+}
+
+static void thawAllLocked(const char *reason) {
+    unsigned thawed = 0;
+    for (size_t i = 0; i < gFrozenCount; ++i) {
+        const FrozenEntry &e = gFrozen[i];
+        struct proc_bsdinfo info = {};
+        if (proc_pidinfo(e.pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) == (int)sizeof(info) &&
+            (uint64_t)info.pbi_start_tvsec == e.startSec &&
+            (uint64_t)info.pbi_start_tvusec == e.startUsec) {
+            if (kill(e.pid, SIGCONT) == 0) ++thawed;
+        }
+    }
+    gFrozenCount = 0;
+    gFreezeActive = false;
+    syncCrashPidsAndFileLocked();
+    if (thawed > 0) {
+        fprintf(stderr, "baldur-powerd: thawed %u bg hog(s) (%s)\n", thawed, reason ? reason : "wake");
+    }
+}
+
+static void freezeSweepLocked(void) {
+    if (!gLastScreenOff || gLastOnAc || access(kNoFreezeOptOutPath, F_OK) == 0) {
+        if (gFrozenCount > 0) thawAllLocked("policy-changed");
+        return;
+    }
+    /* Prune entries whose process exited or whose PID was recycled. */
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < gFrozenCount; ++i) {
+        struct proc_bsdinfo info = {};
+        if (proc_pidinfo(gFrozen[i].pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) == (int)sizeof(info) &&
+            (uint64_t)info.pbi_start_tvsec == gFrozen[i].startSec &&
+            (uint64_t)info.pbi_start_tvusec == gFrozen[i].startUsec) {
+            gFrozen[writeIdx++] = gFrozen[i];
+        }
+    }
+    gFrozenCount = writeIdx;
+
+    int bytesNeeded = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytesNeeded <= 0) return;
+    size_t cap = (size_t)bytesNeeded / sizeof(pid_t) + 64;
+    if (cap > 8192) cap = 8192;
+    pid_t *pids = (pid_t *)calloc(cap, sizeof(pid_t));
+    if (!pids) return;
+    int bytesGot = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(cap * sizeof(pid_t)));
+    size_t count = (bytesGot > 0) ? ((size_t)bytesGot / sizeof(pid_t)) : 0;
+
+    unsigned newlyFrozen = 0;
+    for (size_t i = 0; i < count && gFrozenCount < kMaxFrozen; ++i) {
+        pid_t pid = pids[i];
+        if (pid <= 1) continue;
+        struct proc_bsdinfo info = {};
+        if (!matchFreezeTargetPid(pid, &info)) continue;
+        const uint64_t sec = (uint64_t)info.pbi_start_tvsec;
+        const uint64_t usec = (uint64_t)info.pbi_start_tvusec;
+        bool already = false;
+        for (size_t j = 0; j < gFrozenCount; ++j) {
+            if (gFrozen[j].pid == pid && gFrozen[j].startSec == sec && gFrozen[j].startUsec == usec) {
+                already = true;
+                break;
+            }
+        }
+        if (already) continue;
+        if (kill(pid, SIGSTOP) == 0) {
+            gFrozen[gFrozenCount++] = { pid, sec, usec };
+            ++newlyFrozen;
+        }
+    }
+    free(pids);
+    syncCrashPidsAndFileLocked();
+    if (newlyFrozen > 0) {
+        fprintf(stderr, "baldur-powerd: froze %u bg hog(s) (total=%zu, battery screen-off)\n",
+                newlyFrozen, gFrozenCount);
+    }
+}
+
+static void applyPmStateLocked(bool screenOff, bool onAc) {
+    gLastScreenOff = screenOff;
+    gLastOnAc = onAc;
+    const bool wantFreeze = screenOff && !onAc && (access(kNoFreezeOptOutPath, F_OK) != 0);
+    if (!wantFreeze) {
+        cancelFreezeTimersLocked();
+        if (gFrozenCount > 0 || gFreezeActive) {
+            thawAllLocked(screenOff ? "ac-connected" : "screen-on");
+        }
+        return;
+    }
+    if (gFreezeActive || gGraceTimer != NULL) return;
+    /* 20 s grace period before freezing so transient screen-off/lock transitions never stall UI. */
+    gGraceTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gFreezeQueue);
+    dispatch_source_set_timer(gGraceTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC),
+                              DISPATCH_TIME_FOREVER, 2LL * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(gGraceTimer, ^{
+        if (gGraceTimer) {
+            dispatch_source_cancel(gGraceTimer);
+            gGraceTimer = NULL;
+        }
+        if (!gLastScreenOff || gLastOnAc || access(kNoFreezeOptOutPath, F_OK) == 0) return;
+        gFreezeActive = true;
+        freezeSweepLocked();
+        if (!gResweepTimer) {
+            gResweepTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gFreezeQueue);
+            dispatch_source_set_timer(gResweepTimer,
+                                      dispatch_time(DISPATCH_TIME_NOW, 300LL * NSEC_PER_SEC),
+                                      300LL * NSEC_PER_SEC, 30LL * NSEC_PER_SEC);
+            dispatch_source_set_event_handler(gResweepTimer, ^{
+                freezeSweepLocked();
+            });
+            dispatch_resume(gResweepTimer);
+        }
+    });
+    dispatch_resume(gGraceTimer);
+}
+
+static void *pmStateWatchThread(void *) {
+    uint64_t seen = 0;
+    size_t len = sizeof(seen);
+    if (sysctlbyname("hw.baldur_pm_wait", &seen, &len, NULL, 0) == 0) {
+        const bool scrOff = (seen & 1ULL) != 0ULL;
+        const bool onAc = (seen & 2ULL) != 0ULL;
+        dispatch_async(gFreezeQueue, ^{
+            applyPmStateLocked(scrOff, onAc);
+        });
+    }
+    while (!gStop) {
+        uint64_t next = seen;
+        len = sizeof(next);
+        int rc = sysctlbyname("hw.baldur_pm_wait", &next, &len, &seen, sizeof(seen));
+        if (gStop) break;
+        if (rc != 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOENT) {
+                /* Older kernel without hw.baldur_pm_wait; stay quiet until exit. */
+                sleep(30);
+                continue;
+            }
+            sleep(1);
+            continue;
+        }
+        if (next != seen) {
+            seen = next;
+            const bool scrOff = (next & 1ULL) != 0ULL;
+            const bool onAc = (next & 2ULL) != 0ULL;
+            dispatch_async(gFreezeQueue, ^{
+                applyPmStateLocked(scrOff, onAc);
+            });
+        }
+    }
+    return NULL;
 }
 
 static CGDirectDisplayID findBuiltinDisplay(void) {
@@ -258,8 +530,28 @@ int main(int argc, char **argv) {
             return cmdSetHz(atoi(argv[2]));
         }
 
-        signal(SIGTERM, onSignal);
-        signal(SIGINT, onSignal);
+        signal(SIGABRT, onFatalSignal);
+        signal(SIGSEGV, onFatalSignal);
+        signal(SIGBUS, onFatalSignal);
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
+
+        recoverOrphanFrozenOnStartup();
+
+        gFreezeQueue = dispatch_queue_create("org.unixnu.baldur-powerd.freeze", DISPATCH_QUEUE_SERIAL);
+        const int exitSigs[3] = { SIGTERM, SIGINT, SIGHUP };
+        for (int i = 0; i < 3; ++i) {
+            gSigSources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
+                                                    (uintptr_t)exitSigs[i], 0, gFreezeQueue);
+            dispatch_source_set_event_handler(gSigSources[i], ^{
+                gStop = 1;
+                cancelFreezeTimersLocked();
+                thawAllLocked("daemon-exit");
+                _exit(0);
+            });
+            dispatch_resume(gSigSources[i]);
+        }
 
         const char *selfPath = (argc > 0 && argv[0] && argv[0][0] == '/')
             ? argv[0] : "/Library/UniXNU/baldur-powerd";
@@ -267,6 +559,10 @@ int main(int argc, char **argv) {
         pthread_t tid;
         if (pthread_create(&tid, NULL, sleepWaitThread, NULL) == 0) {
             pthread_detach(tid);
+        }
+        pthread_t pmTid;
+        if (pthread_create(&pmTid, NULL, pmStateWatchThread, NULL) == 0) {
+            pthread_detach(pmTid);
         }
 
         __block int savedHz = 165;

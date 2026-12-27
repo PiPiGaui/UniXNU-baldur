@@ -945,13 +945,55 @@ static void drawCentered(NSString *text, NSRect rect, NSColor *color, CGFloat si
     }
 }
 
-- (void)onSleep:(NSNotification *)n { (void)n; _asleep = YES; [_pillPanel orderOut:nil]; [self hidePanel]; }
-- (void)onWake:(NSNotification *)n  { (void)n; _asleep = NO; [self restoreFrame]; [self restorePillFrame]; [self syncPillVisibility]; }
-- (void)onScreenLocked:(NSNotification *)n
+- (void)startLockWatchTimer
+{
+    if (_lockWatchTimer) return;
+    _lockWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                       target:self
+                                                     selector:@selector(pollLockState)
+                                                     userInfo:nil
+                                                      repeats:YES];
+    _lockWatchTimer.tolerance = 0.2;
+}
+
+- (void)stopLockWatchTimer
+{
+    if (_lockWatchTimer) {
+        [_lockWatchTimer invalidate];
+        _lockWatchTimer = nil;
+    }
+}
+
+- (void)onSleep:(NSNotification *)n
+{
+    (void)n;
+    _asleep = YES;
+    [self stopLockWatchTimer];
+    [_pillPanel orderOut:nil];
+    [self hidePanel];
+}
+
+- (void)onWake:(NSNotification *)n
 {
     (void)n;
     _asleep = NO;
+    [self startLockWatchTimer];
+    [self restoreFrame];
+    [self restorePillFrame];
+    [self syncPillVisibility];
+}
+
+- (void)onScreenLocked:(NSNotification *)n
+{
+    (void)n;
+    if (CGDisplayIsAsleep(CGMainDisplayID())) {
+        _asleep = YES;
+        [self stopLockWatchTimer];
+        return;
+    }
+    _asleep = NO;
     _lastLocked = YES;
+    [self startLockWatchTimer];
     [self syncPillVisibility];
 }
 - (void)onScreenUnlocked:(NSNotification *)n
@@ -1105,13 +1147,8 @@ static void drawCentered(NSString *text, NSRect rect, NSColor *color, CGFloat si
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(onScreenChange:)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
 
-    /* 2 Hz lightweight lock-state watcher only to show/hide the lock-screen pill and dismiss on unlock. */
-    _lockWatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
-                                                       target:self
-                                                     selector:@selector(pollLockState)
-                                                     userInfo:nil
-                                                      repeats:YES];
-    _lockWatchTimer.tolerance = 0.2;
+    /* 2 Hz lightweight lock-state watcher only while display is awake. */
+    [self startLockWatchTimer];
 
     if (_preview) [self showPanel];
     else [self syncPillVisibility];

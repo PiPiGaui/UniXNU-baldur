@@ -994,6 +994,16 @@ def apply_peach_patches(module: Path) -> list[str]:
         label="abi-direct-scan",
     )
     patch_once(
+        module / "include/nw_abi.h",
+        "int nw_wifi_direct_scan(void);                                           /* Stage 2a kernel-only scan (no supplicant) */\n"
+        "void nw_wifi_set_ps_default(int enabled);                                /* 0 = disable WIPHY_FLAG_PS_ON_BY_DEFAULT */",
+        "int nw_wifi_direct_scan(void);                                           /* Stage 2a kernel-only scan (no supplicant) */\n"
+        "void nw_wifi_set_ps_default(int enabled);                                /* 0 = disable WIPHY_FLAG_PS_ON_BY_DEFAULT */\n"
+        "int nw_wifi_set_ps(int enabled, int timeout_ms);                         /* runtime 802.11 PS toggle (stage2Worker only) */",
+        marker="int nw_wifi_set_ps(int enabled, int timeout_ms);",
+        label="abi-runtime-ps",
+    )
+    patch_once(
         module / "src/nw_cfg80211_control.h",
         "int nw_cfg80211_set_power(int enabled);",
         "int nw_cfg80211_set_power(int enabled);\nint nw_cfg80211_direct_scan(void);",
@@ -1023,6 +1033,28 @@ def apply_peach_patches(module: Path) -> list[str]:
         "int nw_cfg80211_set_power(int enabled) {",
         marker="int nw_cfg80211_direct_scan(void)",
         label="ctl-c-direct-scan",
+    )
+    patch_once(
+        module / "src/nw_cfg80211_control.c",
+        "void nw_wifi_set_ps_default(int enabled) { nw_wifi_ps_default = enabled != 0; }",
+        "void nw_wifi_set_ps_default(int enabled) { nw_wifi_ps_default = enabled != 0; }\n"
+        "int nw_wifi_set_ps(int enabled, int timeout_ms) {\n"
+        "  nw_wifi_ps_default = enabled != 0;\n"
+        "  if (!primary || !primary->registered || !primary->ieee80211_ptr || !primary->ieee80211_ptr->wiphy) return -ENODEV;\n"
+        "  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);\n"
+        "  if (!rdev || !rdev->ops || !rdev->ops->set_power_mgmt) return -EOPNOTSUPP;\n"
+        "  rtnl_lock();\n"
+        "  wiphy_lock(&rdev->wiphy);\n"
+        "  if (enabled) rdev->wiphy.flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;\n"
+        "  else rdev->wiphy.flags &= ~WIPHY_FLAG_PS_ON_BY_DEFAULT;\n"
+        "  primary->ieee80211_ptr->ps = (enabled != 0);\n"
+        "  int rc = rdev_set_power_mgmt(rdev, primary, enabled != 0, timeout_ms);\n"
+        "  wiphy_unlock(&rdev->wiphy);\n"
+        "  rtnl_unlock();\n"
+        "  return rc;\n"
+        "}",
+        marker="int nw_wifi_set_ps(int enabled, int timeout_ms)",
+        label="ctl-c-runtime-ps",
     )
     patch_once(
         module / "src/nw_mainline.c",
@@ -1603,7 +1635,7 @@ def compile_archive(module: Path, out: Path, triple: str, jobs_count: int) -> Pa
     keep = {
         "_nw_wifi_start", "_nw_wifi_step", "_nw_wifi_stop", "_nw_wifi_stats",
         "_nw_wifi_set_events", "_nw_wifi_scan", "_nw_wifi_scan_frequencies",
-        "_nw_wifi_direct_scan", "_nw_wifi_set_ps_default",
+        "_nw_wifi_direct_scan", "_nw_wifi_set_ps_default", "_nw_wifi_set_ps",
         "_nw_wifi_bss_count", "_nw_wifi_bss_get", "_nw_wifi_connect", "_nw_wifi_disconnect",
         "_nw_wifi_tx", "_nw_wifi_tx_packet", "_nw_wifi_status_get", "_nw_wifi_where",
         "_nw_wifi_power", "_nw_wifi_link_state", "_nw_wifi_tx_reasons",

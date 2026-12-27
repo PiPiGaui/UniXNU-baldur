@@ -7,6 +7,27 @@
 #define BALDUR_BATTERY_PROTOCOL_H
 #include <stdint.h>
 
+/* R171 bypass-charging SoC policy (shared by kernel BaldurBatteryClient.h & host tests).
+ * - Below minPct (default 50%) with screen ON: stay on normal fast charge.
+ * - Below max(80%, minPct) with screen OFF: stay on normal fast charge (DEF-PD-04).
+ * - While already holding bypass, apply 2% downward hysteresis to avoid 49%<->50% chatter,
+ *   while replugging below minPct (alreadyHolding==false) always fast-charges immediately.
+ */
+static inline bool baldur_pd_should_enable(bool autoEnabled, int minPct, int percent,
+                                           bool screenOff, bool alreadyHolding) {
+    if (!autoEnabled || percent < 0) return false;
+    if (minPct < 0) minPct = 0;
+    if (minPct > 95) minPct = 95;
+    if (screenOff) {
+        const int enterPct = (minPct > 80) ? minPct : 80;
+        const int exitPct = (enterPct >= 2) ? (enterPct - 2) : 0;
+        return alreadyHolding ? (percent >= exitPct) : (percent >= enterPct);
+    }
+    if (minPct == 0) return true;
+    const int exitPct = (minPct >= 2) ? (minPct - 2) : 0;
+    return alreadyHolding ? (percent >= exitPct) : (percent >= minPct);
+}
+
 struct BaldurBatteryProtocol {
     int percent, charging, external, millivolts, milliamps;
     uint32_t requests, replies, successes, timeouts, lastOp, lastProperty;

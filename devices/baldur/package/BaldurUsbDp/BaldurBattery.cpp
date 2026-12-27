@@ -112,6 +112,8 @@ OSDefineMetaClassAndStructors(BaldurBattery, IOPMPowerSource)
 // The firmware and the single GLINK worker retain ownership of all values.
 static BaldurBattery *source;
 static int baldurPdAuto;
+static int baldurPdMinPct = 50;
+static int baldurPdMinPctInit = 0;
 static int gBaldurExtPower = -1; /* -1=unknown(treat as AC at boot), 0=battery, 1=external(AC/charging/bypass) */
 static int gBaldurPdBypass = 0;  /* 1=PD auto-bypass holding/limited */
 static int gBaldurBattMv = 0;
@@ -149,10 +151,25 @@ static int pdAutoControl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_pd_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, pdAutoControl, "I", "Maintain low battery current on negotiated PD fast input");
 
+static int pdMinPctControl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int value = __atomic_load_n(&baldurPdMinPct, __ATOMIC_ACQUIRE), changed = 0;
+    if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+    int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+    if (err || !changed) return err;
+    if (value < 0 || value > 95) return EINVAL;
+    __atomic_store_n(&baldurPdMinPct, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_pd_min_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, pdMinPctControl, "I", "Minimum SoC percent before screen-on PD bypass activates (0..95, default 50)");
+
 // Called by the single battery worker, outside the GLINK receive callback.
 // Missing fields: charging/external -1, voltage 0, current INT32_MIN.
 // Keep the last valid sample across a failed read. A measured 0% is valid.
 extern "C" void baldur_cpufreq_wake_now(void) __attribute__((weak_import));
+extern "C" void baldur_pm_state_notify(void) __attribute__((weak_import));
 
 extern "C" int baldur_battery_publish(int percent, int charging, int external,
                                       int millivolts, int milliamps)
@@ -182,8 +199,9 @@ extern "C" int baldur_battery_publish(int percent, int charging, int external,
     if (external >= 0) {
         const int nextExt = external ? 1 : 0;
         const int prevExt = __atomic_exchange_n(&gBaldurExtPower, nextExt, __ATOMIC_ACQ_REL);
-        if (prevExt != nextExt && &baldur_cpufreq_wake_now) {
-            baldur_cpufreq_wake_now();
+        if (prevExt != nextExt) {
+            if (&baldur_cpufreq_wake_now) baldur_cpufreq_wake_now();
+            if (&baldur_pm_state_notify) baldur_pm_state_notify();
         }
     }
     source->publish(percent, charging, external, millivolts, milliamps);

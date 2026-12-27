@@ -139,7 +139,7 @@ constexpr uint32_t kTouchActiveUs      = 250u;
 constexpr uint32_t kTouchIdleUs        = 1000u;
 constexpr uint32_t kTouchTailUs        = 50000u;
 constexpr uint32_t kTouchFallbackUs    = 4000u;
-constexpr uint32_t kTouchIdleReadUs    = 8000u;
+constexpr uint32_t kTouchIdleReadUs    = 50000u;
 constexpr uint32_t kTouchRetryUs       = 2000u;
 
 static_assert(BALDUR_TLMM_PA == 0x0F100000ULL, "SM8850P TLMM base");
@@ -213,6 +213,8 @@ struct BaldurTouchState {
     bool useGpioSpi;
     bool dmaReady;
     bool panelEnabled;
+    bool clocksGated;
+    bool allowClkGate;
     struct baldur_nvt_dev nvt;
     uint8_t *txScratch;
     uint8_t *rxScratch;
@@ -1088,13 +1090,49 @@ void touchWorker(void *, wait_result_t)
                 resetActiveState(true);
                 touchLatchRestore(st);
                 touchPublishSnapshot(st, touchNowUs());
+                if (st->allowClkGate && !st->useGpioSpi && st->gcc.va && !st->clocksGated) {
+                    (void)baldur_gcc_52018_mmio_rmw(
+                        reinterpret_cast<volatile uint32_t *>(st->gcc.va + BALDUR_GCC_VOTE_REG_52018),
+                        BALDUR_GCC_OWNER_TOUCH, 0u, BALDUR_GCC_52018_QUP4_TOUCH_ALL, nullptr, nullptr);
+                    st->clocksGated = true;
+                }
                 wasAsleep = true;
             }
-            IOSleep(100);
+            if (st->snapLock) {
+                IOLockLock(st->snapLock);
+                if (__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u ||
+                    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
+                    uint64_t dl = 0ULL;
+                    clock_interval_to_deadline(10000U, NSEC_PER_MSEC, &dl);
+                    (void)IOLockSleepDeadline(st->snapLock, const_cast<uint32_t *>(&st->pollWake),
+                                              dl, THREAD_UNINT);
+                }
+                IOLockUnlock(st->snapLock);
+            } else {
+                IOSleep(100);
+            }
             continue;
         }
         if (wasAsleep) {
             wasAsleep = false;
+            if (st->clocksGated && st->gcc.va) {
+                (void)baldur_gcc_52018_mmio_rmw(
+                    reinterpret_cast<volatile uint32_t *>(st->gcc.va + BALDUR_GCC_VOTE_REG_52018),
+                    BALDUR_GCC_OWNER_TOUCH, BALDUR_GCC_52018_QUP4_TOUCH_ALL, 0u, nullptr, nullptr);
+                static const uint32_t kWakeCbcrs[5] = {
+                    kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4S0Cbcr
+                };
+                for (unsigned t = 0u; t < 2000u; ++t) {
+                    uint32_t m = 0u;
+                    for (unsigned k = 0u; k < 5u; ++k) {
+                        if (rd32(st->gcc.va, kWakeCbcrs[k]) & (1u << 31)) m |= (1u << k);
+                    }
+                    if (m == 0u) break;
+                    IODelay(2);
+                }
+                st->clocksGated = false;
+            }
             const uint32_t req = __atomic_load_n(&st->senseReq, __ATOMIC_ACQUIRE);
             applySenseMode(req);
             baldur_hid_poll_display_pairing_now(true);
@@ -1461,10 +1499,10 @@ void buttonsAndLidWorker(void *, wait_result_t)
             }
         }
 
-        /* TLMM GPIO 65 Hall Lid Switch (active-low, 50ms debounce = 3 consecutive polls). */
+        /* TLMM GPIO 65 Hall Lid Switch (active-low; 2 polls asleep / 3 awake). */
         bool rawClosed = ((rd32(st->tlmm.va, BALDUR_LID_HALL_GPIO * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u) == 0u);
         if (rawClosed != lidClosed) {
-            if (++lidDebounceCnt >= 3u) {
+            if (++lidDebounceCnt >= (screenAsleep ? 2u : 3u)) {
                 lidClosed = rawClosed;
                 lidDebounceCnt = 0u;
                 __atomic_store_n(&native_keyboard_lid_closed, lidClosed ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1479,7 +1517,7 @@ void buttonsAndLidWorker(void *, wait_result_t)
             lidDebounceCnt = 0u;
         }
 
-        IOSleep(screenAsleep && !physPower ? 50 : 20);
+        IOSleep(screenAsleep && !physPower ? 100 : 20);
     }
 }
 
@@ -1498,6 +1536,9 @@ void baldur_touch_start(void)
         if (!gTs) return;
         gTs->snapLock = IOLockAlloc();
         gTs->panelAwake = 1u;
+        unsigned clkGate = 1u;
+        (void)PE_parse_boot_argn("baldur-touch-clk-gate", &clkGate, sizeof(clkGate));
+        gTs->allowClkGate = (clkGate != 0u);
     }
     if (__atomic_exchange_n(&gTs->started, 1u, __ATOMIC_ACQ_REL)) {
         return;
@@ -1534,10 +1575,24 @@ void baldur_touch_start(void)
     }
 }
 
+void baldur_touch_display_power_notify(bool off)
+{
+    (void)off;
+    if (gTs && gTs->snapLock) {
+        IOLockLock(gTs->snapLock);
+        __atomic_fetch_add(&gTs->pollWake, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(gTs->snapLock, const_cast<uint32_t *>(&gTs->pollWake), false);
+        IOLockUnlock(gTs->snapLock);
+    }
+}
+
 void baldur_touch_set_panel_awake(bool awake)
 {
     if (gTs) {
         __atomic_store_n(&gTs->panelAwake, awake ? 1u : 0u, __ATOMIC_RELEASE);
+        if (awake) {
+            baldur_touch_display_power_notify(false);
+        }
     }
     if (!awake) {
         baldur_hid_release_all_keys();

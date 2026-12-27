@@ -26,6 +26,7 @@ void     baldur_adsp_set_boot_state(uint32_t state);
 /* Shared telemetry counters updated by Touch & Display drivers for CPUFreq governor */
 extern volatile uint32_t baldur_input_touch_events;
 extern volatile uint32_t baldur_screen_state; /* bit 0 = screen OFF */
+void baldur_pm_state_notify(void);
 
 /* Unified kernel logger */
 __attribute__((format(printf, 1, 2))) void baldur_boot_log(const char *fmt, ...);
