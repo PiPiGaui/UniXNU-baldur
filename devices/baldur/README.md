@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175n](records/2026-12-27-r175n.md) Y700 独立 llama.cpp 的 196 个 Q4_0 矩阵已驻留，九词元输出和 CPU 完全一致。八步混合解码从 R175m 的 0.55 提高到 7.35 和 7.62 tok/s，CPU 同轮为 12.21 和 14.59 tok/s。权重准备另耗 2956 和 669 ms。
+**最近一次真机验证**　[R175o](records/2026-12-27-r175o.md) 独立 llama.cpp 已通过上游 ggml-hexagon 调度 Y700 的 HTP0。九词元与 CPU 完全相同。四线程 tg16 三轮平均混合 7.27、CPU 14.01 tok/s。196 个投影矩阵驻留，KV 和注意力仍走 CPU。
+
+**R175n 记录**　[R175n](records/2026-12-27-r175n.md) Y700 独立 llama.cpp 的 196 个 Q4_0 矩阵已驻留，九词元输出和 CPU 完全一致。八步混合解码从 R175m 的 0.55 提高到 7.35 和 7.62 tok/s，CPU 同轮为 12.21 和 14.59 tok/s。权重准备另耗 2956 和 669 ms。
 
 **R175m 记录**　[R175m](records/2026-12-27-r175m.md) Y700 电池自动调度下，直接用系统默认 MLModel 加载，应用无需指定设备。TestMlp256 比 CPUOnly 快 120/120 轮，独立 3B LM 头快 36/36 轮，逐轮加速比中位数为 2.02× 和 1.54×。强制交流调度及内存高档时 MLP 赢 28/32 轮。整模型仍为混合推理。
 
@@ -578,7 +580,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175n](records/2026-12-27-r175n.md) The Y700 standalone llama.cpp adapter keeps 196 packed Q4_0 matrices resident. Both runs produced the same nine tokens as the CPU. Eight-step decode rose from 0.55 tok/s in R175m to 7.35 and 7.62 tok/s, compared with 12.21 and 14.59 on CPU. Packing and mapping took another 2956 and 669 ms.
+**Last device test**　[R175o](records/2026-12-27-r175o.md) Standalone llama.cpp now schedules 196 projection matrices on HTP0 through ggml-hexagon. All nine generated tokens matched CPU. Four-thread tg16 averaged 7.27 tok/s with HTP and 14.01 on CPU over three runs. KV and attention remain on CPU.
+
+**R175n baseline**　[R175n](records/2026-12-27-r175n.md) The Y700 standalone llama.cpp adapter keeps 196 packed Q4_0 matrices resident. Both runs produced the same nine tokens as the CPU. Eight-step decode rose from 0.55 tok/s in R175m to 7.35 and 7.62 tok/s, compared with 12.21 and 14.59 on CPU. Packing and mapping took another 2956 and 669 ms.
 
 **R175m baseline**　[R175m](records/2026-12-27-r175m.md) Using MLModel without a compute configuration on the Y700 with automatic battery scheduling, TestMlp256 beat CPUOnly in 120 of 120 rounds and the standalone 3B LM head in 36 of 36. Median paired speedups were 2.02× and 1.54×. With a forced AC scheduling profile and maximum memory floor, the MLP won 28 of 32 rounds. Full generation still uses both CPU and HTP.
 

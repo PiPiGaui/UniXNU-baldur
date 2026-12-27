@@ -18,7 +18,9 @@ static struct {
     void *dl, *w;
     uint64_t handle, bytes, calls, elapsed;
     uint64_t packed, hits, copied, pack_ns;
+    uint64_t batches, operators, vectors;
     U features, used, slabs;
+    BhCaps caps;
     b_weight resident[B_WEIGHTS];
     B *slab[B_SLAB_COUNT];
     void *(*alloc)(int,uint32_t,int);
@@ -48,6 +50,11 @@ void baldur_ggml_drop(void) {
     fprintf(stderr,"baldur: packed=%llu hits=%llu copied=%llu entries=%u slabs=%u setup_ms=%.3f\n",
         (unsigned long long)b_rpc.packed,(unsigned long long)b_rpc.hits,
         (unsigned long long)b_rpc.copied,b_rpc.used,b_rpc.slabs,b_rpc.pack_ns/1e6);
+#ifdef BALDUR_HEXAGON_QUEUE
+    fprintf(stderr,"baldur: queue=%llu ops=%llu vectors=%llu\n",
+        (unsigned long long)b_rpc.batches,(unsigned long long)b_rpc.operators,
+        (unsigned long long)b_rpc.vectors);
+#endif
     dlclose(b_rpc.dl);
     memset(&b_rpc,0,sizeof(b_rpc));
     pthread_mutex_unlock(&b_lock);
@@ -77,6 +84,7 @@ static void b_begin(void) {
     b_arg arg={&caps,sizeof(caps)};
     GGML_ASSERT(!b_rpc.invoke(b_rpc.handle,0x02000100U,&arg));
     GGML_ASSERT(caps.abi==1 && caps.arch==81 && caps.hvx_bytes==128);
+    b_rpc.caps=caps;
     arg=(b_arg){&b_rpc.features,sizeof(b_rpc.features)};
     if (b_rpc.invoke(b_rpc.handle,0x05000100U,&arg)) b_rpc.features=0;
     b_rpc.w=b_rpc.alloc(25,0,16<<20);
@@ -103,7 +111,12 @@ void baldur_ggml_pack(struct ggml_tensor **weights,size_t count) {
         const struct ggml_tensor *a=weights[i];
         if (a->type!=GGML_TYPE_Q4_0 || !a->buffer || !a->data ||
             ggml_backend_buffer_get_usage(a->buffer)!=GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(a->buffer) || !ggml_is_contiguous(a) ||
+#ifdef BALDUR_HEXAGON_QUEUE
+            strncmp(ggml_backend_buffer_name(a->buffer),"HTP",3) ||
+#else
+            !ggml_backend_buffer_is_host(a->buffer) ||
+#endif
+            !ggml_is_contiguous(a) ||
             a->ne[0]<=0 || a->ne[0]>8192 || a->ne[0]%32 ||
             a->ne[1]<=0 || a->ne[1]>8192 || a->ne[1]%64 || a->ne[2]!=1 || a->ne[3]!=1 ||
             ggml_nbytes(a)>(16U<<20)) continue;
@@ -147,6 +160,40 @@ void baldur_ggml_pack(struct ggml_tensor **weights,size_t count) {
         b_rpc.used,b_rpc.slabs,(unsigned long long)b_rpc.packed,b_rpc.pack_ns/1e6);
     pthread_mutex_unlock(&b_lock);
 }
+
+#ifdef BALDUR_HEXAGON_QUEUE
+/* Narrow C ABI between the Darwin ggml-hexagon queue and the same
+ * FastRPC client. This build has no ggml-cpu mul_mat interception. */
+static void b_q4(const struct ggml_tensor *,const void *,float *);
+int baldur_ggml_device(unsigned *workers);
+void baldur_ggml_project(void *w,const float *x,float *y,U n,U k);
+void baldur_ggml_ack(U ops,uint64_t vectors);
+
+void baldur_ggml_ack(U ops,uint64_t vectors) {
+    pthread_mutex_lock(&b_lock);
+    ++b_rpc.batches;
+    b_rpc.operators+=ops;
+    b_rpc.vectors+=vectors;
+    pthread_mutex_unlock(&b_lock);
+}
+
+int baldur_ggml_device(unsigned *workers) {
+    pthread_mutex_lock(&b_lock);
+    if (!b_rpc.handle) b_begin();
+    *workers=b_rpc.caps.workers;
+    int arch=(int)b_rpc.caps.arch;
+    pthread_mutex_unlock(&b_lock);
+    return arch;
+}
+
+void baldur_ggml_project(void *w,const float *x,float *y,U n,U k) {
+    struct ggml_tensor t={.type=GGML_TYPE_Q4_0,.ne={k,n,1,1},
+        .nb={18,(k/32)*18,n*(k/32)*18,n*(k/32)*18},.data=w};
+    block_q8_0 q8[8192/32];
+    type_traits_cpu[GGML_TYPE_Q8_0].from_float(x,q8,k);
+    b_q4(&t,q8,y);
+}
+#endif
 
 static B *b_weight_tile(const struct ggml_tensor *a,U n,U k,size_t bytes) {
     if (!(b_rpc.features&BH_FEATURE_Q4_TILE) || n%64) return NULL;

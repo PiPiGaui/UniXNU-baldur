@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175o (records/2026-12-27-r175o.md) The new --hexagon build selects upstream ggml-hexagon scheduling with a synchronous Darwin transport and no CPU mul_mat hook. Unchanged R175m kernel and R175n v81 skel. Disable KV offload in simple and bench.",
   "R175n (records/2026-12-27-r175n.md) User-space update on R175m with v81 eight-worker skel, 5 s service idle release. Kept stock MLModel and kernel unchanged. Independent llama.cpp CPU backend has an opt-in FastRPC callback.",
   "R175m (records/2026-12-27-r175m.md) VM16K with the R175m kernel, v81 eight-worker skel, 750 us sparse listener, five-second idle release, automatic scheduler, automatic MEMLAT, scratch depth 4, scratch remapping on, internal 165 Hz and standby mode 3.",
   "R175l (records/2026-12-27-r175l.md) R175l VM16K, stock MLModel, unchanged R175j daemon and R175i skel, five-second idle release, baldur_ane_scratch_depth=4 and internal mode 3.",
@@ -193,6 +194,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175o (records/2026-12-27-r175o.md) HTP0 model buffer 1512 MiB plus 1585446912 bytes in 14 packed slabs. No repeated weight copies during 9604 tg16 projections. Fixed DDR floor reached 5333000 kHz, then automatic mode restored.",
   "R175n (records/2026-12-27-r175n.md) Fourteen immutable imports of page-aligned slabs hold 1585446912 additional bytes. Released before model destruction. Weights are packed once with no expansion of the 18-byte Q4_0 blocks.",
   "R175m (records/2026-12-27-r175m.md) After successful native mapping destruction, at most eight private auxiliary backings can be remapped and cleared for the originating task, thread and connection. The extended run logged 32928 remaps, 32932 deliveries and zero preparation failures.",
   "R175l (records/2026-12-27-r175l.md) A task, thread and IOSurface connection may prepare up to four fresh named allocations of at most 4096 B, each delivered once. Observed 66756 deliveries out of 66822 advance allocations during the short runs and comparison groups.",
@@ -873,7 +875,7 @@ evidence = [
 id = "npu"
 status = "implemented"
 components = []
-paths = ["package/BaldurCdsp/**", "package/BaldurHTP/**", "package/BaldurANE/**", "package/BaldurPlatformIpc/BaldurIpcc.cpp", "scripts/build-baldur-cdsp.py", "scripts/build-baldur-cdsp-userspace.sh", "scripts/build-baldur-ane-daemon.sh", "scripts/baldur-ggml.h", "scripts/build-baldur-htp.sh", "scripts/build-baldur-llama.py", "scripts/libcdsprpc.c", "scripts/cdsp-smoke.c", "scripts/check-baldur-r173-cdsp.py"]
+paths = ["package/BaldurCdsp/**", "package/BaldurHTP/**", "package/BaldurANE/**", "package/BaldurPlatformIpc/BaldurIpcc.cpp", "scripts/build-baldur-cdsp.py", "scripts/build-baldur-cdsp-userspace.sh", "scripts/build-baldur-ane-daemon.sh", "scripts/baldur-ggml.h", "scripts/baldur-hexagon.py", "scripts/baldur-htp-queue.h", "scripts/build-baldur-htp.sh", "scripts/build-baldur-llama.py", "scripts/libcdsprpc.c", "scripts/cdsp-smoke.c", "scripts/check-baldur-r173-cdsp.py"]
 inputs = [
   "SM8850P (Kaanapali) Qualcomm Hexagon HTP v81 NPU (CDSP PAS ID 37 cdsp_dtb + PAS ID 18 cdsp, shared IPCC SPI 246, SMP2P HANDOVER, Apps-SMMU compute-cb@1 sid_pos=56 / 34-bit DMA, GLINK fastrpcglink-apps-dsp, read-only UFS LUN 4 dsp_b:/cdsp/fastrpc_shell_unsigned_3).",
   "Stock macOS 27.3 AppleNeuralEngine.framework _ANEVirtualClient -> AppleVirtIONeuralEngineDevice -> /Library/UniXNU/baldur-aned -> /usr/local/lib/libcdsprpc.dylib -> /usr/local/lib/hexagon/libbaldur_htp_skel.so.",
@@ -887,6 +889,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R175o (records/2026-12-27-r175o.md) HTP0 dispatches Q4_0 projections with Q8_0 inputs through libcdsprpc. The 28-layer model generated the same nine tokens as CPU. The queue reported 1260 batches, 1764 ops and 2729 vectors. Other operations stay on CPU.",
   "R175n (records/2026-12-27-r175n.md) Added Q4_TILE with HVX vrmpy and FP32 accumulation. The two 3B decode runs reached 7.35 and 7.62 tok/s. All 1571 projections hit the resident store on each run. CPU remained faster. Upstream ggml-hexagon queue support is separate work.",
   "R175m (records/2026-12-27-r175m.md) Unconfigured MLModel on battery beat CPUOnly for all 120 TestMlp256 and 36 standalone LM head rounds. Median paired speedups were 2.020x and 1.543x. Logs confirmed 12480 sparse HTP replies and 864 head evaluations. A validated diagonal plus permuted projection can stay in HVX registers. General sparse fallback retained.",
   "R175l (records/2026-12-27-r175l.md) Stock CoreML reached 12/12 and 11/12 wins on the LM head, 14/16 and 16/16 on TestMlp256 for varied and fixed input. All maximum indices matched. Full hybrid inference reproduced nine M4 Max IDs with 429 HTP evaluations at 809.6 ms per step. The fast CPU cases still need work.",
@@ -937,6 +940,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175o (records/2026-12-27-r175o.md) Both build options compiled in fresh directories from the same llama.cpp revision. The new path uses upstream host descriptors, disables stub execution and retains the existing eight-worker v81 skel.",
   "R175n (records/2026-12-27-r175n.md) Rebuilt the single-worker and eight-worker skels. Updated the reproducible llama.cpp build for packing at load and unmapping at model destruction. No boot partition changes.",
   "R175m (records/2026-12-27-r175m.md) The R175m VM16K image passed W01 and W04, header comparison, three AVB properties and 2368 B VBMeta. Boot B matched two separate 96 MiB reads both before and after the update.",
   "R175l (records/2026-12-27-r175l.md) R175k trial and R175l both passed VM16K, W01/W04, three AVB properties and 2368 B VBMeta. Two independent 96 MiB backups and two readbacks matched for each update.",
@@ -995,6 +999,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175o (records/2026-12-27-r175o.md) Three four-thread tg16 samples averaged 7.273448 tok/s on the hybrid path and 14.010408 on CPU. With the high floor these were 7.465621 and 12.878762. CDSP maps=0 close=61/0 after exit. Host sanitizer suites passed.",
   "R175n (records/2026-12-27-r175n.md) Host suites and QuRT ELF checks passed. Exact synthetic results for 576 rows. Three tg16 runs averaged 7.756 tok/s via HTP and 15.044 on CPU with four threads. CDSP maps and failures were zero after release.",
   "R175m (records/2026-12-27-r175m.md) Host and sanitizer suites, 1024 byte routing permutations and QuRT ELF checks for both builds passed. Twelve two-second idle pairs with 1260 HTP evaluations and 12 independent smoke passes. Added the default benchmark argument to test the stock CoreML loader with no explicit device selection.",
   "R175l (records/2026-12-27-r175l.md) Host and sanitizer suites passed. Twelve two-second idle pairs produced 1260 HTP evaluations and 12 standalone smoke passes. No relay failures or timeouts. Under startup load the first four MLP rounds lost to CPUOnly.",

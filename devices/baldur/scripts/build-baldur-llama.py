@@ -17,6 +17,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='local llama.cpp Git checkout containing ' + REV)
     parser.add_argument('output', type=Path, help='new output directory outside the checkout')
+    parser.add_argument('--hexagon', action='store_true',
+                        help='use upstream ggml-hexagon scheduling and the Darwin FastRPC transport')
     args = parser.parse_args()
     base = args.output.resolve()
     base.mkdir(parents=True, exist_ok=False)
@@ -28,7 +30,8 @@ def main():
     s = cpu.read_text()
     at = s.index('void ggml_compute_forward_mul_mat(')
     start = s.rfind('\n', 0, at) + 1
-    s = s[:start] + '#include "baldur-ggml.h"\n' + s[start:]
+    mode = '#define BALDUR_HEXAGON_QUEUE 1\n' if args.hexagon else ''
+    s = s[:start] + mode + '#include "baldur-ggml.h"\n' + s[start:]
     for path in (ROOT / 'scripts/baldur-ggml.h', ROOT / 'package/BaldurHTP/bh.h'):
         cpu.with_name(path.name).write_bytes(path.read_bytes())
     barrier = s.index('    ggml_barrier(params->threadpool);', s.index('void ggml_compute_forward_mul_mat('))
@@ -47,7 +50,9 @@ def main():
         return;
     }
 '''
-    cpu.write_text(s[:at] + hook + s[at:])
+    cpu.write_text(s if args.hexagon else s[:at] + hook + s[at:])
+    if args.hexagon:
+        run('python3', ROOT / 'scripts/baldur-hexagon.py', src)
     # Invalidate any packed copies before the source model can be freed
     # and its addresses reused by a second model in the same process.
     model = src / 'src/llama-model.cpp'
@@ -70,6 +75,7 @@ def main():
     at = s.index('\n', s.index('model_params.n_gpu_layers = ngl;'))
     simple.write_text(s[:at] + '\n    model_params.use_extra_bufts = false;' + s[at:])
     run('cmake', '-S', src, '-B', build, '-DCMAKE_BUILD_TYPE=Release',
+        '-DGGML_HEXAGON=' + ('ON' if args.hexagon else 'OFF'), '-DGGML_HEXAGON_STUB=OFF',
         '-DBUILD_SHARED_LIBS=OFF', '-DGGML_METAL=OFF', '-DGGML_OPENMP=OFF',
         '-DGGML_BLAS=OFF', '-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod',
         '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_SERVER=OFF', '-DLLAMA_BUILD_TESTS=OFF',
