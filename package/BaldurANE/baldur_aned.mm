@@ -3051,7 +3051,12 @@ int main(int argc, char **argv) {
     auto *slots = reinterpret_cast<BanSharedSlot *>(addr);
     BanPayload *packets = bytes >= BAN_MAPPING_BYTES
         ? reinterpret_cast<BanPayload *>(slots + BAN_SLOT_COUNT) : nullptr;
-    if (packets) cfg.reserved = BAN_PAYLOAD_FLAG;
+    BanMailbox *box=nullptr;
+    if (packets) {
+        cfg.reserved=BAN_PAYLOAD_FLAG;
+        cfg.reserved2=BAN_POLL_ABI;
+        box=reinterpret_cast<BanMailbox *>(packets+BAN_SLOT_COUNT);
+    }
     kr = IOConnectCallStructMethod(conn, BAN_DAEMON_READY, &cfg, sizeof(cfg), nullptr, nullptr);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "baldur-aned: BAN_DAEMON_READY failed kr=0x%x\n", kr);
@@ -3069,10 +3074,27 @@ int main(int argc, char **argv) {
     fflush(stderr);
 
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    bool hot=false;
+    if (box && __atomic_load_n(&box->abi,__ATOMIC_ACQUIRE)!=BAN_POLL_ABI) box=nullptr;
     while (!gStop) {
         uint64_t req[4] = {};
         uint32_t cnt = 4U;
-        kr = IOConnectCallScalarMethod(conn, BAN_WAIT_REQ, nullptr, 0U, req, &cnt);
+        bool posted=false;
+        if (hot && box) {
+            const uint64_t end=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+300000;
+            __atomic_store_n(&box->port,BAN_PORT_LISTEN,__ATOMIC_RELEASE);
+            while (__atomic_load_n(&box->port,__ATOMIC_ACQUIRE)==BAN_PORT_LISTEN &&
+                   clock_gettime_nsec_np(CLOCK_UPTIME_RAW)<end) { }
+            // The producer wins the race with timeout only if we must
+            // consume its message. Never leave a pending receive behind.
+            uint32_t state=__atomic_exchange_n(&box->port,BAN_PORT_CLOSED,__ATOMIC_ACQ_REL);
+            if (state==BAN_PORT_POSTED) {
+                memcpy(req,box->args,sizeof(req));
+                posted=true;
+            }
+        }
+        hot=false;
+        kr = posted ? KERN_SUCCESS : IOConnectCallScalarMethod(conn, BAN_WAIT_REQ, nullptr, 0U, req, &cnt);
         if (kr == kIOReturnTimeout) {
             std::lock_guard<std::mutex> lk(gState.mu);
             gState.htp.maybeReleaseIdle();
@@ -3096,8 +3118,10 @@ int main(int argc, char **argv) {
         size_t outLen = BAN_OUTPUT_MAX;
         uint64_t before=gState.htp.replies, begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         kern_return_t res = dispatchSlot(cid, slot, &outLen);
-        if (gState.htp.replies>before)
+        if (gState.htp.replies>before) {
             gState.htp.relayNs+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
+            hot=res==KERN_SUCCESS && gActiveReq.packet && gActiveReq.packet->outputCount==1;
+        }
         gActiveReq = {};
         if (outLen > BAN_OUTPUT_MAX) {
             res = kIOReturnBadArgument;
@@ -3106,6 +3130,14 @@ int main(int argc, char **argv) {
         std::atomic_thread_fence(std::memory_order_release);
 
         uint64_t done[4] = { id, idx, static_cast<uint64_t>(outLen), static_cast<uint32_t>(res) };
+        if (posted) {
+            auto &ack=box->replies[idx];
+            ack.size=static_cast<uint32_t>(outLen);
+            ack.status=static_cast<uint32_t>(res);
+            uint32_t state=BAN_REPLY_WAIT;
+            if (__atomic_compare_exchange_n(&ack.state,&state,BAN_REPLY_READY,false,
+                    __ATOMIC_RELEASE,__ATOMIC_RELAXED)) continue;
+        }
         kr = IOConnectCallScalarMethod(conn, BAN_COMPLETE_REQ, done, 4U, nullptr, nullptr);
         if (kr == kIOReturnAborted) continue;
         if (kr != KERN_SUCCESS) {

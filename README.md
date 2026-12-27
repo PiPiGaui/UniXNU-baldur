@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175i](records/2026-12-27-r175i.md) 独立 LM 头在系统 CoreML 下、TestMlp256 在可选 BaldurANESession 下各赢得全部 24 轮对比（固定和轮换输入各 12 轮），轮换输入时的配对加速中位数分别为 1.44×、1.81×。系统默认 MLModel 的 MLP 仍慢于 CPU。
+**最近一次真机验证**　[R175j](records/2026-12-27-r175j.md) Y700 的 ANE 短请求已用共享队列直接收发，8016 次转发无错误或超时。开机负载回落后，默认 MLModel 的 LM 头赢 11/12 轮，TestMlp256 用时 167 µs，CPU 为 139 µs。
+
+**R175i 记录**　[R175i](records/2026-12-27-r175i.md) 独立 LM 头在系统 CoreML 下、TestMlp256 在可选 BaldurANESession 下各赢得全部 24 轮对比（固定和轮换输入各 12 轮），轮换输入时的配对加速中位数分别为 1.44×、1.81×。系统默认 MLModel 的 MLP 仍慢于 CPU。
 
 **R175h 记录**　[R175h](records/2026-12-27-r175h.md) Y700 的稀疏 MLP 已连续在 HVX 上运行，440 次预测共发起 5 次 FastRPC。独立 LM 头固定输入六轮均快于 CPU，改换输入后十轮赢八轮。TestMlp256 仍慢于 CPU。
 
@@ -570,7 +572,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175i](records/2026-12-27-r175i.md) On the Y700, the standalone LM head through CoreML and TestMlp256 through the optional BaldurANESession each beat CPUOnly in 12 fixed and 12 varied rounds. Median paired speedups with varied inputs were 1.44× and 1.81× respectively. The default MLModel route still trails the CPU on this MLP.
+**Last device test**　[R175j](records/2026-12-27-r175j.md) The Y700 handled 8,016 ANE requests without relay errors or timeouts. After startup the stock CoreML LM head won 11 of 12 rounds. TestMlp256 took 167 µs versus 139 µs on CPUOnly.
+
+**R175i baseline**　[R175i](records/2026-12-27-r175i.md) On the Y700, the standalone LM head through CoreML and TestMlp256 through the optional BaldurANESession each beat CPUOnly in 12 fixed and 12 varied rounds. Median paired speedups with varied inputs were 1.44× and 1.81× respectively. The default MLModel route still trails the CPU on this MLP.
 
 **R175h baseline**　[R175h](records/2026-12-27-r175h.md) The Y700 ran 440 sparse MLP predictions on HVX in five FastRPC calls. The standalone LM head won all six fixed-input comparisons and eight of ten varied-input comparisons. TestMlp256 still trails the CPU.
 
