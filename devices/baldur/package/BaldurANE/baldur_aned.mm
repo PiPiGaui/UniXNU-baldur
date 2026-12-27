@@ -23,7 +23,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <pthread/qos.h>
 #include <string>
+#include <thread>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,9 +118,75 @@ struct HtpBackend {
         return p;
     }
 
+    /* One in-flight sparse graph at a time. Keep the FastRPC call alive
+     * for a short burst. The worker never touches MIL or IOSurface state. */
+    std::thread stream;
+    std::atomic<bool> streamDone{true};
+    const void *streamPlan = nullptr;
+    int streamResult = 0;
+    uint32_t posted = 0;
+    uint64_t replies = 0, bursts = 0;
+    uint64_t sparseTicks=0, sparseNs=0, directReplies=0, relayNs=0;
+
+    void finishBurst() {
+        if (!stream.joinable()) return;
+        if (!streamDone.load(std::memory_order_acquire))
+            __atomic_store_n(static_cast<uint32_t *>(dmaX.ptr), UINT32_MAX, __ATOMIC_RELEASE);
+        stream.join();
+        streamPlan = nullptr;
+    }
+
+    const void *runSparse(const std::vector<uint8_t> &plan, const void *src, size_t nx, size_t ny) {
+        if (plan.empty() || !live || !src) return nullptr;
+        for (int trial = 0; trial < 2; ++trial) {
+            if (streamDone.load(std::memory_order_acquire) || streamPlan != plan.data())
+                finishBurst();
+            const bool start = !stream.joinable();
+            if (start) {
+                if (!ensureDma(dmaX, nx+BH_LINE) || !ensureDma(dmaY, ny+BH_LINE) ||
+                    !ensureDma(dmaW, plan.size())) return nullptr;
+                memcpy(dmaW.ptr, plan.data(), plan.size());
+                streamPlan = plan.data();
+                posted = 0;
+                __atomic_store_n(static_cast<uint32_t *>(dmaY.ptr), 0U, __ATOMIC_RELEASE);
+            }
+            auto *x = static_cast<uint8_t *>(dmaX.ptr);
+            auto *y = static_cast<uint8_t *>(dmaY.ptr);
+            memcpy(x+BH_LINE, src, nx);
+            const uint32_t seq = ++posted;
+            __atomic_store_n(reinterpret_cast<uint32_t *>(x), seq, __ATOMIC_RELEASE);
+            if (start) {
+                streamDone.store(false, std::memory_order_release);
+                ++bursts;
+                stream = std::thread([this,nx,ny,nw=plan.size()] {
+                    RemoteArg a[3] = {};
+                    a[0].buf = {dmaX.ptr, nx+BH_LINE};
+                    a[1].buf = {dmaW.ptr, nw};
+                    a[2].buf = {dmaY.ptr, ny+BH_LINE};
+                    streamResult = invoke64(skelHandle, 0x07020100U, a);
+                    streamDone.store(true, std::memory_order_release);
+                });
+            }
+            for (unsigned spin=0;;++spin) {
+                if (__atomic_load_n(reinterpret_cast<uint32_t *>(y), __ATOMIC_ACQUIRE) == seq) {
+                    sparseTicks+=reinterpret_cast<uint32_t *>(y)[1];
+                    ++replies;
+                    lastUseSec = nowSec();
+                    return y+BH_LINE;
+                }
+                if (streamDone.load(std::memory_order_acquire)) break;
+                if ((spin & 0xffffU) == 0xffffU) std::this_thread::yield();
+            }
+            finishBurst();
+            if (streamResult) break;
+        }
+        return nullptr;
+    }
+
     /* Tensor storage belongs to a compiled model. Drop its references
      * before any model replacement, eviction or idle session release. */
     void clearResident() {
+        finishBurst();
         for (auto &slot : resident) {
             if (slot.ptr) rpcFree(slot.ptr);
             slot = {};
@@ -226,6 +294,13 @@ struct HtpBackend {
     void releaseSession() {
         if (!live && !skelHandle) return;
         freeDma();
+        if (replies) {
+            fprintf(stderr,"baldur-aned: sparse HTP replies=%llu FastRPC=%llu direct=%llu dsp_us=%.2f rpc_us=%.2f dispatch_us=%.2f\n",
+                (unsigned long long)replies,(unsigned long long)bursts,(unsigned long long)directReplies,
+                sparseTicks/(19.2*replies),sparseNs/(1000.*replies),relayNs/(1000.*replies));
+            sparseTicks=sparseNs=directReplies=relayNs=0;
+            replies=bursts=0;
+        }
         if (live && close64 && skelHandle) {
             close64(skelHandle);
         }
@@ -332,6 +407,8 @@ struct HtpBackend {
 /* ---- Compiled MIL Model Store ---- */
 
 struct Procedure {
+    mutable bool triedSparse=false;
+    mutable std::vector<uint8_t> sparse,input;
     baldur::Mil mil;
     baldur::BaldurHtpGraph graph;
     std::vector<uint32_t> inputs, outputs; // indices into model-wide symbol tables
@@ -365,6 +442,7 @@ struct ActiveReqCtx {
     io_connect_t conn = IO_OBJECT_NULL;
     uint64_t     reqId = 0;
     uint64_t     slotIdx = 0;
+    BanPayload  *packet = nullptr;
 };
 
 thread_local ActiveReqCtx gActiveReq;
@@ -700,7 +778,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
     const size_t xBytes = ((M * K * 2U + 127U) & ~size_t(127U));
     void *px = nullptr;
     std::vector<uint8_t> xInline;
-    if (xBytes > 65536U) {
+    if (mapped || xBytes > 65536U) {
         px = gState.htp.ensureDma(gState.htp.dmaX, xBytes);
         if (!px) return false;
         memcpy(px, xFp16, M * K * 2U);
@@ -757,7 +835,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         }
 
         void *py = nullptr;
-        if (yBytes > 65536U) {
+        if (mapped || yBytes > 65536U) {
             py = gState.htp.ensureDma(gState.htp.dmaY, yBytes);
             if (!py) return false;
         } else {
@@ -812,6 +890,84 @@ static std::vector<size_t> computeStrides(const baldur::D &shape) {
 
 /* ---- Execute lowered BaldurHtpGraph on Hexagon HTP v81 (or exact fallback) ---- */
 
+/* Only accept chains of FP16 linear layers with contiguous 64-row
+ * input and output matrices. Constants are packed once per procedure. */
+static bool packSparsePlan(const baldur::BaldurHtpGraph &g, std::vector<uint8_t> &out) {
+    if (g.inputs.size()!=1 || g.outputs.size()!=1 || g.steps.empty()) return false;
+    BhSparse hdr = {};
+    std::vector<BhRow> rows;
+    auto words = [](const baldur::Tensor &a) -> size_t {
+        if (a.cpad || a.type!=baldur::F16 || a.shape.empty()) return 0;
+        size_t n=1;
+        for (int d : a.shape) {
+            if (d<=0 || n>BH_COLS*BH_BATCH/static_cast<size_t>(d)) return 0;
+            n*=d;
+        }
+        return n;
+    };
+    auto contiguous = [&](const baldur::Tensor &a) {
+        if (!words(a) || a.shape.back()%32) return false;
+        if (a.strides.empty()) return true;
+        if (a.strides.size()!=a.shape.size()) return false;
+        int stride=1;
+        for (size_t i=a.shape.size();i--;) {
+            if (a.shape[i]>1 && a.strides[i]!=stride) return false;
+            stride*=a.shape[i];
+        }
+        return true;
+    };
+    uint32_t last=g.inputs.front();
+    if (!contiguous(g.tensors[last]) || !contiguous(g.tensors[g.outputs.front()])) return false;
+    for (const auto &st : g.steps) {
+        if (st.x.empty() || st.x[0]!=last || st.y.size()!=1) return false;
+        const auto &a=g.tensors[last];
+        last=st.y[0];
+        const auto &b=g.tensors[last];
+        const size_t na=words(a), nb=words(b);
+        if (!na || !nb) return false;
+        if (st.code==baldur::Reshape && na==nb) continue;
+        if (st.code==baldur::Relu && hdr.layers && na==nb) {
+            hdr.relu|=1U<<(hdr.layers-1);
+            continue;
+        }
+        if (st.code!=baldur::Linear || st.x.size()<2 || st.x.size()>3 || hdr.layers>=BH_LAYERS)
+            return false;
+        const auto &w=g.tensors[st.x[1]];
+        const unsigned k=a.shape.back(), n=b.shape.back();
+        if (na!=BH_BATCH*k || nb!=BH_BATCH*n || (k%64) || (n%64) ||
+            w.type!=baldur::F16 || w.cpad || w.lut.valid() || w.shape.size()!=2 ||
+            w.shape[0]!=static_cast<int>(n) || w.shape[1]!=static_cast<int>(k) ||
+            w.data.size()!=2*n*k || rows.size()+n>2048) return false;
+        if (!hdr.layers) hdr.k=k;
+        else if (hdr.n[hdr.layers-1]!=k) return false;
+        hdr.n[hdr.layers++]=n;
+        const auto *data=reinterpret_cast<const uint16_t *>(w.data.data());
+        const uint16_t *bias=nullptr;
+        if (st.x.size()==3) {
+            const auto &bt=g.tensors[st.x[2]];
+            if (bt.type!=baldur::F16 || bt.data.size()!=2*n) return false;
+            bias=reinterpret_cast<const uint16_t *>(bt.data.data());
+        }
+        for (unsigned index=0;index<n;++index) {
+            const unsigned j=bh_channel(index);
+            BhRow row={};
+            if (bias) row.bias=fp16ToFp32(bias[j]);
+            for (unsigned c=0;c<k;++c) {
+                const uint16_t h=data[j*k+c];
+                if (!(h&0x7fffU)) continue;
+                if (row.count==BH_DEGREE || (h&0x7c00U)==0x7c00U) return false;
+                row.pairs[row.count++]={static_cast<uint16_t>(bh_channel(c)),h};
+            }
+            rows.push_back(row);
+        }
+    }
+    if (last!=g.outputs.front() || !hdr.layers) return false;
+    out.resize(sizeof(hdr)+rows.size()*sizeof(BhRow));
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    memcpy(out.data()+sizeof(hdr),rows.data(),rows.size()*sizeof(BhRow));
+    return true;
+}
+
 bool executeProcedure(const Procedure &model,
                           const std::vector<uint32_t> &inSurfaces,
                           const std::vector<uint32_t> &outSurfaces,
@@ -821,6 +977,52 @@ bool executeProcedure(const Procedure &model,
     if (inSurfaces.size() < g.inputs.size() || outSurfaces.size() < g.outputs.size()) {
         return false;
     }
+
+    auto &backend=gState.htp;
+    if (backend.ensureLive() && (backend.features & BH_FEATURE_SPARSE)) {
+        if (!model.triedSparse) {
+            model.triedSparse=true;
+            packSparsePlan(g,model.sparse);
+        }
+        if (!model.sparse.empty()) {
+            BhSparse hdr;
+            memcpy(&hdr,model.sparse.data(),sizeof(hdr));
+            const size_t nx=BH_LINE*hdr.k, ny=BH_LINE*hdr.n[hdr.layers-1];
+            model.input.resize(nx);
+            auto transfer=[&](uint32_t sid, uint32_t op, void *ptr, size_t bytes) {
+                uint64_t args[6]={gActiveReq.reqId,gActiveReq.slotIdx,sid,op,0,bytes}, total=0;
+                uint32_t count=1;
+                bool read=op==BAN_SURF_READ;
+                size_t reply=bytes;
+                auto kr=IOConnectCallMethod(gActiveReq.conn,BAN_DAEMON_SURFACE_IO,
+                    args,6U,read?nullptr:ptr,read?0:bytes,&total,&count,
+                    read?ptr:nullptr,read?&reply:nullptr);
+                return kr==KERN_SUCCESS && (!read || reply==bytes);
+            };
+            auto *packet=gActiveReq.packet;
+            const bool direct=packet && packet->inputSid==inSurfaces[0] &&
+                packet->inputSize>=nx && ny<=BAN_PAYLOAD_CAP;
+            if (direct || transfer(inSurfaces[0],BAN_SURF_READ,model.input.data(),nx)) {
+                uint64_t begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                const void *result=backend.runSparse(model.sparse,direct?packet->input:model.input.data(),nx,ny);
+                backend.sparseNs+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
+                if (result && direct) {
+                    ++backend.directReplies;
+                    memcpy(packet->output[0],result,ny);
+                    packet->outputSid[0]=outSurfaces[0];
+                    packet->outputSize[0]=ny;
+                    packet->outputCount=1;
+                }
+                if (result && (direct || transfer(outSurfaces[0],BAN_SURF_WRITE,const_cast<void *>(result),ny))) {
+                    if (outRanOnHtp) *outRanOnHtp=true;
+                    if (gVerbose) fprintf(stderr,"baldur-aned: sparse replies=%llu bursts=%llu\n",
+                        (unsigned long long)backend.replies,(unsigned long long)backend.bursts);
+                    return true;
+                }
+            }
+        }
+    }
+    backend.finishBurst();
 
     /* Decode inputs and small constants into FP32 tensor table; keep large FP16/LUT4
      * weight matrices compact and stream directly into zero-copy HTP DMA buffers! */
@@ -967,7 +1169,6 @@ bool executeProcedure(const Procedure &model,
     }
 
     /* Execute lowered BHG1 steps, dispatching Conv1x1/Linear/Matmul/Activations/Eltwise on Hexagon HTP v81 */
-    (void)gState.htp.ensureLive();
     /* A dense linear chain can keep all intermediates on the DSP.
      * Only claim a whole graph when every edge is accounted for. */
     auto linearPlan = [&]() -> bool {
@@ -1673,6 +1874,36 @@ bool executeProcedure(const Procedure &model,
     }
 
     /* Write outputs back to IOSurfaces (respecting E5RT tensor_buffer strides when set) */
+    /* E5RT can expose an entire vector as a width-one byte view.
+     * Send only the scores and let the owner scatter into its own rows. */
+    auto *packet=gActiveReq.packet;
+    if (packet && !g.outputs.empty() && g.outputs.size()<=BAN_PAYLOAD_OUTPUTS &&
+        outSurfaces.size()==g.outputs.size()) {
+        bool eligible=true;
+        for (size_t i=0;i<g.outputs.size();++i) {
+            const auto tid=g.outputs[i];
+            const auto &t=g.tensors[tid];
+            size_t n=elemCount(t);
+            if (t.type!=baldur::F16 || t.shape.size()<2 || t.shape.back()!=1 ||
+                !t.strides.empty() || !n || n>BAN_PAYLOAD_CAP/2 || vals[tid].size()!=n || !outSurfaces[i]) {
+                eligible=false;
+                break;
+            }
+        }
+        if (eligible) {
+            for (size_t i=0;i<g.outputs.size();++i) {
+                const auto &v=vals[g.outputs[i]];
+                auto *dest=reinterpret_cast<uint16_t *>(packet->output[i]);
+                for (size_t k=0;k<v.size();k++) dest[k]=fp32ToFp16(v[k]);
+                packet->outputSid[i]=outSurfaces[i];
+                packet->outputSize[i]=v.size()*2;
+                packet->columns|=1U<<i;
+            }
+            packet->outputCount=g.outputs.size();
+            if (outRanOnHtp) *outRanOnHtp=ranOnHtp;
+            return true;
+        }
+    }
     for (size_t i = 0; i < g.outputs.size(); ++i) {
         const uint32_t tid = g.outputs[i];
         const auto &t = g.tensors[tid];
@@ -2620,7 +2851,8 @@ kern_return_t dispatchSlot(uint64_t clientID,
             }
 
             if (ok) {
-                fprintf(stderr, "baldur-aned: EVALUATE(0x13) OK! handle=0x%llx in=%zu out=%zu htp_live=%d ran_on_htp=%d\n",
+                if (gVerbose || !gState.htp.stream.joinable())
+                    fprintf(stderr, "baldur-aned: EVALUATE(0x13) OK! handle=0x%llx in=%zu out=%zu htp_live=%d ran_on_htp=%d\n",
                         static_cast<unsigned long long>(ph), inIds.size(), outIds.size(),
                         gState.htp.live ? 1 : 0, ranOnHtp ? 1 : 0);
             } else {
@@ -2769,6 +3001,9 @@ int main(int argc, char **argv) {
     }
 
     auto *slots = reinterpret_cast<BanSharedSlot *>(addr);
+    BanPayload *packets = bytes >= BAN_MAPPING_BYTES
+        ? reinterpret_cast<BanPayload *>(slots + BAN_SLOT_COUNT) : nullptr;
+    if (packets) cfg.reserved = BAN_PAYLOAD_FLAG;
     kr = IOConnectCallStructMethod(conn, BAN_DAEMON_READY, &cfg, sizeof(cfg), nullptr, nullptr);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "baldur-aned: BAN_DAEMON_READY failed kr=0x%x\n", kr);
@@ -2785,6 +3020,7 @@ int main(int argc, char **argv) {
             gState.htp.idleReleaseSec);
     fflush(stderr);
 
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     while (!gStop) {
         uint64_t req[4] = {};
         uint32_t cnt = 4U;
@@ -2807,9 +3043,13 @@ int main(int argc, char **argv) {
         BanSharedSlot &slot = slots[idx];
         std::atomic_thread_fence(std::memory_order_acquire);
 
-        gActiveReq = { conn, id, idx };
+        gActiveReq = { conn, id, idx,
+            packets && slot.meta.reserved==BAN_PAYLOAD_FLAG ? packets+idx : nullptr };
         size_t outLen = BAN_OUTPUT_MAX;
+        uint64_t before=gState.htp.replies, begin=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         kern_return_t res = dispatchSlot(cid, slot, &outLen);
+        if (gState.htp.replies>before)
+            gState.htp.relayNs+=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
         gActiveReq = {};
         if (outLen > BAN_OUTPUT_MAX) {
             res = kIOReturnBadArgument;

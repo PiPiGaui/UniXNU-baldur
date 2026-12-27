@@ -47,5 +47,33 @@ int main(void)
         else j.d.k=K-1;
         assert(shape(j.d,&j.z)==BAD);
     }
-    puts("PASS LUT4 / bias + ReLU / 8 partitions");
+    /* A non-symmetric permutation catches channel reversal in the
+     * six-stage transpose. Check two consecutive packed layers. */
+    struct { BhSparse spec; BhRow rows[128]; } plan = {
+        .spec = { .layers=2, .k=64, .n={64,64}, .relu=1 }
+    };
+    static B scratch[SLICE] __attribute__((aligned(128)));
+    H input[64*64], output[64*64];
+    for(U i=0;i<64;i++) {
+        U idx=bh_channel(i), src=bh_channel((11*i+17)%64);
+        assert(bh_channel(idx)==i);
+        BhRow *u=plan.rows+idx;
+        u->count=1;
+        u->pairs[0].column=src;
+        u->pairs[0].half=bh_half(0.5f);
+        u[64].count=1;
+        u[64].pairs[0].column=idx;
+        u[64].pairs[0].half=bh_half(1.0f);
+        u[64].bias=0.25f;
+    }
+    for(U i=0;i<64*64;i++) input[i]=((int)(i%119)-52)*0.0625f;
+    assert(!bh_sparse_check(&plan.spec,sizeof(plan),sizeof(input),sizeof(output)));
+    assert(!bh_sparse_run(&plan.spec,input,output,scratch));
+    for(U i=0;i<64*64;i++) {
+        float val=input[(i&~63U)+(i*11+17)%64];
+        assert(output[i]==(H)((val>0 ? val*0.5f : 0)+0.25f));
+    }
+    plan.rows[0].pairs[0].column=64;
+    assert(bh_sparse_check(&plan.spec,sizeof(plan),sizeof(input),sizeof(output))==BAD);
+    puts("PASS LUT4 / bias + ReLU / sparse permutation / 8 partitions");
 }

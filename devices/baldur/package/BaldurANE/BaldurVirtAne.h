@@ -49,6 +49,9 @@ enum : uint32_t {
     BAN_OUTPUT_MAX       = 0x1000U,
     BAN_SLOT_BYTES       = 0x12000U, /* 4 KiB meta + 64 KiB in + 4 KiB out */
     BAN_QUEUE_BYTES      = BAN_SLOT_COUNT * BAN_SLOT_BYTES, /* 576 KiB, VM16K aligned */
+    BAN_PAYLOAD_FLAG     = 0x42504631U,
+    BAN_PAYLOAD_CAP      = 32768U,
+    BAN_PAYLOAD_OUTPUTS  = 8U,
 
     BAN_REQUEST_MS       = 10000U, /* Default 10s (tunable via hw.baldur_ane_timeout_ms) */
     BAN_WAIT_MS          = 1000U,
@@ -94,6 +97,20 @@ struct BanSharedSlot {
     BanSlotMeta meta;
     uint8_t     input[BAN_INPUT_MAX];
     uint8_t     output[BAN_OUTPUT_MAX];
+};
+
+/* Optional extension after the unchanged v2 queue, one packet per slot.
+ * Use only for bounded, one-input evaluations. The owner thread copies
+ * the actual content on every call. No cached inference results. */
+struct BanPayload {
+    uint32_t inputSid, inputSize, outputCount, columns;
+    uint32_t outputSid[BAN_PAYLOAD_OUTPUTS], outputSize[BAN_PAYLOAD_OUTPUTS];
+    uint8_t  pad[128U-16U-8U*BAN_PAYLOAD_OUTPUTS];
+    uint8_t  input[BAN_PAYLOAD_CAP];
+    uint8_t  output[BAN_PAYLOAD_OUTPUTS][BAN_PAYLOAD_CAP];
+};
+enum {
+    BAN_MAPPING_BYTES = (BAN_QUEUE_BYTES + sizeof(BanPayload)*BAN_SLOT_COUNT + 16383U) & ~16383U,
 };
 
 /*

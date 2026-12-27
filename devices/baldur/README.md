@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175g](records/2026-12-27-r175g.md) Y700 在 HTP 上直接读取已有 FP16 权重页，LM 头每次从 16 个分块降至 8 个。Llama 3.2 3B 全 28 层平均解码 781.3 ms/步，九个词元与 M4 Max 一致。独立 LM 头六轮中两轮快于 CPU，MLP 仍落后。
+**最近一次真机验证**　[R175h](records/2026-12-27-r175h.md) Y700 的稀疏 MLP 已连续在 HVX 上运行，440 次预测共发起 5 次 FastRPC。独立 LM 头固定输入六轮均快于 CPU，改换输入后十轮赢八轮。TestMlp256 仍慢于 CPU。
+
+**R175g 记录**　[R175g](records/2026-12-27-r175g.md) Y700 在 HTP 上直接读取已有 FP16 权重页，LM 头每次从 16 个分块降至 8 个。Llama 3.2 3B 全 28 层平均解码 781.3 ms/步，九个词元与 M4 Max 一致。独立 LM 头六轮中两轮快于 CPU，MLP 仍落后。
 
 **R175f 记录**　[R175f](records/2026-12-27-r175f.md) Y700 内屏十次唤醒均恢复 165 Hz，双路状态回读正常，连续两帧无欠载。独立 llama.cpp 经 libcdsprpc 调用 v81，九词元与 CPU 一致，短基准仍慢于 CPU。
 
@@ -566,7 +568,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175g](records/2026-12-27-r175g.md) HTP reads existing FP16 model pages directly. The LM head needs eight blocks per evaluation, down from sixteen. The 28-layer Llama 3.2 3B run averaged 781.3 ms per token and matched all nine M4 Max IDs. The standalone LM head won two of six rounds against the CPU. The MLP still trails.
+**Last device test**　[R175h](records/2026-12-27-r175h.md) The Y700 ran 440 sparse MLP predictions on HVX in five FastRPC calls. The standalone LM head won all six fixed-input comparisons and eight of ten varied-input comparisons. TestMlp256 still trails the CPU.
+
+**R175g baseline**　[R175g](records/2026-12-27-r175g.md) HTP reads existing FP16 model pages directly. The LM head needs eight blocks per evaluation, down from sixteen. The 28-layer Llama 3.2 3B run averaged 781.3 ms per token and matched all nine M4 Max IDs. The standalone LM head won two of six rounds against the CPU. The MLP still trails.
 
 **R175f baseline**　[R175f](records/2026-12-27-r175f.md) Ten internal panel wakes returned to 165 Hz with two clean frames and no underruns. Standalone llama.cpp used v81 through libcdsprpc and matched nine CPU tokens. Short benchmarks still trail the CPU.
 

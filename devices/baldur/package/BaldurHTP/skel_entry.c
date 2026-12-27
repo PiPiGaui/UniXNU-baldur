@@ -290,6 +290,60 @@ static int exec_plan(const Op *plan, U cnt,
     return rc;
 }
 
+#ifdef __hexagon__
+#include <hexagon_protos.h>
+/* v81 Qtimer low word, also available in single-worker SDK-free builds. */
+static inline U timer_ticks(void)
+{
+    U ticks;
+    __asm__ volatile("%0 = c30" : "=r"(ticks));
+    return ticks;
+}
+
+/* Method 7 processes a short burst with a single FastRPC mapping. Each
+ * direction owns its payload and its own sequence cache line. A new
+ * request may only be posted after the previous reply has been read. */
+static int sparse_stream(BhRpcArg *p)
+{
+    B *x=p[0].buf.pv, *w=p[1].buf.pv, *y=p[2].buf.pv;
+    U nx=p[0].buf.nLen, nw=p[1].buf.nLen, ny=p[2].buf.nLen;
+    enum { workspace=(2*BH_COLS+128)*BH_LINE };
+    if(!x || !w || !y || nx<=BH_LINE || ny<=BH_LINE ||
+       (((uintptr_t)x|(uintptr_t)y)&127U) || nw>SLICE-workspace) return BAD;
+    BhSparse *s=(BhSparse *)(g_scratch[0]+workspace);
+    __builtin_memcpy(s,w,nw);
+    if(bh_sparse_check(s,nw,nx-BH_LINE,ny-BH_LINE)) return BAD;
+    U in=s->k*BH_LINE, out=s->n[s->layers-1]*BH_LINE;
+    if(qurt_hvx_lock(1)) return BAD;
+    U prev=0, start=timer_ticks(), active=start;
+    int rc=0;
+    for (;;) {
+        Q6_dcinva_A(x);
+        __asm__ volatile("barrier" ::: "memory");
+        U seq=*(volatile U *)x;
+        if(seq==0xffffffffU) break;
+        U now=timer_ticks();
+        /* 19.2 MHz counter, bounded to 4 ms idle or 125 ms total. */
+        if(now-active>=76800U || now-start>=2400000U) break;
+        if(seq==prev) continue;
+        for(U i=0;i<in;i+=64) Q6_dcinva_A(x+BH_LINE+i);
+        __asm__ volatile("barrier" ::: "memory");
+        rc=bh_sparse_run(s,(const H *)(x+BH_LINE),(H *)(y+BH_LINE),g_scratch[0]);
+        if(rc) break;
+        for(U i=0;i<out;i+=64) Q6_dccleana_A(y+BH_LINE+i);
+        __asm__ volatile("barrier" ::: "memory");
+        ((volatile U *)y)[1]=timer_ticks()-now;
+        *(volatile U *)y=seq;
+        Q6_dccleana_A(y);
+        __asm__ volatile("barrier" ::: "memory");
+        prev=seq;
+        active=timer_ticks();
+    }
+    int urc=qurt_hvx_unlock();
+    return rc ? rc : urc;
+}
+#endif
+
 __attribute__((visibility("default")))
 int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
 {
@@ -343,8 +397,24 @@ int baldur_htp_skel_handle_invoke(uint64_t h, uint32_t sc, BhRpcArg *p)
     if (sc == 0x05000100U) {
         if (!p[0].buf.pv || p[0].buf.nLen != sizeof(U)) return BAD;
         *(U *)p[0].buf.pv = BH_FEATURE_LUT4 | BH_FEATURE_FUSED_MM;
+#ifdef __hexagon__
+        *(U *)p[0].buf.pv |= BH_FEATURE_SPARSE;
+#endif
         return 0;
     }
+
+#ifdef __hexagon__
+    if(sc==0x07020100U) {
+#if BH_WORKERS > 1
+        if (__atomic_exchange_n(&busy, 1U, __ATOMIC_ACQUIRE)) return BAD;
+#endif
+        int rc=sparse_stream(p);
+#if BH_WORKERS > 1
+        __atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
+#endif
+        return rc;
+    }
+#endif
 
     /* Method 3: exec_ops (3 in: Op[], X, W; 1 out: Y) */
     if (sc == 0x03030100U) {
