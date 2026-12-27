@@ -1921,6 +1921,20 @@ int main(void) {
     assert(baldur_disp_standby_pre_sleep_hz(BALDUR_DISP_STANDBY_DCS_CLK, 165u) == 0u);
     uint32_t order[2] = { 0, 0 };
     baldur_disp_standby_intf_order(order);
+    assert(baldur_dsi_short_dma_ctrl(0xE1000000u) == 0x14000000u);
+    assert(baldur_dsi_short_dma_ctrl(0x14000000u) == 0x14000000u);
+    struct baldur_disp_wake_frames w = {0};
+    assert(!baldur_disp_wake_sample(&w, 4, 9, true, 8, 0, 0));
+    assert(!baldur_disp_wake_sample(&w, 5, 9, true, 8, 0, 0));
+    assert(!baldur_disp_wake_sample(&w, 5, 10, true, 8, 0, 0) && w.clean == 1);
+    assert(!baldur_disp_wake_sample(&w, 6, 11, true, 0x2008, 0, 0) && !w.valid);
+    assert(!baldur_disp_wake_sample(&w, 7, 12, true, 8, 0x80, 0));
+    assert(!baldur_disp_wake_sample(&w, 8, 13, true, 8, 0, 1));
+    assert(!baldur_disp_wake_sample(&w, 9, 14, false, 8, 0, 0));
+    assert(!baldur_disp_wake_sample(&w, 10, 15, true, 8, 0, 0));
+    assert(!baldur_disp_wake_sample(&w, 0xffffffffu, 20, true, 8, 0, 0));
+    assert(!baldur_disp_wake_sample(&w, 0, 21, true, 8, 0, 0));
+    assert(baldur_disp_wake_sample(&w, 1, 22, true, 8, 0, 0));
     assert(order[0] == 0x00190000u && order[1] == 0x0018F000u);
 
     /* 5. Verify DSI CMD DMA PA is VM16K-aligned and disjoint from BaldurAudio [0xD0000000, 0xD0020000) */

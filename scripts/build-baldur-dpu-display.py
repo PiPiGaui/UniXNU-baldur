@@ -54,7 +54,10 @@ def main() -> None:
         is_c = path.suffix == ".c"
         rec = c_rec if is_c else cpp_rec
         obj = output / (path.stem + ".o")
-        cmd = build_compile_cmd(rec, path, obj, includes, [], c_only=is_c)
+        # Keep W01 auditable across this entire mixed MMIO / state object.
+        # The AArch64 load/store optimizer folds updates into indexed accesses.
+        extra = ["-mllvm", "-aarch64-enable-ldst-opt=false"] if path.stem == "BaldurDpu13" else []
+        cmd = build_compile_cmd(rec, path, obj, includes, extra, c_only=is_c)
         (output / f"{path.stem}.command.json").write_text(json.dumps(cmd, indent=2) + "\n")
         res = subprocess.run(cmd, cwd=rec["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
