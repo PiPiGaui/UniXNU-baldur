@@ -99,6 +99,41 @@ struct HtpBackend {
     };
     Resident resident[8] = {};
 
+    using Slab = baldur::LutData::Slab;
+    std::vector<std::shared_ptr<const Slab>> paletteSlabs;
+    size_t paletteBytes=0, mappedMatrices=0;
+    uint64_t paletteHits=0, paletteCopies=0;
+    bool paletteFull=false;
+
+    static bool packedLayout(const baldur::Tensor &tw,size_t N,size_t K) {
+        const auto &lut=tw.lut;
+        const auto &ls=lut.lutShape;
+        return tw.type==baldur::F16 && lut.indexType==baldur::U4 && lut.valid() &&
+            N && N<=65536 && K && K<=8192 && !(N%8) && !(K%256) &&
+            ls.size()>=3 && ls[0]==static_cast<int64_t>(N/8) &&
+            ls[ls.size()-2]==16 && ls.back()==1 &&
+            std::all_of(ls.begin()+1,ls.end()-2,[](auto d) { return d==1; }) &&
+            lut.indexSize()==N*K/2 && lut.lut.size()>=N*4;
+    }
+
+    const Slab *mapPalette(const baldur::Tensor &t) {
+        const auto &slab=t.lut.slab;
+        if (!slab || !importInput || !rpcFree) return nullptr;
+        for (const auto &loaded:paletteSlabs)
+            if (loaded==slab) return slab.get();
+        // Leave room for the LM head, the transport and the activation buffers.
+        if (paletteFull || paletteSlabs.size()>=14 ||
+            paletteBytes+slab->bytes>(1392ULL<<20) ||
+            importInput(slab->base.get(),slab->bytes)) {
+            paletteFull=true;
+            return nullptr;
+        }
+        paletteSlabs.push_back(slab);
+        paletteBytes+=slab->bytes;
+        mappedMatrices+=slab->matrices;
+        return slab.get();
+    }
+
     static double nowSec() {
         struct timespec ts = {};
         clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -190,6 +225,16 @@ struct HtpBackend {
      * before any model replacement, eviction or idle session release. */
     void clearResident() {
         finishBurst();
+        if (mappedMatrices || paletteCopies) {
+            fprintf(stderr,"baldur-aned: resident LUT4 imported=%zu slabs=%zu bytes=%zu hits=%llu copied=%llu full=%u\n",
+                mappedMatrices,paletteSlabs.size(),paletteBytes,
+                (unsigned long long)paletteHits,(unsigned long long)paletteCopies,(unsigned)paletteFull);
+        }
+        for (const auto &slab:paletteSlabs) rpcFree(slab->base.get());
+        paletteSlabs.clear();
+        mappedMatrices=paletteBytes=0;
+        paletteHits=paletteCopies=0;
+        paletteFull=false;
         for (auto &slot : resident) {
             if (slot.ptr) rpcFree(slot.ptr);
             if (slot.compact) free(slot.ptr);
@@ -446,6 +491,71 @@ struct CompiledModel {
     std::vector<Procedure> procedures;
     std::vector<std::string> inputSymbols, outputSymbols;
 };
+
+// Store the indices directly in the layout consumed by the DSP. The smaller
+// palette tables remain available to the CPU path. An idle session can unmap
+// and later reimport the same slabs without recreating the weight vectors.
+static void packDecodeWeights(CompiledModel &model) {
+    using Lut=baldur::LutData;
+    struct Entry { Lut *lut; size_t offset, table; };
+    std::vector<Entry> pending;
+    size_t used=0;
+    auto flush=[&]() {
+        if (!used) return true;
+        const size_t bytes=(used+16383U)&~size_t(16383U);
+        void *p=nullptr;
+        if (posix_memalign(&p,16384,bytes)) return false;
+        auto slab=std::make_shared<Lut::Slab>();
+        slab->base.reset(static_cast<uint8_t *>(p),free);
+        slab->bytes=bytes;
+        slab->matrices=pending.size();
+        for (size_t i=0;i<pending.size();++i) {
+            const auto &entry=pending[i];
+            auto &lut=*entry.lut;
+            const size_t codes=lut.indices.size();
+            auto *dst=slab->base.get()+entry.offset;
+            memcpy(dst,lut.indices.data(),codes);
+            memcpy(dst+codes,lut.lut.data(),entry.table);
+            const size_t end=i+1<pending.size() ? pending[i+1].offset : bytes;
+            memset(dst+codes+entry.table,0,end-entry.offset-codes-entry.table);
+            lut.slab=slab;
+            lut.offset=entry.offset;
+            lut.length=codes;
+            baldur::B().swap(lut.indices);
+        }
+        pending.clear();
+        used=0;
+        return true;
+    };
+    for (auto &proc:model.procedures) {
+        auto &g=proc.graph;
+        for (const auto &step:g.steps) {
+            if ((step.code!=baldur::Conv && step.code!=baldur::Linear) || step.x.size()<2)
+                continue;
+            const auto &src=g.tensors[step.x[0]].shape;
+            if (src.empty()) continue;
+            const size_t axis=step.code==baldur::Conv ? 1U : src.size()-1;
+            bool single=axis<src.size();
+            for (size_t i=0;i<src.size();++i) if (i!=axis && src[i]!=1) single=false;
+            auto &w=g.tensors[step.x[1]];
+            const auto &shape=w.shape;
+            if (!single || w.lut.slab ||
+                !(shape.size()==2 || (shape.size()==4 && shape[2]==1 && shape[3]==1))) continue;
+            const size_t n=shape[0], k=shape[1];
+            if (!HtpBackend::packedLayout(w,n,k)) continue;
+            const size_t bytes=n*k/2+n*4;
+            if (bytes<(1U<<20) || bytes>(48U<<20)) continue;
+            if (std::any_of(pending.begin(),pending.end(),
+                [&](const Entry &entry) { return entry.lut==&w.lut; })) continue;
+            const size_t span=(bytes+4095U)&~size_t(4095U);
+            if (used+span>(112U<<20) && !flush()) return;
+            pending.push_back({&w.lut,used,n*4});
+            used+=span;
+            if (used>=(96U<<20) && !flush()) return;
+        }
+    }
+    flush();
+}
 
 struct DaemonState {
     std::mutex                                         mu;
@@ -706,8 +816,8 @@ static bool dequantizeLutRowsToFp16(const baldur::Tensor &tw,
         return false;
     }
 
-    const uint8_t *idxBytes = ld.indices.data();
-    const size_t idxBytesSz = ld.indices.size();
+    const uint8_t *idxBytes = ld.indexData();
+    const size_t idxBytesSz = ld.indexSize();
 
     if (ld.indexType == baldur::U4) {
         if (((rowStart + rowCount) * K + 1U) / 2U > idxBytesSz) return false;
@@ -785,18 +895,19 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         return false;
     }
     const auto &lut = tw.lut;
-    const auto &ls = lut.lutShape;
     const bool packed = transB && (gState.htp.features & BH_FEATURE_LUT4) &&
-        tw.type == baldur::F16 && lut.indexType == baldur::U4 && lut.valid() &&
-        N % 8 == 0 && K % 256 == 0 && ls.size() >= 3 &&
-        ls[0] == static_cast<int64_t>(N / 8) && ls[ls.size() - 2] == 16 && ls.back() == 1 &&
-        std::all_of(ls.begin() + 1, ls.end() - 2, [](auto d) { return d == 1; }) &&
-        lut.indices.size() >= N * K / 2 && lut.lut.size() >= N * 4;
+                        HtpBackend::packedLayout(tw,N,K);
     size_t rowBytes = packed ? K / 2 + 4 : K * 2;
     const size_t maxRows = (48U * 1024U * 1024U) / rowBytes;
     size_t tileN = std::min<size_t>(N, packed ? (maxRows & ~size_t(7)) : maxRows);
     void *mapped = nullptr;
     bool compact = false;
+    if (M==1 && packed && N==tileN) {
+        if (const auto *slab=gState.htp.mapPalette(tw)) {
+            mapped=slab->base.get()+lut.offset;
+            ++gState.htp.paletteHits;
+        }
+    }
     if (M == 1 && N <= 32768 && transB && tw.type == baldur::F16 && !tw.lut.valid() && !(N * rowBytes % 128))
         mapped = gState.htp.mapConstant(tw, N, K, compact);
     if (compact) rowBytes=K*3/2;
@@ -825,7 +936,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
 
         void *pw = mapped;
         if (mapped) {
-            // One contiguous, immutable FP16 tensor for this invocation.
+            // Already mapped as an immutable tensor or a slab subrange.
         } else if (wBytes > 65536U) {
             pw = gState.htp.ensureDma(gState.htp.dmaW, wBytes);
             if (!pw) return false;
@@ -838,7 +949,8 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
             // Already resident for the lifetime of this session.
         } else if (packed) {
             const size_t bytes = curN * K / 2;
-            memcpy(pw, lut.indices.data() + n0 * K / 2, bytes);
+            gState.htp.paletteCopies+=bytes+curN*4;
+            memcpy(pw, lut.indexData() + n0 * K / 2, bytes);
             memcpy(static_cast<uint8_t *>(pw) + bytes, lut.lut.data() + n0 * 4, curN * 4);
         } else if (transB && tw.lut.valid()) {
             if (!dequantizeLutRowsToFp16(tw, N, K, n0, curN, wp)) return false;
@@ -858,7 +970,7 @@ static bool runHtpGemmTiled(const uint16_t *xFp16,
         } else {
             return false;
         }
-        if (wBytes > curN * rowBytes) {
+        if (!mapped && wBytes > curN * rowBytes) {
             memset(static_cast<uint8_t *>(pw) + curN * rowBytes, 0, wBytes - curN * rowBytes);
         }
 
@@ -1645,7 +1757,7 @@ bool executeProcedure(const Procedure &model,
             const auto &xv = ensureFloatConst(st.x[0]);
             bool stepOnHtp = false;
             if (gState.htp.live && yn >= 64 && xv.size() >= yn) {
-                size_t k = (yn <= 8192) ? yn : 256U;
+                size_t k = (yn <= 512) ? yn : 256U;
                 if (yn % k != 0) k = 64U;
                 const size_t m = (yn + k - 1U) / k;
                 const size_t padded = m * k;
@@ -1721,7 +1833,7 @@ bool executeProcedure(const Procedure &model,
             if (gState.htp.live && (st.code == baldur::Add || st.code == baldur::Mul) &&
                 yn >= 64 && ta.shape == ty.shape && tb.shape == ty.shape &&
                 a.size() == yn && b.size() == yn) {
-                size_t k = (yn <= 8192) ? yn : 256U;
+                size_t k = (yn <= 512) ? yn : 256U;
                 if (yn % k != 0) k = 64U;
                 const size_t m = (yn + k - 1U) / k;
                 const size_t padded = m * k;
@@ -2447,7 +2559,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
         for (auto &mil : functions) {
             auto &p = cm.procedures.emplace_back();
             baldur::Report issues;
-            if (!baldur::baldur_mil_lower(mil, caps, p.graph, issues)) {
+            if (!baldur::baldur_mil_lower(std::move(mil), caps, p.graph, issues)) {
                 fprintf(stderr, "baldur-aned: MIL lowering fallback %s (%zu issues, first: %s %s)\n",
                         mil.funcName.c_str(), issues.size(),
                         issues.empty() ? "" : issues[0].op.c_str(),
@@ -2467,6 +2579,7 @@ NSDictionary *handleDictionaryCommand(uint64_t clientID, NSDictionary *req) {
             mil = {}; // the lowered graph owns this procedure's constants
         }
         if (cm.procedures.empty()) return makeErrorDict(5);
+        packDecodeWeights(cm);
 
         std::lock_guard<std::mutex> lk(gState.mu);
         uint64_t ph = 0ULL;
