@@ -307,6 +307,16 @@ static void initFlightRecorderOnce() {
 		}
 	}
 
+	/* The IFPC pair is written independently of panic_text and its checksum.
+	 * Recover it even when the panic tail was torn by the warm reset. */
+	uint32_t ifpc = 0;
+	for (const auto &copy : gFlightPrevCopies) {
+		if (copy.reserved[1] == ~copy.reserved[0] &&
+		    (copy.reserved[0] & 0xfff80000u) == 0xa8400000u) {
+			ifpc = copy.reserved[0];
+			break;
+		}
+	}
 	const uint32_t mag = prev.magic;
 	const uint32_t ver = prev.version;
 	const bool maybePanic = (mag == kFlightMagicPanic) || (__builtin_popcount(mag ^ kFlightMagicPanic) <= 4) ||
@@ -334,7 +344,7 @@ static void initFlightRecorderOnce() {
 		    prev.cpu_dc, prev.gpu_dc, prev.d0_mhz, prev.d1_mhz, prev.gpu_cap_mhz,
 		    prev.cpu_tier, prev.gpu_tier, prev.batt_mv, prev.batt_ma,
 		    prev.ext_pwr, prev.eff_mode, prev.panic_len,
-		    prev.reserved[1] == ~prev.reserved[0] ? prev.reserved[0] : 0u);
+		    ifpc);
 		if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
 		    prev.panic_flag && prev.panic_len > 0U) {
 			off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");
@@ -351,8 +361,8 @@ static void initFlightRecorderOnce() {
 		logFlightChunks(gLastFlightSummary);
 	} else if (maybePanic && prev.panic_len > 0U && prev.panic_len <= kFlightPanicCap) {
 		int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
-		    "prev=panic-raw magic=0x%08x ver=%u seq=%u up_ms=%llu plen=%u | ",
-		    mag, ver, prev.seq, (unsigned long long)prev.uptime_ms, prev.panic_len);
+		    "prev=panic-raw magic=0x%08x ver=%u seq=%u up_ms=%llu plen=%u ifpc=%08x | ",
+		    mag, ver, prev.seq, (unsigned long long)prev.uptime_ms, prev.panic_len, ifpc);
 		if (off > 0 && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary)) {
 			uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
 			uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;

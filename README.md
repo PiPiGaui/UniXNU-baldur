@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175r](records/2026-12-27-r175r.md) Y700 的 CoreML 28 层 3B 推理共用 196 个 LUT4 矩阵。正式服务八步解码 2.01 tok/s，另测十六步 1.92 tok/s。默认 MLModel 轮换输入的 MLP 24/24、LM 头 6/6 轮快于 CPU。独立 GGUF 短提示仍比 CPU 慢。
+**最近一次真机验证**　[R175s](records/2026-12-27-r175s.md) Y700 试验内核 R175s4 完成 1 次 WFI 和 3 次 SS3 定时休眠，8 核、SSH、165 Hz 内屏均恢复。系统累计补回约 36.024 秒。蓝牙休眠应答由 28 秒超时恢复到 1512–1516 毫秒。GPU 释放试验曾导致一次重启，日常保持供电。整机功耗和按键唤醒待测。
+
+**R175r 记录**　[R175r](records/2026-12-27-r175r.md) Y700 的 CoreML 28 层 3B 推理共用 196 个 LUT4 矩阵。正式服务八步解码 2.01 tok/s，另测十六步 1.92 tok/s。默认 MLModel 轮换输入的 MLP 24/24、LM 头 6/6 轮快于 CPU。独立 GGUF 短提示仍比 CPU 慢。
 
 **R175q 记录**　[R175q](records/2026-12-27-r175q.md) Y700 独立 ggml-hexagon 的 3B Q4_0 连续投影开始在四线程基准中超过 CPU。16 词元平均 17.69 对 12.13 tok/s，64 词元 17.55 对 13.17。九词元内容相同，短提示八步解码仍慢于 CPU。
 
@@ -586,7 +588,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175r](records/2026-12-27-r175r.md) The 28-layer CoreML 3B path shares 196 LUT4 matrices. Decode reached 2.01 tok/s over eight steps and 1.92 over sixteen. Default MLModel beat CPUOnly in 24/24 MLP and 6/6 LM-head pairs. The separate short GGUF test still trailed CPU.
+**Last device test**　[R175s](records/2026-12-27-r175s.md) On the R175s4 trial kernel, one WFI and three SS3 timed sleeps restored all eight cores, SSH and the 165 Hz panel. The clock accounted for 36.024 s of sleep. Bluetooth acknowledged sleep in 1512–1516 ms after earlier 28 s timeouts. A GPU release probe reset the tablet on the first trial, so the desktop keeps GX powered. Power consumption and physical wake inputs remain untested.
+
+**R175r baseline**　[R175r](records/2026-12-27-r175r.md) The 28-layer CoreML 3B path shares 196 LUT4 matrices. Decode reached 2.01 tok/s over eight steps and 1.92 over sixteen. Default MLModel beat CPUOnly in 24/24 MLP and 6/6 LM-head pairs. The separate short GGUF test still trailed CPU.
 
 **R175q baseline**　[R175q](records/2026-12-27-r175q.md) Y700 ggml-hexagon now streams 3B Q4_0 projections. Four-thread tg16 averaged 17.69 tok/s against 12.13 on CPU, and tg64 averaged 17.55 against 13.17. Nine generated tokens matched CPU. The short eight-step decode still trailed CPU.
 

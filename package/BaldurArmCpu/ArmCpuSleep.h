@@ -133,9 +133,23 @@ enum armcpu_sleep_deep_slot {
     ArmcpuDeepLastRc,       // the last inline return
     ArmcpuDeepTickRefused,  // sleeps kept on WFI because the board's tick could not be suspended
     ArmcpuDeepLastSource,   // the wake source found pending after the last power-down (1023: none, a timer)
+    ArmcpuDeepRetained,     // successful SS3 inline returns (not proof of rail collapse)
+    ArmcpuDeepShort,        // premature SS3 returns followed by WFI
+    ArmcpuDeepLastUs,       // elapsed counter time across the most recent SS3 call
     ArmcpuDeepSlotCount
 };
-#define ARMCPU_SLEEP_DEEP_SLOTS 8u
+#define ARMCPU_SLEEP_DEEP_SLOTS 11u
+
+// Kaanapali's SS3 is a domain retention request. Its PSCI state type is
+// zero in both power-state formats. Keep CNTV armed for the board's PON
+// poll instead of requiring the watchdog tick to be suspended.
+#define ARMCPU_KAANAPALI_SS3 0x0200c354u
+static inline int armcpu_sleep_ss3_ready(uint32_t state, int32_t osi_rc, uint64_t deadline,
+                                        int has_board_tick, uint32_t off_failures)
+{
+    return state == ARMCPU_KAANAPALI_SS3 && osi_rc == 0 && deadline != ARMCPU_SLEEP_NEVER &&
+           !has_board_tick && !off_failures;
+}
 
 static inline uint32_t armcpu_sleep_deep_state(uint32_t configured, uint64_t reset_entry, int board_tick, int tick_suspended)
 {

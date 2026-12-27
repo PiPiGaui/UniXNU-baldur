@@ -728,7 +728,10 @@ bool ArmCpu::start (IOService *provider)
       }
       unsigned sleepPsci = 0;
       PE_parse_boot_argn ("platform-sleep-psci", &sleepPsci, sizeof (sleepPsci));
-      if (sleepPsci != 0) {
+      if (sleepPsci == ARMCPU_KAANAPALI_SS3) {
+        gSleepPsciState = sleepPsci;
+        armcpu_sleep_deep[ArmcpuDeepState] = sleepPsci;
+      } else if (sleepPsci != 0) {
         gSleepDeep = static_cast<struct ArmcpuSleepDeepContext *> (IOMallocZero (sizeof (struct ArmcpuSleepDeepContext)));
         if (gSleepDeep != nullptr) {
           gSleepResetEntry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
@@ -1568,7 +1571,8 @@ extern "C" int armcpu_sleep_psci_control (int set, uint32_t value)
 {
   if (!gSleepEnabled) { return -1; }
   if (!set) { return static_cast<int> (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE)); }
-  if (value != 0 && gSleepDeep == nullptr) {
+  if (value == ARMCPU_KAANAPALI_SS3 && armcpu_psci_osi_rc != 0) { return -ENOTSUP; }
+  if (value != 0 && value != ARMCPU_KAANAPALI_SS3 && gSleepDeep == nullptr) {
     struct ArmcpuSleepDeepContext *context =
       static_cast<struct ArmcpuSleepDeepContext *> (IOMallocZero (sizeof (struct ArmcpuSleepDeepContext)));
     if (context == nullptr) { return -12; }
@@ -1673,7 +1677,14 @@ static void sleepBootWait (void)
   bool tickSuspended = false;
   uint32_t deepState = 0;
   const uint32_t cfgPsci = __atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE);
-  if (cfgPsci != 0 && gSleepDeep != nullptr) {
+  if (cfgPsci == ARMCPU_KAANAPALI_SS3) {
+    if (armcpu_sleep_ss3_ready (cfgPsci, armcpu_psci_osi_rc, armcpu_sleep_next (wakeAt, tickAt),
+                               board && board->tick && board->tick_s, st.cpu_off_failures)) {
+      deepState = cfgPsci;
+    } else {
+      armcpu_sleep_deep[ArmcpuDeepTickRefused] = armcpu_sleep_deep[ArmcpuDeepTickRefused] + 1;
+    }
+  } else if (cfgPsci != 0 && gSleepDeep != nullptr) {
     int (*suspendTick) (void) = __atomic_load_n (&gSleepTickSuspend, __ATOMIC_ACQUIRE);
     if (tickTicks != 0 && suspendTick != nullptr && suspendTick () == 0) {
       tickSuspended = true;
@@ -1697,10 +1708,33 @@ static void sleepBootWait (void)
   uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
   enum armcpu_wake_reason reason = ArmcpuWakeNone;
   for (;;) {
-    if (deepState != 0) {
+    if (deepState == ARMCPU_KAANAPALI_SS3) {
+      // SS3 returns here with the CPU context retained, just like C4. No
+      // reset vector, GIC distributor reload or suspension of wake polling.
+      armcpu_sleep_deep[ArmcpuDeepAttempts] = armcpu_sleep_deep[ArmcpuDeepAttempts] + 1;
+      const uint64_t before = counter ();
+      __asm__ volatile ("dsb sy" ::: "memory");
+      const int32_t rc = static_cast<int32_t> (psciCall (gSleepHvc, kArmcpuPsciCpuSuspend, deepState, 0, 0));
+      __asm__ volatile ("isb" ::: "memory");
+      const uint64_t elapsed = counter () - before;
+      armcpu_sleep_deep[ArmcpuDeepLastUs] = gCounterHz ? static_cast<uint32_t> (elapsed * 1000000ULL / gCounterHz) : 0;
+      armcpu_sleep_deep[ArmcpuDeepInline] = armcpu_sleep_deep[ArmcpuDeepInline] + 1;
+      armcpu_sleep_deep[ArmcpuDeepLastRc] = static_cast<uint32_t> (rc);
+      if (rc != 0) {
+        armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1;
+        deepState = 0;
+      } else {
+        armcpu_sleep_deep[ArmcpuDeepRetained] = armcpu_sleep_deep[ArmcpuDeepRetained] + 1;
+        if (elapsed < gCounterHz / 1000) {
+          // Do not spin on firmware returning success without waiting.
+          armcpu_sleep_deep[ArmcpuDeepShort] = armcpu_sleep_deep[ArmcpuDeepShort] + 1;
+          deepState = 0;
+        }
+      }
+    } else if (deepState != 0) {
       memcpy (gSleepDeep->saved, saved, sizeof (saved));
       memcpy (gSleepDeep->keep, keep, sizeof (keep));
-      // Save full GIC Distributor state in case SS3 power-collapses GICD (0x17000000).
+      // Preserve distributor state for CPU power-down requests.
       gSleepDeep->gicdCtlr = read32 (gDist, 0x000);
       for (unsigned w = 1; w < words; w++) { gSleepDeep->gicdIgroupr[w] = read32 (gDist, 0x080 + 4 * w); }
       const unsigned prioWords = words * 8 < 256 ? words * 8 : 256;
@@ -1860,7 +1894,7 @@ void ArmCpu::sleepDeepFinish (void)
   armcpu_sleep_deep[ArmcpuDeepLastSource] = source;
   if (source != ARMCPU_SLEEP_SPURIOUS && board != nullptr && board->should_wake != nullptr) { (void)board->should_wake (source); }
   if (board != nullptr && board->restore != nullptr) { board->restore (); }
-  // Restore full GIC Distributor state if SS3 collapsed GICD (CTLR/IGROUPR/IPRIORITYR/ICFGR/IROUTER).
+  // Restore the distributor for a power-down wake (CTLR/IGROUPR/IPRIORITYR/ICFGR/IROUTER).
   write32 (gDist, 0x000, gSleepDeep->gicdCtlr & ~3U);
   (void)waitClear (gDist, 0x000, 1U << 31);
   for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
@@ -2054,6 +2088,26 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
   if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
   write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
+}
+
+// The driver owns the route and serializes changes to it. For an idle power
+// transition, reject an in-flight ISR instead of waiting with a device lock.
+extern "C" IOReturn armcpu_spi_mask_idle (uint32_t intid)
+{
+  if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
+  const unsigned word = (intid / 32) * 4;
+  const uint32_t bit = 1U << (intid % 32);
+  if (!(read32 (gDist, 0x100 + word) & bit)) { return kIOReturnNotReady; }
+  IOReturn rc = armcpu_spi_mask (intid, true);
+  if (rc != kIOReturnSuccess) { return rc; }
+  const uint64_t start = counter ();
+  while ((read32 (gDist, 0) & (1U << 31)) && counter () - start < gCounterHz / 1000) {}
+  if ((read32 (gDist, 0) & (1U << 31)) ||
+      ((read32 (gDist, 0x100 + word) | read32 (gDist, 0x200 + word) | read32 (gDist, 0x300 + word)) & bit)) {
+    (void)armcpu_spi_mask (intid, false);
+    return kIOReturnBusy;
+  }
   return kIOReturnSuccess;
 }
 

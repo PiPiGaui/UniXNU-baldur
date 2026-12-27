@@ -1979,6 +1979,13 @@ int main(void) {
     assert(armcpu_sleep_deep_state(0x0200c354u, 0x80001000ULL, 1, 1) == 0x0200c354u);
     assert(armcpu_sleep_deep_after_inline(0x0200c354u, 0) == 0x0200c354u);
     assert(armcpu_sleep_deep_after_inline(0x0200c354u, -2) == 0u);
+    assert(ArmcpuDeepSlotCount == ARMCPU_SLEEP_DEEP_SLOTS);
+    assert(armcpu_sleep_ss3_ready(0x0200c354u, 0, armcpu_sleep_next(ARMCPU_SLEEP_NEVER, 500), 0, 0));
+    assert(!armcpu_sleep_ss3_ready(0x0200c354u, -1, 500, 0, 0));
+    assert(!armcpu_sleep_ss3_ready(0x0200c354u, 0, ARMCPU_SLEEP_NEVER, 0, 0));
+    assert(!armcpu_sleep_ss3_ready(0x0200c354u, 0, 500, 1, 0));
+    assert(!armcpu_sleep_ss3_ready(0x0200c354u, 0, 500, 0, 1));
+    assert(!armcpu_sleep_ss3_ready(0x01000054u, 0, 500, 0, 0));
 
     puts("PASS R172 ArmCpuSleep wake-mask, timer, and PSCI deep-state helpers");
     return 0;
