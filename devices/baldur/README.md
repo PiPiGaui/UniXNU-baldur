@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175j](records/2026-12-27-r175j.md) Y700 的 ANE 短请求已用共享队列直接收发，8016 次转发无错误或超时。开机负载回落后，默认 MLModel 的 LM 头赢 11/12 轮，TestMlp256 用时 167 µs，CPU 为 139 µs。
+**最近一次真机验证**　[R175l](records/2026-12-27-r175l.md) 在原版 MLModel 和同一配对程序下，Y700 独立 LM 头合计赢 23/24 轮，TestMlp256 赢 30/32 轮。系统可提前分配四个新临时表面，未缓存输出。快速 CPU 轮次和开机负载下仍会落后。
+
+**R175j 记录**　[R175j](records/2026-12-27-r175j.md) Y700 的 ANE 短请求已用共享队列直接收发，8016 次转发无错误或超时。开机负载回落后，默认 MLModel 的 LM 头赢 11/12 轮，TestMlp256 用时 167 µs，CPU 为 139 µs。
 
 **R175i 记录**　[R175i](records/2026-12-27-r175i.md) 独立 LM 头在系统 CoreML 下、TestMlp256 在可选 BaldurANESession 下各赢得全部 24 轮对比（固定和轮换输入各 12 轮），轮换输入时的配对加速中位数分别为 1.44×、1.81×。系统默认 MLModel 的 MLP 仍慢于 CPU。
 
@@ -572,7 +574,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175j](records/2026-12-27-r175j.md) The Y700 handled 8,016 ANE requests without relay errors or timeouts. After startup the stock CoreML LM head won 11 of 12 rounds. TestMlp256 took 167 µs versus 139 µs on CPUOnly.
+**Last device test**　[R175l](records/2026-12-27-r175l.md) With the same stock MLModel benchmark, the Y700 LM head won 23 of 24 rounds and TestMlp256 won 30 of 32. The kernel prepares up to four fresh scratch surfaces without caching predictions. Faster CPU rounds and startup load still expose regressions.
+
+**R175j baseline**　[R175j](records/2026-12-27-r175j.md) The Y700 handled 8,016 ANE requests without relay errors or timeouts. After startup the stock CoreML LM head won 11 of 12 rounds. TestMlp256 took 167 µs versus 139 µs on CPUOnly.
 
 **R175i baseline**　[R175i](records/2026-12-27-r175i.md) On the Y700, the standalone LM head through CoreML and TestMlp256 through the optional BaldurANESession each beat CPUOnly in 12 fixed and 12 varied rounds. Median paired speedups with varied inputs were 1.44× and 1.81× respectively. The default MLModel route still trails the CPU on this MLP.
 
