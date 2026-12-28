@@ -4,6 +4,24 @@
 
 #include "BaldurQcomSmem.h"
 
+/* IOPM serializes sleep/wake messages. Pair one board transition with the
+ * matching resume, including an aborted descent, and ignore repeat messages. */
+struct BaldurSleepCycle {
+	bool active;
+	bool transition(bool entering)
+	{
+		if (active == entering) return false;
+		active = entering;
+		return true;
+	}
+};
+
+static inline uint64_t baldur_sleep_stage_us(uint64_t start, uint64_t end, uint64_t hz)
+{
+	if (!start || end <= start || !hz || end - start > UINT64_MAX / 1000000ULL) return 0;
+	return ((end - start) * 1000000ULL) / hz;
+}
+
 /* The SMEM sleep record and RPMh v4 record have the same wire layout. */
 struct RpmhSleepCounter {
 	uint32_t tag, count;

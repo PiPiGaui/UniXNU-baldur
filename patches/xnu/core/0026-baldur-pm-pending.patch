@@ -1,0 +1,37 @@
+Subject: [PATCH] baldur: report pending app slots from the sleep request snapshot
+
+A client may leave the interest list before a sleep request times out.
+The normal timeout walk then cannot find it. Cache the root domain's
+existing short client name at dispatch and report outstanding app slots
+from the retained request on a full-to-dark timeout. Do not alter the
+reply, timer, cancellation or subsequent notification policy.
+
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -6242,3 +6242,17 @@ IOService::cleanClientResponses( bool logErrors )
+ 			switch (fOutOfBandParameter) {
+ 			case kNotifyApps:
++				if (IS_ROOT_DOMAIN && fMachineState == kIOPM_SyncTellPriorityClientsPowerDown) {
++					for (unsigned i = 0; i < fResponseArray->getCount(); ++i) {
++						OSObject *flag = fResponseArray->getObject(i);
++						OSObject *client = fNotifyClientArray->getObject(i);
++						// Ordinary app waits use an OSNumber timestamp. Kernel
++						// callbacks requesting a delay use IOPMClientAck.
++						if (OSDynamicCast(OSNumber, flag) &&
++						    OSDynamicCast(_IOServiceInterestNotifier, client)) {
++							PM_ERROR("BALDUR-PM: sleep timeout serial=%u slot=%u client=%s\n",
++							    (unsigned)fSerialNumber, i,
++							    getPMRootDomain()->getNotificationClientName(client));
++						}
++					}
++				}
+ 				// kNotifyApps informs in-kernel clients as well
+@@ -6502,2 +6516,7 @@ IOService::pmTellAppWithResponse( OSObject * object, void * arg )
+ 		OSNumber * num;
++		// A removed notification can no longer answer kIOMessageCopyClientID.
++		// PMRD already keeps the name on its notifier for subsequent logging.
++		if (context->us == getPMRootDomain() && msgType == kIOMessageSystemWillSleep) {
++			(void)getPMRootDomain()->getNotificationClientName(object);
++		}
+ 		clock_get_uptime(&now);

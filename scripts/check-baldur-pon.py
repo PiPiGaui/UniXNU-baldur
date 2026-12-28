@@ -444,6 +444,17 @@ static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
         b.record = a.record;
         b.rc = -1;
         assert(!baldur_sleep_diff(a, b, ticks));
+        BaldurSleepCycle cycle = {};
+        assert(!cycle.transition(false));
+        assert(cycle.transition(true) && !cycle.transition(true));
+        assert(cycle.transition(false) && !cycle.transition(false));
+        assert(cycle.transition(true) && cycle.transition(false));
+        assert(baldur_sleep_stage_us(100, 19300, 19200000) == 1000);
+        assert(baldur_sleep_stage_us(100, 100, 19200000) == 0);
+        assert(baldur_sleep_stage_us(100, 99, 19200000) == 0);
+        assert(baldur_sleep_stage_us(0, 100, 19200000) == 0);
+        assert(baldur_sleep_stage_us(100, UINT64_MAX, 19200000) == 0);
+        assert(baldur_sleep_stage_us(100, 200, 0) == 0);
         /* Boot-held power, unrelated RESIN, sticky latch and lost samples. */
         BaldurPonPoll key = {true, false};
         assert(key.sample(true, 0x80, true, 0x80) == 0 && key.held);
