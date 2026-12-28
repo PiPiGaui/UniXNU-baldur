@@ -320,6 +320,150 @@ SYSCTL_QUAD(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLFLAG_RD | CTLFLAG_KER
 SYSCTL_PROC(_kern, OID_AUTO, monotoniclock_offset_usecs, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, sleep_clock_offset, "Q", "Per-boot UTC offset for CoreTime in microseconds");
 
+/* Kaanapali v6 exposes sleep counters through CPUCP telemetry. Its v4
+ * fixed offsets do not apply. Query on demand in thread context only.
+ * No SCMI access from the interrupts-masked suspend / resume path. */
+struct SleepStatsView {
+	IOMemoryMap *mapping = nullptr;
+	volatile uint8_t *p = nullptr;
+
+	~SleepStatsView() { if (mapping) mapping->release(); }
+
+	bool open(uint64_t pa, uint32_t bytes)
+	{
+		if (!pa || (pa & 7U)) return false;
+		const uint32_t off = pa & 0x3fffU;
+		const uint64_t len = (off + bytes + 0x3fffULL) & ~0x3fffULL;
+		IODeviceMemory *mem = IODeviceMemory::withRange(pa - off, len);
+		if (!mem) return false;
+		mapping = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+		mem->release();
+		if (!mapping || !mapping->getVirtualAddress()) return false;
+		p = reinterpret_cast<volatile uint8_t *>(mapping->getVirtualAddress()) + off;
+		return true;
+	}
+
+	uint64_t read64(uint32_t off) const
+	{
+		const uint64_t v = *reinterpret_cast<volatile uint64_t *>(p + off);
+		__asm__ volatile("dsb ld" ::: "memory");
+		return v;
+	}
+};
+
+static bool cpuStatsRange(uint64_t pa, uint32_t bytes)
+{
+	/* CPUCP SRAM, CPUSS statistics and the reserved CPUCP PDP region. */
+	return !(pa & 7U) && bytes <= 0x4000U &&
+	    ((pa >= 0x1d838000ULL && pa <= 0x1d840000ULL - bytes) ||
+	     (pa >= 0x18870000ULL && pa <= 0x18874000ULL - bytes) ||
+	     (pa >= 0x81200000ULL && pa <= 0x81400000ULL - bytes));
+}
+
+struct CpuSleepCounters {
+	uint64_t pa, values, names;
+	uint32_t count;
+	uint64_t pair[5][2];
+	char ss3name[2][17];
+};
+
+static int cpuSleepCounters(CpuSleepCounters &s)
+{
+	const int rc = baldur_cpucp_telemetry_base(&s.pa);
+	if (rc) return rc;
+	SleepStatsView hdr, values, names;
+	if (!cpuStatsRange(s.pa, 48) || !hdr.open(s.pa, 48)) return ENXIO;
+	s.count = mmioRd32(hdr.p, 0x1c);
+	s.names = hdr.read64(0x20);
+	s.values = hdr.read64(0x28);
+	/* v6 indices from the board driver, with a separate 64-bit tenure
+	 * immediately following each entry count. Only core 0 is sampled. */
+	constexpr uint32_t id[] = {16, 32, 52, 54, 60};
+	constexpr uint32_t need = 62;
+	if (s.count < need || s.count > 4096 || !cpuStatsRange(s.values, need * 8) ||
+	    !values.open(s.values, need * 8)) return ENODATA;
+	if (cpuStatsRange(s.names, need * 16) && names.open(s.names, need * 16)) {
+		for (unsigned i = 0; i < 2; ++i) {
+			for (unsigned j = 0; j < 4; ++j) {
+				const uint32_t word = mmioRd32(names.p, (60 + i) * 16 + j * 4);
+				memcpy(&s.ss3name[i][j * 4], &word, 4);
+			}
+			for (char &c : s.ss3name[i]) if (c && (c < '!' || c > '~')) c = '_';
+		}
+	}
+	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+		if (mmioRd32(hdr.p, 8) & 1U) { IODelay(5); continue; }
+		bool stable = true;
+		for (unsigned i = 0; i < sizeof(id) / sizeof(id[0]); ++i) {
+			const uint32_t off = id[i] * 8;
+			s.pair[i][0] = values.read64(off);
+			s.pair[i][1] = values.read64(off + 8);
+			if (s.pair[i][0] != values.read64(off)) stable = false;
+		}
+		if (stable && !(mmioRd32(hdr.p, 8) & 1U)) return 0;
+	}
+	bzero(s.pair, sizeof(s.pair));
+	return EAGAIN;
+}
+
+/* rpmh-stats-v4, three 32-byte records. Keep the firmware's raw
+ * accumulated ticks separate from any currently open interval. */
+struct RpmhSleepCounter {
+	uint32_t tag, count;
+	uint64_t entry, exit, ticks;
+};
+
+static int rpmhSleepCounters(RpmhSleepCounter (&out)[3])
+{
+	SleepStatsView ram;
+	if (!ram.open(0x0c3f0000ULL, 0x400)) return ENXIO;
+	for (unsigned i = 0; i < 3; ++i) {
+		const uint32_t off = 0x48 + i * 32;
+		RpmhSleepCounter &r = out[i];
+		r.tag = mmioRd32(ram.p, off);
+		r.count = mmioRd32(ram.p, off + 4);
+		r.entry = ram.read64(off + 8);
+		r.exit = ram.read64(off + 16);
+		r.ticks = ram.read64(off + 24);
+		if (!r.tag || r.tag == UINT32_MAX) return ENODATA;
+		if (r.count != mmioRd32(ram.p, off + 4) ||
+		    r.entry != ram.read64(off + 8) || r.exit != ram.read64(off + 16)) return EAGAIN;
+	}
+	return 0;
+}
+
+static int
+sleep_residency_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[1024] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	CpuSleepCounters cpu = {};
+	RpmhSleepCounter rpmh[3] = {};
+	const int cr = cpuSleepCounters(cpu);
+	const int rr = rpmhSleepCounters(rpmh);
+	int n = snprintf(buf, sizeof(buf),
+	    "cpucp=%d base=%llx n=%u names=%llx values=%llx ids=%s/%s "
+	    "c2=%llu/%llu c4=%llu/%llu cl0=%llu/%llu cl1=%llu/%llu ss3=%llu/%llu rpmh=%d",
+	    cr, cpu.pa, cpu.count, cpu.names, cpu.values, cpu.ss3name[0], cpu.ss3name[1],
+	    cpu.pair[0][0], cpu.pair[0][1], cpu.pair[1][0], cpu.pair[1][1],
+	    cpu.pair[2][0], cpu.pair[2][1], cpu.pair[3][0], cpu.pair[3][1],
+	    cpu.pair[4][0], cpu.pair[4][1], rr);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	for (unsigned i = 0; !rr && i < 3; ++i) {
+		const RpmhSleepCounter &r = rpmh[i];
+		const int len = snprintf(buf + n, sizeof(buf) - n, " r%u=%08x/%u/%llu/%llu/%llu",
+		    i, r.tag, r.count, r.entry, r.exit, r.ticks);
+		if (len < 0 || (size_t)len >= sizeof(buf) - n) return EOVERFLOW;
+		n += len;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_residency, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_residency_read, "A", "Kaanapali CPUCP v6 and RPMh v4 sleep counts and raw residency");
+
 static int
 sleep_stats_read SYSCTL_HANDLER_ARGS
 {

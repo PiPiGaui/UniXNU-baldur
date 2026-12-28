@@ -132,6 +132,25 @@ int ml_reply(volatile const uint32_t *s,
 	return 0;
 }
 
+/* Kaanapali CPUCP telemetry. Vendor GET, algorithm 0x454c454d45545259,
+ * parameter zero. The reply contains one 64-bit physical address. */
+int ml_telemetry_base(Ml *m, uint64_t *base)
+{
+	if (!m || !m->running || !m->xfer || !base) return -1;
+	*base = 0;
+	const uint32_t tx[] = {0, 0x45545259U, 0x454c454dU, 0};
+	uint32_t rx[4] = {0}, n = 0;
+	const uint32_t seq = ++m->serial;
+	const uint32_t h = wuji_scmi_make_header(0x11, 0x80, (uint16_t)(seq & 1023U));
+	const int rc = m->xfer(m->ctx, seq, h, tx, 4, rx, &n);
+	if (rc) return rc;
+	if (!n || n > 4) return -5;
+	if (rx[0]) return -6;
+	if (n != 3) return -5;
+	*base = rx[1] | ((uint64_t)rx[2] << 32);
+	return 0;
+}
+
 static int call(Ml *m, unsigned cmd, unsigned p,
                 const void *body, unsigned bytes,
                 uint32_t *value)
@@ -270,8 +289,8 @@ int ml_start(Ml *m)
 				hw[g], a->idx, a->n, {{0, 0}}
 			};
 
-			for (unsigned k = 0; k < a->n; k++)
-				map.row[k] = a->row[k];
+			/* ml_mon is static. All unused wire rows are zero-filled. */
+			__builtin_memcpy(map.row, a->row, sizeof(map.row));
 
 			ML_SET(32, map);
 

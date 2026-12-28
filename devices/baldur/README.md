@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176z](records/2026-12-28-r176z.md) A840 已接入 GMU 共享寄存器页。开机、两档混合负载和接电 SS3 前后共 140 次读取均确认固件应答，27 轮 Metal 共享读写零差异。GX 完整断电待验证。
+**最近一次真机验证**　[R177](records/2026-12-28-r177.md) CPUCP 确认接电休眠确实进入 SS3。5、12、60 秒三轮共 154 次，普通等待两轮均为零。AOSS、CX 和 DDR 的休眠计数仍为零。
+
+**R176z 记录**　[R176z](records/2026-12-28-r176z.md) A840 已接入 GMU 共享寄存器页。开机、两档混合负载和接电 SS3 前后共 140 次读取均确认固件应答，27 轮 Metal 共享读写零差异。GX 完整断电待验证。
 
 **R176y 记录**　[R176y](records/2026-12-28-r176y.md) A840 的 475 MHz 档在 16 对试验中，HFI 应答快 13 对，PERF 应答快 15 对。Metal 共享读写 P50 只快 7 对，保留开机 200 MHz。两档 4K AV1 均通过 360/360 帧。
 
@@ -656,7 +658,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176z](records/2026-12-28-r176z.md) A840 now shares a virtual register bank with the GMU. All 140 samples across boot, two clock settings and plugged-in SS3 confirmed the firmware marker. All 27 Metal shared-buffer runs matched. Full GX power collapse remains unverified.
+**Last device test**　[R177](records/2026-12-28-r177.md) CPUCP confirmed 154 SS3 entries over three plugged-in sleep trials of 5, 12 and 60 seconds. Both WFI controls recorded zero entries. AOSS, CX and DDR sleep counts stayed at zero.
+
+**R176z baseline**　[R176z](records/2026-12-28-r176z.md) A840 now shares a virtual register bank with the GMU. All 140 samples across boot, two clock settings and plugged-in SS3 confirmed the firmware marker. All 27 Metal shared-buffer runs matched. Full GX power collapse remains unverified.
 
 **R176y baseline**　[R176y](records/2026-12-28-r176y.md) At 475 MHz, A840 GMU replies were faster in 13 of 16 HFI pairs and 15 of 16 PERF pairs. Median Metal shared-buffer time improved in only 7 pairs, so the boot clock remains 200 MHz. Both settings delivered 360 of 360 4K AV1 frames.
 
