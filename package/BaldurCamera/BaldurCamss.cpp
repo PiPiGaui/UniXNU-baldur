@@ -24,7 +24,7 @@
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "BaldurCamClock.h"
 #include "BaldurCamera.h"
-#include "BaldurCamSensorTables.h"
+#include "BaldurGc08a8.h"
 #include "QcomCamCci.h"
 #include "QcomCamIsp.h"
 
@@ -378,13 +378,19 @@ extern "C" size_t
 baldur_cam_format_status(char *dst, size_t cap)
 {
 	if (!dst || cap == 0U) return 0U;
-	return strlcpy(dst, gCamPhase1Status, cap);
+	IOLock *l = getCamPhase1Lock();
+	if (!l) return strlcpy(dst, "phase1=unavailable", cap);
+	IOLockLock(l);
+	size_t n = strlcpy(dst, gCamPhase1Status, cap);
+	IOLockUnlock(l);
+	return n;
 }
 
 extern "C" int
 baldur_cam_trigger_probe(int mode)
 {
-	if (mode != 1 && mode != 2) return EINVAL;
+	if (mode < 1 || mode > 3) return EINVAL;
+	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamPhase1Lock();
 	if (!l) return ENOMEM;
 	IOLockLock(l);
@@ -401,6 +407,9 @@ baldur_cam_trigger_probe(int mode)
 	int cciRstOk = 0;
 	uint32_t hwVer = 0U, cciRc = 0U, ownMask = 0U;
 	uint16_t chipId = 0U;
+	BaldurGcMode gc = {};
+	bool prepared = false;
+	uint32_t pllMode = 0, pllOp = 0, pllL = 0, pllAlpha = 0, pllUser = 0;
 	uint32_t saved115 = 0U, saved116 = 0U;
 	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoTried = false, rstTried = false;
 
@@ -448,7 +457,7 @@ baldur_cam_trigger_probe(int mode)
 	step = "cci2-reset";
 	hwVer = p1CciRd32(&mmio, 0U, CCI2_HW_VERSION);
 	cciRstOk = qcom_cam_cci_reset_init(&cciOps, 0U, 0 /* 19.2 MHz BI_TCXO */,
-	                                   mode == 2 ? QCOM_CAM_CCI_FAST : QCOM_CAM_CCI_STANDARD);
+	                                   mode >= 2 ? QCOM_CAM_CCI_FAST : QCOM_CAM_CCI_STANDARD);
 	if (!cciRstOk) goto teardown;
 
 	step = "gc08a8-read";
@@ -460,6 +469,18 @@ baldur_cam_trigger_probe(int mode)
 		chipId = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
 	}
 	if (cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID) {
+		if (mode == 3) {
+			/* Sample the CAMCC PLL0 handoff with TITAN_TOP powered. */
+			pllMode = p1CamccRd32(&mmio, 0x00);
+			pllOp = p1CamccRd32(&mmio, 0x04);
+			pllL = p1CamccRd32(&mmio, 0x10);
+			pllAlpha = p1CamccRd32(&mmio, 0x14);
+			pllUser = p1CamccRd32(&mmio, 0x18);
+			step = "gc08a8-mode";
+			prepared = baldur_gc08a8_prepare(&cciOps, 0U, &gc);
+			cciRc = gc.bus_rc;
+			if (!prepared) goto teardown;
+		}
 		step = "ok";
 	}
 
@@ -489,13 +510,22 @@ teardown:
 	unmapWin(mmio.camcc);
 	unmapWin(mmio.gcc);
 
-	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID);
+	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID &&
+	                 (mode != 3 || prepared));
 	snprintf(gCamPhase1Status, sizeof(gCamPhase1Status),
 	         "phase1=front mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
 	         "cci_rst=%d cci_rc=0x%x clk_rc=%d own=0x%x reg=0x%x/0x%x mm_rc=%d iso_rc=%d mclk=%d rst=%d",
 	         mode, step, ok ? 1U : 0U, chipId, BALDUR_CAM_FRONT_CHIP_ID, hwVer,
 	         cciRstOk, cciRc, clkRc, ownMask, clkSt.last_reg, clkSt.last_val,
 	         mmRc, isoRc, mclkRc, rstRc);
+	if (mode == 3) {
+		const size_t pos = strlen(gCamPhase1Status);
+		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
+		         " writes=%u size=%ux%u lanes=%u vts=%u stream=%u failreg=0x%04x want=0x%x got=0x%x"
+		         " pll0=%x/%x/%x/%x/%x",
+		         gc.completed, gc.width, gc.height, gc.lanes, gc.vts, gc.stream, gc.reg, gc.expected, gc.observed,
+		         pllMode, pllOp, pllL, pllAlpha, pllUser);
+	}
 	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
 	if (IOService *res = IOService::getResourceService()) {
 		res->setProperty("BaldurCamPhase1", gCamPhase1Status);

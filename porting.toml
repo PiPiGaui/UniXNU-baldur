@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) The new camera probe is opt-in only through hw.baldur_cam_probe=3. No legacy camera boot arguments. Display standby mode 3 and explicit 12 s SS3 trial retained.",
   "R175u (records/2026-12-27-r175u.md) Only BALDUR_SLEEP_TRIAL=1 starts with platform-sleep=1 and PSCI 0x0200c354 for explicit sleep with a 12 s timer. The boot used IRQ mode 2, dynamic GPU clocks, pinned power, display mode 3 and R175r NPU services.",
   "R175t (records/2026-12-27-r175t.md) BALDUR_GPU_TRIAL=1 selects fixed performance level 1 and bandwidth index 1 with polling only. R175t4 omits this flag, keeps BALDUR_SLEEP_TRIAL=1 and restores the WFI default, 12 s wake timer, display mode 3 and R175r services.",
   "R175s (records/2026-12-27-r175s.md) BALDUR_SLEEP_TRIAL=1 selects explicit platform sleep with a 12 s wake timer, noidle=1, darkwake=4097 and the A840 memnoc vote. Normal build defaults are unchanged. Final TB323FU trial runs R175s4 with VM16K and the R175r inference services.",
@@ -432,6 +433,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) The A840 sysctl registry now describes the third GC08A8 probe mode. GPU power and IRQ settings were unchanged. After the camera and SS3 trials, Metal shared-rw verified 2064384 words and 20611584 pixels with zero mismatches.",
   "R175u (records/2026-12-27-r175u.md) Checked the GMU 0x50030021 idle predicates with GPU_SET held before and after SS3. Both checks reported blocked=000 and tag=a8403007. No release trial. GX collapse remains unverified. Metal readbacks had zero mismatches for 256 words, shared 2064384 words and 20611584 pixels.",
   "R175t (records/2026-12-27-r175t.md) Adjusted dependent ARC votes and set the GX waits after GPU_SET. Readback f8223800 to f822f800 with arc_adj=0/0. Only the polling trial acknowledges a lone retired timestamp. GPU_SET controls passed in both modes. R175t4 kept IFPC pinned and passed system Metal before and after timed sleep with zero data or pixel mismatches.",
   "R175s (records/2026-12-27-r175s.md) With the display off, GPU_SET held and SPI 332 idle and masked, the control returned a8403007 with pwr=0 ao=0. Releasing the hold on R175s reset the device. The IRQ desktop now rejects that one-shot release. Leave IFPC pinned pending a confirmed GX restore.",
@@ -692,6 +694,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) SS3 default timer credited 12.007164 s with 24 returns and no errors. Eight CPUs, the 165 Hz panel and SSH resumed. Camera standby and both ID rates passed afterwards. Metal readback had no mismatches.",
   "R175u (records/2026-12-27-r175u.md) Resumed after 12.004507 s and 90.007171 s with 204 cumulative SS3 returns, no short returns or errors. Eight CPUs, display and SSH recovered. The longer sleep broke the existing SSH connection. Restored timer to 12 s. No battery current or physical wake measurements.",
   "R175t (records/2026-12-27-r175t.md) The dedicated polling trial rebooted once after PERF_CLR. The last verified phase preceded the power sample. GX collapse and rail current remain unverified. On R175t4 a timed 8 s SS3 test had 16 inline returns, zero errors, 8.004522 s of clock credit, all eight CPUs and SSH back online.",
   "R175s (records/2026-12-27-r175s.md) One WFI and three SS3 sleeps restored the panel without a second sleep cycle. The kernel accounted for 36.023814 s of cumulative sleep on the independent continuous-minus-absolute check. Reverted to WFI with the trial 12 s timer. Current draw, key and Hall wake remain unmeasured.",
@@ -838,6 +841,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) GC08A8 at CCI2 M1 0x31 returned ID 0x08a8 at 100 and 400 kHz. Reordered the 265 common and 173 mode writes. Six tests with the display on and six off each completed 444 writes and verified 3264x2448, four lanes, VTS 2548, stream=0. No DMA or image acquisition yet.",
   "R164 applies R08 clock-branch and probe hardening in BaldurCamClock.c and BaldurCamss.cpp and re-verified front GC08A8 ID read (id=0x08a8) live on TB323FU. See records/2026-12-26-r164.md.",
   "R163 hardens BaldurCamss.cpp register/probe lifecycle guards and re-verified front GC08A8 ID read live on TB323FU (hw.baldur_cam_probe=2 -> step=ok ok=1 id=0x08a8 cci_rc=0x0 clk_rc=0 mm_rc=0 iso_rc=0). See records/2026-12-26-r163.md.",
   "R159/R160 implements BaldurCamClock.{h,c} and isolated three-rail (L16B_E0/L18B_E0/L10B_E0, L11B_E0 untouched) TITAN_TOP_GDSC + BI_TCXO CCI2 Master 1 front-camera probe (hw.baldur_cam_probe=1|2, hw.baldur_cam_status). After curing R159a/b CAMCC clock-branch/GDSC ordering in R160a, live TB323FU R160g passed 6/6 consecutive probes (1x 100 kHz + 5x 400 kHz): phase1=front step=ok ok=1 id=0x08a8(want=0x08a8) hw_ver=0x100a0000 cci_rst=1 cci_rc=0x0 clk_rc=0 own=0x3c0 mm_rc=0 iso_rc=0 with zero interference to display, Wi-Fi, or UFS. See records/2026-12-26-r159.md and records/2026-12-26-r160.md.",
@@ -968,6 +972,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) Boot SHA-256 297258d8a755490ff3c2aecbf01d7ba8f68b67223b7e560eb36752929710709c, kernel UUID 9341640C-6735-3ADF-B3F5-2F27ED2EABD0. Passed six W01 object checks, W04, host validation, VM16K, three-property AVB2 with 2368 B VBMeta, unchanged header and independent 96 MiB readbacks. Remaining space 257880 B.",
   "R175u (records/2026-12-27-r175u.md) Boot SHA-256 25b5f8f77bdffb15e6f9b6236051d07aab3ba4748bcf0117307795f7a30efff4, kernel UUID 8ED63197-CD46-3EE2-9897-A563EAE7E50C. Host tests, W01/W04, VM16K, AVB2 with three properties and 2368 B VBMeta, unchanged boot header and two independent 96 MiB readbacks passed. 258104 B free.",
   "R175t (records/2026-12-27-r175t.md) R175t4 boot_b SHA-256 e9251d6f556d1dacab89298be26642fd5521a248506cffc5699644b9ee6674cf, kernel UUID 44EA8182-8357-3D18-95EE-64CA0E3FCDB5. Gate checks, host suites, VM16K, AVB2 with 3 properties and 2368 B VBMeta, zero header differences, 259094 B remaining and two independent 96 MiB readbacks passed.",
   "R175s (records/2026-12-27-r175s.md) Final R175s4 boot_b SHA-256 5433b0868dcc97080808f076daf164188e926ecc354a4a5784b6d2072646f4ec, runtime UUID BE5CD676-9D2B-3767-8B54-C10A74E34FF1. AVB2 retained 3 properties and 2368 B VBMeta with zero header differences, UNXNFAT1 margin 259568 B. W01, W04, host suites and two independent full readbacks passed.",
@@ -1033,6 +1038,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175v (records/2026-12-27-r175v.md) Added register-level CCI FIFO tests in the R159 host suite, including a NACK and an incorrect width. Camera status reports the first failing register and observed mode. CAMCC PLL0 mode/op/L/alpha/user was 100/0/480000/0/9 before programming the sensor.",
   "R175u (records/2026-12-27-r175u.md) Compared GMU idle snapshots with firmware gates and observed xHCI reads around MFINDEX wrap at about 2.048 s intervals using ktrace. Restored the tracing threshold to 2400 ticks.",
   "R175t (records/2026-12-27-r175t.md) The R175t3 flight recorder recovered heartbeat-tmr with ifpc=a8404002, plen=0. Phase 2 follows PERF_CLR and its barrier. No post-wait power sample or panic text survived. Normal IRQ builds reject this release experiment.",
   "R175s (records/2026-12-27-r175s.md) Recover the IFPC word and complement separately from a damaged panic tail. Added SS3 return, duration and short-wait counters. Verified 0/4/8/12/16/24/32-byte monotonic clock requests against M4 Max behavior.",

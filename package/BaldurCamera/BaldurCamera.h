@@ -49,7 +49,7 @@ void baldur_virtual_uvc_start(void);
 /* Strictly read-only Phase-0 camera census (SPMI Observer + cmd-db + TLMM + GCC, zero writes). */
 size_t baldur_cam_run_phase0_census(char *dst, size_t cap);
 
-/* Opt-in Phase-1 isolated-rail front GC08A8 CCI2 probe (1=100kHz, 2=400kHz; zero boot side-effects). */
+/* GC08A8 one-shot: ID at 100/400 kHz (1/2) or program and verify standby at 400 kHz (3). */
 int    baldur_cam_trigger_probe(int mode);
 size_t baldur_cam_format_status(char *dst, size_t cap);
 

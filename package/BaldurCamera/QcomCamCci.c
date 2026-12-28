@@ -64,21 +64,15 @@ uint32_t qcom_cam_cci_encode_write(uint8_t addr7, const uint8_t *buf, uint32_t l
 {
     if (!buf || !out_words || len == 0U || len > 11U || addr7 > 0x7FU) return 0U;
 
-    uint32_t n = 0U;
-    out_words[n++] = CCI2_OP_SET_PARAM | ((uint32_t)(addr7 & 0x7FU) << 4);
-
-    uint8_t load[16] = {0};
-    load[0] = (uint8_t)(CCI2_OP_WRITE | (len << 4));
-    for (uint32_t j = 0; j < len; j++) load[1U + j] = buf[j];
-
-    for (uint32_t j = 0; j < 1U + len; j += 4U) {
-        out_words[n++] = (uint32_t)load[j] |
-                         ((uint32_t)load[j + 1U] << 8) |
-                         ((uint32_t)load[j + 2U] << 16) |
-                         ((uint32_t)load[j + 3U] << 24);
-    }
-    out_words[n++] = CCI2_OP_REPORT | CCI2_REPORT_IRQ_EN;
-    return n;
+    /* SET_PARAM, one to three little-endian command words, REPORT. */
+    uint8_t payload[12] = {0};
+    payload[0] = (uint8_t)(CCI2_OP_WRITE | (len << 4));
+    for (uint32_t i = 0; i < len; ++i) payload[i + 1U] = buf[i];
+    out_words[0] = CCI2_OP_SET_PARAM | ((uint32_t)addr7 << 4);
+    __builtin_memcpy(&out_words[1], payload, sizeof(payload));
+    const uint32_t report = 2U + (len >> 2);
+    out_words[report] = CCI2_OP_REPORT | CCI2_REPORT_IRQ_EN;
+    return report + 1U;
 }
 
 uint32_t qcom_cam_cci_encode_read(uint8_t addr7, uint32_t len, uint32_t out_words[2])
@@ -132,9 +126,12 @@ uint32_t qcom_cam_cci_write(const QcomCamOps *ops, uint32_t region, uint32_t mas
     uint32_t words[5];
     const uint32_t n = qcom_cam_cci_encode_write(addr7, buf, len, words);
     if (n == 0U) return CCI2_ERR_BAD_LEN;
-    for (uint32_t i = 0; i < n; i++) {
-        ops->wr32(ops->ctx, region, CCI2_Q_LOAD_DATA(master, 0U), words[i]);
-    }
+    const uint32_t fifo = CCI2_Q_LOAD_DATA(master, 0U);
+    ops->wr32(ops->ctx, region, fifo, words[0]);
+    ops->wr32(ops->ctx, region, fifo, words[1]);
+    ops->wr32(ops->ctx, region, fifo, words[2]);
+    if (n >= 4U) ops->wr32(ops->ctx, region, fifo, words[3]);
+    if (n == 5U) ops->wr32(ops->ctx, region, fifo, words[4]);
     return cci_run_queue(ops, region, master, 0U);
 }
 
