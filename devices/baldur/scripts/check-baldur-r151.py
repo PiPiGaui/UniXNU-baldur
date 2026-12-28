@@ -1906,6 +1906,20 @@ int main(void) {
     /* Tail bytes untouched */
     assert(buf[BALDUR_A840_PWRUP_TOTAL_BYTES] == 0xCCu);
 
+    uint32_t live[BALDUR_A840_PWRUP_TOTAL_BYTES / 4];
+    memcpy(live, w, sizeof(live));
+    struct baldur_a840_reg_delta diff = baldur_a840_ifpc_diff(w, live);
+    assert(!diff.layout && !diff.reg && !diff.values[0] && !diff.values[1] && !diff.values[2]);
+    live[3] = 0xffffffff;
+    live[4 + 2*84] ^= 8;
+    live[4 + 2*(84+48)] ^= 0x1000;
+    live[5] ^= 4;
+    live[5 + 2*84] ^= 1;
+    live[sizeof(live)/4-1] ^= 2;
+    diff = baldur_a840_ifpc_diff(w, live);
+    assert(diff.layout == 3 && diff.reg == 0x440 && diff.saved == w[5] && diff.live == live[5]);
+    assert(diff.values[0] == 1 && diff.values[1] == 1 && diff.values[2] == 1);
+
     /* Load-gated OOB pause policy */
     assert(!baldur_a840_ifpc_should_pause(10u, 900u, true, true, 0u, 1000u, true));  /* screen off => ALWAYS release */
     assert(!baldur_a840_ifpc_should_pause(10u, 900u, true, false, 0u, 20u, false));  /* 50ms debounce */

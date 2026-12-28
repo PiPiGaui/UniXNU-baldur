@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) hw.baldur_gpu_ifpc=7 仅在息屏空闲且持有 PERF 时对照恢复表。hw.baldur_ifpc_trace 分别展示前次与当前窗口。日用仍为 0。",
   "R176j (records/2026-12-27-r176j.md) baldur-vm --rtos 选择带 BRT1 标记的可信 EL1 来宾系统，与普通 EL0 和 --paged 分开。默认程序入口和内核启动参数不变。",
   "R176i (records/2026-12-27-r176i.md) 试验内核启用 baldur-a840-gmu-init=1，保留 IFPC 持电默认值。前摄新增可选 --frames 2..900，原接口仍为 32 帧。",
   "R176h (records/2026-12-27-r176h.md) 息屏调用期间提高 CPU 最低请求档，--no-floor 可做对照。hw.baldur_cam_yuy2 由用户程序显式启动，只产生 GC08A8 内部彩条。",
@@ -163,6 +164,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 20 次 FreeRTOS 与 7 次普通来宾输出一致并退出。亮屏空输入一轮在 8.504 ms 内收到 9 次 PPI 27，计时不符合预期，需核对到期状态。",
   "R176j (records/2026-12-27-r176j.md) FreeRTOS V11.2.0 在原厂 Gunyah 单 vCPU 来宾内独立调度。100/100 次共 934 次 PPI 27 中断与 934 次抢占唤醒，主机往返中位 11603 µs。物理 EL2 由 Gunyah 管理。",
   "R176i (records/2026-12-27-r176i.md) Gunyah 分页 ELF 运行 10 次，主机往返中位 2792 µs，另做回传和滤波各 1 次，12 次均正常退出。",
   "R176h (records/2026-12-27-r176h.md) 息屏 50 对灰度任务主机往返中位数 17748.5→7064.5 µs，45 对更快。1 秒间隔的 25 对为 17123→6313 µs。亮屏不请求下限。",
@@ -234,6 +236,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 在三个原有记录槽中错位保存共 27 份阶段数据，未扩大预留内存。27 次虚拟机内存全部回收。",
   "R176j (records/2026-12-27-r176j.md) 每次独立申请 2 MiB，明确回收后读取结果。100 次来宾 OS 与 12 次普通任务全部退出、重置、释放 VMID，无待回收内存。",
   "R176i (records/2026-12-27-r176i.md) 12 次来宾均收回 2 MiB 共享区和 VMID。相机四槽队列满时先停流再解除 DMA 映射，阻塞和正常会话均无留存。",
   "R176h (records/2026-12-27-r176h.md) 112 次虚机运行后全部收回内存和 VMID。前摄四槽队列拷贝转换结果，消费者不持有 DMA 页面。",
@@ -331,6 +334,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 内屏模式 3，接电 SS3 后 165 Hz 档采样 163.796 Hz，ur=0/0。未测光学闪屏。",
   "R176j (records/2026-12-27-r176j.md) SS3 后内屏模式 3、165 Hz 档、采样 163.872 Hz、ur=0/0。光学未测。",
   "R176i (records/2026-12-27-r176i.md) 唤醒后内屏模式 3、165 Hz 档，采样 163.666 Hz，clean=2、post=8/8、bad=0、ur=0/0。光学闪屏未测。",
   "R176h (records/2026-12-27-r176h.md) 内屏 165 Hz 档恢复，ur=0/0。光学闪屏未测。",
@@ -485,6 +489,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 三个分区、每次 242 项，SS3 前后各两轮共 2904 个值无差异，GX 停流四次通过。三轮系统 Metal 读回正确，未受控完成 GX 断电。",
   "R176j (records/2026-12-27-r176j.md) 休眠前后系统 Metal 基础和共享读写各通过两轮，零差异。保留 PERF 请求。",
   "R176i (records/2026-12-27-r176i.md) RPMh 启动序列 f/f/f/0，GBIF 0/8/8，十路 TCS 就绪。8 次局部 GX 握手和 GPU_SET 对照通过。SS3 前后两轮系统 Metal 零差异。未测完整断电。",
   "R176h (records/2026-12-27-r176h.md) SS3 后四次持电 GX 停流握手通过，系统 Metal 两轮零差异。未释放 PERF。",
@@ -636,11 +641,11 @@ completion = [
   "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
 ]
 limits = [
-  "R176i observed all ten TCS ready. The local GX traffic handshake and GPU_SET control pass. R175t3 reset after PERF_CLR without a GPU_SET hold. Full GX collapse and recovery remain unresolved.",
+  "R176k1 checked 242 restore entries on three slices before and after SS3. GX local halt and GPU_SET controls pass. R175t3 reset in an unguarded PERF_CLR test. CPU-side reads do not prove power-off or CP restoration.",
   "R8 through R11 had a 32-client limit. The tb-gpu=2 setting now allows 48. The R13 test reached 36. A client count is not a performance measurement.",
 ]
 next_action = [
-  "Check retained interconnect acknowledgements and compare the GMU save and restore path with stock before another power-off test.",
+  "Verify interconnect votes, fence boundaries and concurrent GX accesses against the GMU sequence. Keep the default PERF hold until a controlled collapse and recovery have been demonstrated.",
   "Correlate matching write candidates with the actual rotation submission, completion and both link latches. Page samples alone cannot authorize early reuse. Confirm rollback and retention before rotating into alternate surfaces. Preserve single-layer fallback for unsupported formats.",
 ]
 evidence = [
@@ -758,6 +763,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 接电 SS3 进出各一次，24 次底层返回零错误，补时 12.007172 秒。普通心跳头多位损坏尚未恢复。",
   "R176j (records/2026-12-27-r176j.md) 接电零带宽档进入 SS3，24 次返回无错误，补时约 12.007175 秒。40 次息屏 VM 请求 CPU 下限，退出后撤销。",
   "R176i (records/2026-12-27-r176i.md) 零带宽档接电 SS3 定时唤醒 1 次，24 次返回无错误，时钟补偿约 12.007145 秒。",
   "R176h (records/2026-12-27-r176h.md) 临时 CPU 频率请求退出时撤销，保留电池和温度限制。零带宽档请求 SS3，接电补时约 12.007179 秒，24 次正常返回。",
@@ -921,6 +927,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 前摄 GC08A8 内置彩条经 Core Media 交付 64 帧，30.252 帧/秒。",
   "R176j (records/2026-12-27-r176j.md) 唤醒后 GC08A8 内置彩条 64 帧交付 Core Media，30.265 帧/秒，held=0。",
   "R176i (records/2026-12-27-r176i.md) 7 组内置彩条 2507 帧共 1540300800 B，单次最多 900 帧，合计 30.262 帧/秒。第 6 帧触发阻塞收尾后立即重开 33 帧通过。",
   "R176h (records/2026-12-27-r176h.md) 16 组共 512 帧内置彩条经 Core Video 进入 Core Media，逐行核对 314572800 B，496 个完成间隔折算 30.253 fps。未测实景或系统相机。",
@@ -1064,6 +1071,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 两版均在 M4 完成 12 组主机套件、R173 CDSP、W01/W04、A840 406 读和 226 写、VM16K、AVB2 三属性 2368 B，刷前刷后各双读回。",
   "R176j (records/2026-12-27-r176j.md) M4 12 组主机套件、CDSP、W01/W04、VM16K、AVB2 三属性 2368 B 及前后双读回通过。安装新版启动器和独立来宾示例，未发布依赖或二进制。",
   "R176i (records/2026-12-27-r176i.md) A840 额外检查 400 处读和 226 处写。12 组主机套件、CDSP、W01/W04、16 KiB 页、三属性 AVB2 2368 B 和前后双读回通过。",
   "R176h (records/2026-12-27-r176h.md) 12 组主机套件、CDSP、W01/W04、VM16K、三属性 AVB2 2368 B 和刷前刷后双读回通过。安装新版 baldur-vm 与 baldur-cam。",
@@ -1145,6 +1153,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176k1 (records/2026-12-27-r176k1.md) 首版正常重启后恢复 6/9 个阶段，修订版 9/9 时间戳一致，旧互补对均无效。心跳头仍可能显示错误的 cold，不能单独据此识别复位原因。",
   "R176j (records/2026-12-27-r176j.md) 实测 IAR1 后运行优先级偶读 0xff，入口增加 dsb sy 与 isb 后保留断言通过。区分 EL1 异常和完成，报告中断、唤醒和工作块数。",
   "R176i (records/2026-12-27-r176i.md) hw.baldur_gpu_ifpc_diag 增加冷启动序列、GBIF 实时应答、RSC 忙状态和 TCS 位图。前摄队列溢出通过 reader-overrun 单独报告。",
   "R176h (records/2026-12-27-r176h.md) 新增 11 个阶段的主机微秒计时、vm_active 和 vm_floor。息屏对照与默认各 550 次中断，定时回退分别为 396 与 172 次。",

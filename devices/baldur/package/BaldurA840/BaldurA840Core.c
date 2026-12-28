@@ -6709,8 +6709,39 @@ gpu_ifpc_gx_halt(void)
 	return (high & 1u) && !(low & 1u) ? 0 : ETIMEDOUT;
 }
 
+/* GPU and OOB locks held, PERF vote active, fence IRQ masked, ring idle.
+ * Compare all restore entries on every present slice without modifying
+ * the CP buffer. The sampler writes only the host aperture selector. */
+static int
+gpu_ifpc_check_pwrup(void)
+{
+	static uint32_t sample[BALDUR_A840_PWRUP_TOTAL_BYTES / sizeof(uint32_t)];
+	const struct gmu_buf *b = &gpu_bufs[4];
+	const uint32_t slices = gpu_rd(gpu_gmu, 0x03d9e000u + 0x87u * 4 - GMU_PA) & 7u;
+	if (!slices || !b->va || !b->pa || b->bytes < sizeof(sample)) return EIO;
+	flush_dcache64((addr64_t)b->pa, (unsigned)sizeof(sample), TRUE);
+	__asm__ volatile("dsb sy" ::: "memory");
+	const uint32_t *saved = (const uint32_t *)b->va;
+	if (saved[0] || saved[1]) return EBUSY;
+	for (unsigned i = 0; i < 3; ++i) {
+		if (!(slices & (1u << i))) continue;
+		size_t written = 0;
+		const int rc = baldur_a840_ifpc_pack_pwrup(gpu_ifpc_pack_rd, gpu_ifpc_pack_wr, NULL,
+		    1u << i, (uint8_t *)sample, sizeof(sample), &written);
+		if (rc || written != sizeof(sample)) return EIO;
+		const struct baldur_a840_reg_delta d = baldur_a840_ifpc_diff(saved, sample);
+		const uint32_t irq = gr(RBBM_INT_0_STATUS), ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
+		printf("[IFPC] restore slice=%u mask=%x hdr=%08x layout=%u delta=%u/%u/%u "
+		    "first=%x/%x saved=%08x live=%08x irq=%x ao=%x\n", i, slices, saved[3], d.layout,
+		    d.values[0], d.values[1], d.values[2], d.aperture, d.reg, d.saved, d.live, irq, ao);
+		if (d.layout || irq || (ao & 0x29u) || gmu_check_fatal("restore-table", NULL, NULL, NULL))
+			return EIO;
+	}
+	return 0;
+}
+
 /* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
- * 3 = GPU_SET control, 4 = release, 5/6 = HOST flush/GX halt with PERF held. */
+ * 3 = GPU_SET control, 4 = release, 5/6/7 = HOST flush/GX halt/restore check with PERF held. */
 static int
 gpu_ifpc_once(int val)
 {
@@ -6743,6 +6774,7 @@ gpu_ifpc_once(int val)
 		return EBUSY;
 	if (val == 5) return gpu_ifpc_host_flush();
 	if (val == 6) return gpu_ifpc_gx_halt();
+	if (val == 7) return gpu_ifpc_check_pwrup();
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;
@@ -6817,7 +6849,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	int val = active ? (int)__atomic_load_n(&gpu_ifpc_kick_mode, __ATOMIC_ACQUIRE) : 0;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
-	if (val < 0 || val > 6) return EINVAL;
+	if (val < 0 || val > 7) return EINVAL;
 	if (!baldur_a840_ready() || !boot_ok) return ENOTSUP;
 	lck_mtx_lock(&gpu_lock);
 	if (gpu_ifpc_trip) {
@@ -6837,7 +6869,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush, 6=GX halt pulse)");
+    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush, 6=GX halt pulse, 7=check restore table)");
 
 static int
 gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
