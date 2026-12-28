@@ -66,6 +66,8 @@ volatile uint32_t vt_host_sessions, vt_host_live_sessions, vt_host_frames_in, vt
 volatile uint32_t vt_host_dcop_miss;
 // AV1 decode-order finish requests, hardware drains and immediate continuations.
 volatile uint32_t vt_av1_finish, vt_av1_drain, vt_av1_continue;
+// Grace windows started, starts past the former dfin deadline, and restarts on progress.
+volatile uint32_t vt_av1_armed, vt_av1_late, vt_av1_progress;
 char vt_host_last_dcop[48];
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
@@ -440,6 +442,8 @@ struct Session {
     uint64_t finishRequest = 0;
     uint64_t finishDeadline = 0;
     uint64_t drainAfter = 0, closeAfter = 0;
+    uint64_t av1RequestGrace = 0;   // telemetry only, never used to issue STOP
+    uint32_t av1OutputAtArm = 0;
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
     Event events[64];
     unsigned eventHead = 0, eventTail = 0;
@@ -726,7 +730,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
         const uint8_t profile = ext.body[4];
         const uint8_t depth = uint8_t(ext.body[6] >> 4);
         const uint8_t chroma = uint8_t((ext.body[6] >> 1) & 7u);
-        const uint16_t initSize = be16(ext.body + 10);
+        const uint32_t initSize = be16(ext.body + 10);
         if (initSize > ext.size - 12u || chroma > 1u) return false;
         if (!((profile == 0u && depth == 8u) || (profile == 2u && depth == 10u))) return false;
         s->nalLength = 0;   // raw VP9 frame or superframe passthrough (no Annex-B start codes)
@@ -1404,6 +1408,8 @@ bool feedInput(Session *s) {
     b.plane.bytesused = size;
     const int r = queueBuffer(s, b, out);
     IOLockLock(s->lock);
+    // A submission following dfin needs its own chance to complete.
+    if (!r && s->finishWanted && s->codec == cc("av01") && s->decodeOrder) s->drainAfter = 0;
     if (r) {
         failed(8, r);
         out.queued = false;
@@ -1426,8 +1432,26 @@ void answerFinish(Session *s) {
     // finishes just its poster frame and continues from the same GOP.
     const uint64_t now = mach_absolute_time();
     const bool av1 = s->codec == cc("av01") && s->decodeOrder;
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail &&
-        s->captureStreaming && now >= s->drainAfter && now < s->finishDeadline) {
+    const bool ready = s->pendingFrames && !s->draining && s->inputHead == s->inputTail &&
+                       s->captureStreaming && now < s->finishDeadline;
+    // The poster dfin can precede the source change, allocation of the
+    // CAPTURE buffers and STREAMON. Do not spend the decoder's grace period
+    // on setup. STOP discards references needed by the next inter frame.
+    // Only the worker updates statOut. New output means the codec is still
+    // advancing. A true stall is still bounded by the existing finish timer.
+    if (av1 && ready && (!s->drainAfter || s->av1OutputAtArm != s->statOut)) {
+        if (!s->drainAfter) {
+            __atomic_fetch_add(&vt_av1_armed, 1U, __ATOMIC_RELAXED);
+            if (now >= s->av1RequestGrace)
+                __atomic_fetch_add(&vt_av1_late, 1U, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&vt_av1_progress, 1U, __ATOMIC_RELAXED);
+        }
+        s->av1OutputAtArm = s->statOut;
+        const uint32_t grace = s->statOut ? Av1DrainGraceMs : IdleDrainMs;
+        clock_interval_to_deadline(grace, kMillisecondScale, &s->drainAfter);
+    }
+    if (ready && now >= s->drainAfter) {
         s->drainAfter = 0;
         if (av1) __atomic_fetch_add(&vt_av1_drain, 1U, __ATOMIC_RELAXED);
         s->draining = true;
@@ -2017,7 +2041,7 @@ bool decodableFormat(const ImageDescription &d) {
         const uint8_t profile = record.body[4];
         const uint8_t depth = uint8_t(record.body[6] >> 4);
         const uint8_t chroma = uint8_t((record.body[6] >> 1) & 7u);
-        const uint16_t initSize = be16(record.body + 10);
+        const uint32_t initSize = be16(record.body + 10);
         if (initSize > record.size - 12u || chroma > 1u) return false;
         return (profile == 0u && depth == 8u) || (profile == 2u && depth == 10u);
     }
@@ -2358,6 +2382,11 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
     return Deferred;
 }
 
+// Keep the session-id load independent of queueFrame's moving pointer (W01).
+__attribute__((noinline)) void logResume(const Session *s, int64_t frame, bool sync) {
+    IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame, sync ? 0 : s->replayCount);
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
@@ -2412,8 +2441,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
                 replayInputs(s);
                 IOLockUnlock(s->lock);
             }
-            IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
-                  sync ? 0 : s->replayCount);
+            logResume(s, frame, sync);
         }
         s->resync = false;
     }
@@ -2751,7 +2779,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             s->drainAfter = 0;
             if (s->codec == cc("av01") && s->decodeOrder) {
                 __atomic_fetch_add(&vt_av1_finish, 1U, __ATOMIC_RELAXED);
-                clock_interval_to_deadline(Av1DrainGraceMs, kMillisecondScale, &s->drainAfter);
+                clock_interval_to_deadline(Av1DrainGraceMs, kMillisecondScale, &s->av1RequestGrace);
             }
             clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
             s->pendingAtDeadline = s->pendingFrames;
