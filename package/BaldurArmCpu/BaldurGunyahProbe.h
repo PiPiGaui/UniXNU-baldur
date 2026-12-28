@@ -18,7 +18,7 @@ struct BaldurRmOps {
 	int (*allocate)(BaldurGuestRam *, size_t);
 	void (*free)(BaldurGuestRam *);
 	void (*sync)(const void *, size_t);
-	void (*pause)();
+	void (*pause)(bool receive);
 };
 
 /* One transaction at a time under gBaldurRmLock. Keep ownership and the
@@ -80,7 +80,7 @@ struct BaldurRmProbe {
 			size_t n = 0;
 			rx = ops.transfer(false, rm.rx, bytes, sizeof(bytes), &n);
 			++polls;
-			if (rx == 60) { ops.pause(); continue; } // MSGQUEUE_EMPTY
+			if (rx == 60) { ops.pause(true); continue; } // MSGQUEUE_EMPTY
 			if (rx || n > sizeof(bytes)) return EIO;
 			BaldurRmHeader h;
 			if (n < sizeof(h)) { ++other; continue; }
@@ -298,7 +298,7 @@ struct BaldurRmProbe {
 				if (runRc) return EIO;
 				if (runState == 0x100 || runState == 2) { phase = WaitExit; return 0; }
 				if (runState != 0 && runState != 1 && runState != 3 && runState != 8) return EIO;
-				if (runState) ops.pause();
+				if (runState) ops.pause(false);
 			}
 			return ETIMEDOUT;
 		case WaitExit:

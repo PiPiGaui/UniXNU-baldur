@@ -35,6 +35,8 @@
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "ArmCpuSleep.h"
@@ -949,8 +951,41 @@ static SmcccResult rmTransfer (bool send, uint64_t channel, void *buffer, size_t
   return { x0, x1, x2, x3 };
 }
 
+extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *);
+
+// The RM information area supplies an absolute GIC INTID. As with other
+// SPIs this registration lives until shutdown. The ISR only publishes a
+// sequence and wakes a waiter. The serialized caller drains the RX queue.
+static uint32_t rmRxSequence;
+static struct {
+  uint32_t intid, route, ticket;
+  uint32_t waits, races, timeouts;
+  bool enabled;
+} rmRx;
+
+static void rmRxSignal (void *)
+{
+  __atomic_fetch_add (&rmRxSequence, 1U, __ATOMIC_RELEASE);
+  thread_wakeup (reinterpret_cast<event_t> (&rmRxSequence));
+}
+
+static void rmRxBegin (const BaldurRmInfo &rm, bool poll)
+{
+  rmRx.waits = rmRx.races = rmRx.timeouts = 0;
+  rmRx.enabled = false;
+  if (poll || rm.rx_irq < 32 || rm.rx_irq >= 1020 || rm.rx_irq == rm.tx_irq) return;
+  if (!rmRx.intid) {
+    if (armcpu_spi_attach (rm.rx_irq, true, rmRxSignal, nullptr, &rmRx.route, nullptr)) return;
+    rmRx.intid = rm.rx_irq;
+  }
+  rmRx.enabled = rmRx.intid == rm.rx_irq && (rmRx.route & 6U) == 6U;
+}
+
 static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_t *received)
 {
+  // Sample before MSGQ_RECV so an edge between the empty result and
+  // registration of the wait cannot be lost.
+  if (!send && rmRx.enabled) rmRx.ticket = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
   const auto response = rmTransfer (send, channel, data, bytes);
   *received = response.x1;
   return static_cast<int> (response.x0);
@@ -1003,7 +1038,20 @@ static int rmAllocate (BaldurGuestRam *ram, size_t size)
   return 0;
 }
 
-static void rmPause () { IOSleep (1); }
+static void rmPause (bool receive)
+{
+  if (!receive || !rmRx.enabled) { IOSleep (1); return; }
+  ++rmRx.waits;
+  const event_t ev = reinterpret_cast<event_t> (&rmRxSequence);
+  // A missed edge or an unavailable route retains the old 1 ms retry.
+  if (assert_wait_timeout (ev, THREAD_UNINT, 1, NSEC_PER_MSEC) != THREAD_WAITING) return;
+  if (__atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE) != rmRx.ticket) {
+    ++rmRx.races;
+    clear_wait (current_thread (), THREAD_AWAKENED);
+    return;
+  }
+  if (thread_block (THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++rmRx.timeouts;
+}
 static BaldurRmProbe rmProbe;
 
 static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
@@ -1019,7 +1067,17 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
     return ENODEV;
   }
   const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause };
-  return rmProbe.execute (ops, rm, mode, b, cap, job);
+  rmRxBegin (rm, job && (job->in.flags & BALDUR_VM_POLL));
+  const uint32_t before = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
+  const int rc = rmProbe.execute (ops, rm, mode, b, cap, job);
+  const size_t used = strnlen (b, cap);
+  if (used < cap) {
+    snprintf (b + used, cap - used, " rx_intid=%u rx_route=%x rx_irqs=%u rx_wait=%u rx_race=%u rx_to=%u",
+              rmRx.enabled ? rmRx.intid : 0U, rmRx.route,
+              __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE) - before,
+              rmRx.waits, rmRx.races, rmRx.timeouts);
+  }
+  return rc;
 }
 
 extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
