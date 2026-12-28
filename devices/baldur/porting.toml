@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 原厂 Gunyah Linux 来宾增加可选 --smp，默认单核。物理 EL2 仍属 Gunyah。平板装入配套 baldur-vm，保留原镜像。",
   "R176s (records/2026-12-27-r176s.md) 可选 baldur-av1-deps 已装到 /Library/UniXNU，单参数仅检查。未改系统默认处理方式，继续用 R176r 内核。",
   "R176r (records/2026-12-27-r176r.md) 解码顺序 AV1 完成请求允许帧自然返回 80 ms，保留参考帧至空闲一秒或显式关闭、资源回收。新增 av1fin 统计。",
   "R176q1 (records/2026-12-27-r176q1.md) 新增 hw.baldur_vm_pool，默认 1，写 0 释放并禁用。baldur-vm --linux-cmd 通过可选 BusyBox 镜像执行来宾任务。",
@@ -133,6 +134,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 原厂 Gunyah RM 给出两个不同的代理 vCPU 句柄，按标签 0/1 匹配。Linux 6.12.41 两核均为 EL1。未接入 Apple Hypervisor.framework。",
   "R176r (records/2026-12-27-r176r.md) AV1 仅在 CAPTURE 启动后请求 STOP。原机完成请求 293 次，排空尝试 0 次，空闲关闭前续帧 117 次。",
   "R176q1 (records/2026-12-27-r176q1.md) 原厂 RM 实机支持四包请求，796 B 载荷，单一共享句柄。各次 x0=80100000，PSCI 关机退出类型 1。",
   "R176p1 (records/2026-12-27-r176p1.md) 原厂 Gunyah RM 在首版 VM_START 返回 3。修订版采用 FDT 头部保留表、分段 SHARE，实机原始 x0=80100000，PSCI 1.1，GICv3。",
@@ -178,6 +180,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) Linux 双核 101 次、单核 57 次全部关机并释放。PSCI 启动次核，taskset 实测两核分别执行。双进程计算 42 组中双核更快 41 组。",
   "R176r (records/2026-12-27-r176r.md) 14 次 BusyBox、20 次 FreeRTOS、7 次分页 EL0 通过。物理 EL2 由原厂 Gunyah 管理。",
   "R176q1 (records/2026-12-27-r176q1.md) 原厂 Gunyah EL1 运行 112 次 Linux 命令与 22 次原 CRC 任务，系统休眠前后正常。另有 20 FreeRTOS 和 7 EL0 任务通过。",
   "R176p1 (records/2026-12-27-r176p1.md) Linux 6.12.41 在 EL1 实跑 100 次，PID 1 创建子进程并验证输入，往返中位数 34828.5 µs。FreeRTOS 20 次及分页 EL0 7 次回归通过。",
@@ -226,10 +229,10 @@ completion = [
 ]
 limits = [
   "No complete per-core interrupt and timer log is available for either profile.",
-  "Stock Gunyah owns physical EL2. FreeRTOS and the arm64 Linux example run at EL1 with one vCPU. Nested EL2 and Apple Hypervisor.framework remain unavailable in this setup.",
+  "Stock Gunyah owns physical EL2. Trusted Linux guests run with one or two proxy vCPUs. FreeRTOS is single-core. No nested EL2 or Apple Hypervisor.framework support. A single guest run call has no independent preemption.",
 ]
 next_action = [
-  "Check guest CPU topology and scheduling under concurrent host activity. Test a second vCPU only after confirming its resource and interrupt layout.",
+  "Measure scheduling overhead and wake latency for a sleeping vCPU under contention.",
   "Compare the observed affinity and timer rate for CPUs 6 and 7 with the low cluster, then check IPI delivery on all cores.",
 ]
 evidence = [
@@ -256,6 +259,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 两核共享 24 MiB 来宾 RAM，48 段各 512 KiB，主线程确认次线程退出才回收。158 次中复用 142 次，未遗留固定页。",
   "R176r (records/2026-12-27-r176r.md) Linux 用例复用 24 MiB 来宾内存 13 次，全数回收。FreeRTOS 比对 156222 字节。",
   "R176q1 (records/2026-12-27-r176q1.md) 首版 2 MiB 连续分配再次 ENOMEM。改为 48 段各 512 KiB，四包一次 SHARE。134 次全部回收，104 次复用，准备时间中位数 7589.5 降至 619 µs。",
   "R176p1 (records/2026-12-27-r176p1.md) 首次 32 MiB 连续分配重试失败。改为 12 段各 2 MiB 一次 SHARE，实机 100 次全部回收。单次内存准备最长 49921 µs。",
@@ -362,6 +366,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 待机模式 3，门控 8ff，唤醒 clean=2、post=8/8、ur=0/0，165 Hz 档实测 163.666 Hz。",
   "R176r (records/2026-12-27-r176r.md) SS3 后 165 Hz 档测得 163.664 Hz，模式 3，clean=2、post=8/8、ur=0/0。",
   "R176q1 (records/2026-12-27-r176q1.md) SS3 后 165 Hz 档测得 163.761 Hz，clean=2、post=8/8、ur=0/0。",
   "R176p1 (records/2026-12-27-r176p1.md) 唤醒后 165 Hz 档测得 163.961 Hz，clean=2，post=8/8，ur=0/0。",
@@ -524,6 +529,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) A840 持电核对恢复表 2904 项、GX 停止握手 4 次。混合负载 8 轮 Metal 共享读写无差异，未验 GX 完整断电。",
   "R176r (records/2026-12-27-r176r.md) A840 恢复值 2904 项、停流 4 次、两轮系统 Metal 及共享读写通过，保持供电。",
   "R176q1 (records/2026-12-27-r176q1.md) 2904 项恢复值和两轮系统 Metal 共享读写未见差异，停流确认 4/4。未测 GX 完整断电。",
   "R176p1 (records/2026-12-27-r176p1.md) 保留 GPU_SET，2904 项恢复值及两轮 Metal 共享读写一致，停流确认 4/4。GX 完整断电待验。",
@@ -804,6 +810,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 接电 SS3 实睡 12007 ms，24/24 次返回。息屏计算 10 组单核与双核往返中位数 935.022 和 510.154 ms。未测功耗。",
   "R176r (records/2026-12-27-r176r.md) 接电 SS3 12007 ms，24 次底层返回，零错误和短返回。唤醒后两种位深播放均正常。",
   "R176q1 (records/2026-12-27-r176q1.md) 接电 SS3 12007 ms，24 次底层返回，零错误及短返回。池中内存跨睡眠复用成功。",
   "R176p1 (records/2026-12-27-r176p1.md) 接电 SS3 12007 ms，进入和唤醒各一次，24 次底层返回，零错误及短返回。",
@@ -974,6 +981,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) SS3 唤醒后 GC08A8 测试图通过 64 帧 CoreMedia，30.264 fps。",
   "R176r (records/2026-12-27-r176r.md) 唤醒后 GC08A8 内置彩条 64 帧 30.248 帧/秒，实景未测。",
   "R176q1 (records/2026-12-27-r176q1.md) 前摄内置彩条 64 帧 30.273 帧/秒，未测实景。",
   "R176p1 (records/2026-12-27-r176p1.md) 前摄传感器内置彩条 64 帧经 Core Media 交付，30.260 帧/秒。",
@@ -1034,6 +1042,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 运行 Linux 和 Metal 期间另跑 4K AV1 P010 离屏播放，观察到 360/360 帧，29.847 fps。三项同时重叠 0.992587 s。",
   "R176s (records/2026-12-27-r176s.md) 两条 4K 8/10 位 AV1 MP4 各修正 90 处 sdtp 多帧样本依赖标志，码流不变。修正副本直接定位 708/708、取消 354/354，原片仍失败。",
   "R176r (records/2026-12-27-r176r.md) 4K 8/10 位播放两轮 1440 帧，29.843–29.859 帧/秒。48 次从关键帧顺放到目标、24 次取消、另 1200 帧逐帧比对通过。直接定位第 17 帧仍失败。",
   "R176l (records/2026-12-27-r176l.md) Y700 两轮 AV1 8/10 位共 2400 帧，4K 关键帧前后跳转均复用会话，12 次 1080p 和 4K 互切均重建。逐帧 PTS、Y 和 UV CRC 正确。带校验的 360 帧跳转均超过 12 秒，实际播放节奏未测。",
@@ -1133,6 +1142,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 12 组主机与 R173 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B 通过。boot_b 两份旧备份与两次新镜像读回均匹配。",
   "R176s (records/2026-12-27-r176s.md) 新增用户态 AV1 MP4 依赖检查和副本修正工具，M4 及平板产物一致。工具 ASan/UBSan、12 套主机及 R173 CDSP 通过。内核未变，无刷写。",
   "R176r (records/2026-12-27-r176r.md) 12 套主机及 R173 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 刷前后各两次 96 MiB 回读通过。",
   "R176q1 (records/2026-12-27-r176q1.md) 可选构建静态 BusyBox 来宾。12 套主机及 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 刷前后各两次回读均通过。",
@@ -1221,6 +1231,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176t (records/2026-12-27-r176t.md) 新增 vcpus、cpu1_runs、cpu1_active、cpu1_state、cpu1_rc 和 joined。70 次命令覆盖轮询和中断，验证输出边界及退出码。",
   "R176s (records/2026-12-27-r176s.md) 播放器探针增加 direct 与 all，逐个核对实际 PTS 及 Y、UV CRC。两种位深全部非关键帧耗时中位数 162.9275 和 166.6335 ms。",
   "R176r (records/2026-12-27-r176r.md) 新增 AVPlayer 输出时钟、定位、取消与双平面 CRC 检查。四轮播放最大间隔 89.703–96.290 ms，驱动 4392 帧进出相等，err=0。未测上屏帧率。",
   "R176q1 (records/2026-12-27-r176q1.md) 新增 reused、pool_bytes。实机 11280 B 命令输入，33824 B 逐字节一致。退出码及超长拒绝通过，M4 ASan/UBSan 回放通过。",

@@ -7,7 +7,7 @@
 #include <string.h>
 #include "BaldurVm.h"
 
-/* Single-vCPU guest. RM receives the DT at offset 1 MiB with room
+/* RM receives the DT at offset 1 MiB with room
  * for its overlay. The host supplies all physical resources. */
 static constexpr size_t kBaldurGuestBytes = 0x200000;
 static constexpr size_t kBaldurGuestDtb = 0x100000;
@@ -94,10 +94,14 @@ baldur_guest_fdt(uint8_t *dt, size_t bytes, const BaldurVmRequest *boot = nullpt
 	}
 	node("cpus");
 	cell("#address-cells", 1); cell("#size-cells", 0);
-	node("cpu@0");
-	string("device_type", "cpu"); string("compatible", "arm,arm-v8");
-	string("enable-method", "psci"); cell("reg", 0);
-	close(); close();
+	const unsigned cores = boot && (boot->flags & BALDUR_LINUX_SMP) ? 2U : 1U;
+	for (unsigned i = 0; i < cores; ++i) {
+		node(i ? "cpu@1" : "cpu@0");
+		string("device_type", "cpu"); string("compatible", "arm,arm-v8");
+		string("enable-method", "psci"); cell("reg", i);
+		close();
+	}
+	close();
 	/* RM installs /memory in its overlay. Do not create a second,
 	 * unit-addressed memory node outside that overlay. */
 	node("psci");
@@ -109,7 +113,7 @@ baldur_guest_fdt(uint8_t *dt, size_t bytes, const BaldurVmRequest *boot = nullpt
 	cell("#address-cells", 0);
 	prop("reg", 32);
 	word(0); word(0x08000000); word(0); word(0x10000);
-	word(0); word(0x080a0000); word(0); word(0x20000);
+	word(0); word(0x080a0000); word(0); word(cores * 0x20000);
 	close();
 	node("gunyah-vm-config");
 	string("image-name", "baldur-test"); string("os-type", "linux");
@@ -604,7 +608,7 @@ static inline bool baldur_linux_valid(const BaldurVmJob &job)
 	const auto &in = job.in;
 	if (!job.linuxImage || in.version != BALDUR_VM_ABI ||
 	    in.inputBytes > BALDUR_LINUX_INPUT || in.imageBytes < 64 ||
-	    in.imageBytes > BALDUR_LINUX_IMAGE || (in.flags & ~(BALDUR_VM_POLL | BALDUR_VM_NO_FLOOR)))
+	    in.imageBytes > BALDUR_LINUX_IMAGE || (in.flags & ~(BALDUR_VM_POLL | BALDUR_VM_NO_FLOOR | BALDUR_LINUX_SMP)))
 		return false;
 	uint64_t header[3];
 	memcpy(header, job.linuxImage + 8, sizeof(header));

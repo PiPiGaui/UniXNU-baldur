@@ -748,6 +748,7 @@ static bool wrongIrq;
 static unsigned activeRegions, failAt;
 static BaldurLinuxPool pool;
 static bool failTx;
+static unsigned peerCase;
 static uint8_t assembly[804];
 static size_t assembled;
 static uint32_t notification;
@@ -813,10 +814,12 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
             const char *dt = reinterpret_cast<const char *>(memory + img.dtOffset);
             assert(std::string(dt, img.dtSize).find("memory@") == std::string::npos);
         } else {
-            assert(id == 128 && isShared);
+            assert(id == (req.msg == kBaldurRmStop ? 0x10080U : 128U) && isShared);
+            if (req.msg == kBaldurRmStop) assert(n == 16 && p[12] == 3);
             if (req.msg == kBaldurRmReset) { ++resets; alive = false; notification = kBaldurRmStatus; }
             if (req.msg == kBaldurRmResources) fragment = 1;
             if (req.msg == kBaldurRmStart) alive = true;
+            if (req.msg == kBaldurRmStop) { alive = false; notification = kBaldurRmExited; }
         }
         return 0;
     }
@@ -850,10 +853,23 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
         }
     }
     memcpy(p,&r,sizeof(r));
-    if (req.msg == kBaldurRmResources) p[236] = 4;
+    if (req.msg == kBaldurRmResources) {
+        p[236] = 4;
+        if (probe.smp && peerCase != 1) {
+            // Secondary before primary. The primary cap is in the continuation.
+            p[192] = 4; p[200] = peerCase == 2 ? 0 : 1;
+            p[204] = peerCase == 3 ? 0x67 : 0x68;
+        }
+    }
     return 0;
 }
 static int run(uint64_t cap, uint32_t *state) {
+    if (cap == 0x68) {
+        assert(probe.smp && alive && isShared);
+        if (peerCase == 5) return -1;
+        *state = probe.peer.runs == 1 ? 2 : (probe.peer.runs == 2 ? 1 : 0x100);
+        return 0;
+    }
     assert(cap == 0x67 && alive && isShared);
     uint32_t word;
     memcpy(&word,memory+kBaldurGuestMailbox,4);
@@ -892,6 +908,7 @@ static int run(uint64_t cap, uint32_t *state) {
         assert(!memcmp(memory,kLinuxBoot,sizeof(kLinuxBoot)));
         assert(!memcmp(memory+kLinuxEntry,probe.app->linuxImage,probe.app->in.imageBytes));
         const std::string dt(reinterpret_cast<const char *>(memory+kBaldurGuestDtb),kBaldurGuestDtBytes);
+        assert((dt.find("cpu@1") != std::string::npos) == probe.smp);
         assert(dt.find("ramoops.mem_address=0x80020000") != std::string::npos &&
                dt.find("reserved-memory") == std::string::npos &&
                (uint8_t)dt[44] == 0x80 && (uint8_t)dt[60] == 0x80 && dt[61] == 2 &&
@@ -966,7 +983,12 @@ static void unpin(BaldurGuestRam *) {
 static void check() {
     const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
                              [](bool receive) {if (receive) ++rxWaits;},
-                             []() -> uint64_t {static uint64_t us; return ++us;},&pool};
+                             []() -> uint64_t {static uint64_t us; return ++us;},&pool,
+                             [](BaldurRmSecondary *peer) {
+                                 if (peerCase == 4) return EAGAIN;
+                                 peer->execute(run, [](bool){});
+                                 return 0;
+                             }};
     char status[512];
     auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
     assert(!test(1) && !allocations);
@@ -1057,6 +1079,15 @@ static void check() {
     assert(boot() == ETIMEDOUT && inUse && activeRegions == 48 && isShared && app() == EBUSY);
     assert(!boot() && !inUse && !isShared && probe.verified && job.out.outputBytes == 5);
     assert(job.bootArg == 0x80100000 && !memcmp(job.out.output,"hello",5));
+    job.in.flags = BALDUR_LINUX_SMP;
+    assert(!boot() && probe.peer.runs == 3 && probe.peer.active == 1 && probe.peer.done);
+    assert(!probe.peer.cap && !inUse && !isShared && !alive && probe.verified);
+    for (peerCase = 1; peerCase <= 5; ++peerCase) {
+        assert(boot() == (peerCase <= 3 ? ENODEV : (peerCase == 4 ? EAGAIN : EIO)));
+        assert(!inUse && !alive && !isShared && allocations == releases && !probe.verified);
+    }
+    peerCase = 0;
+    job.in.flags = 0;
     failAt = 6;
     assert(boot() == ENOMEM && !inUse && !activeRegions && !isShared && allocations == releases);
     failAt = 0;

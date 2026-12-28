@@ -992,7 +992,7 @@ static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_
   return static_cast<int> (response.x0);
 }
 
-// Donate this timeslice to the sole proxy vCPU supplied by RM. No MMIO
+// Donate this timeslice to one proxy vCPU supplied by RM. No MMIO
 // emulation or caller-supplied resume registers.
 static int rmVcpuRun (uint64_t cap, uint32_t *state)
 {
@@ -1053,6 +1053,21 @@ static void rmPause (bool receive)
   }
   if (thread_block (THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++rmRx.timeouts;
 }
+static void rmSecondaryThread (void *context, wait_result_t)
+{
+  auto *peer = static_cast<BaldurRmSecondary *> (context);
+  peer->execute (rmVcpuRun, rmPause);
+  thread_terminate (current_thread ());
+}
+
+static int rmStartSecondary (BaldurRmSecondary *peer)
+{
+  thread_t worker;
+  if (kernel_thread_start (&rmSecondaryThread, peer, &worker) != KERN_SUCCESS) return EAGAIN;
+  thread_deallocate (worker);
+  return 0;
+}
+
 static BaldurRmProbe rmProbe;
 static BaldurLinuxPool rmPool = {true, false, {}};
 
@@ -1083,7 +1098,7 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
               rmProbe.released ? 0U : rmProbe.guest, rmProbe.ram.owner ? 1U : 0U);
     return ENODEV;
   }
-  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs, &rmPool };
+  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs, &rmPool, rmStartSecondary };
   rmRxBegin (rm, job && (job->in.flags & BALDUR_VM_POLL));
   const uint32_t before = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
   const bool vote = job && !(job->in.flags & BALDUR_VM_NO_FLOOR) &&
