@@ -802,6 +802,16 @@ static int run(uint64_t cap, uint32_t *state) {
         }
         uint32_t result[] = {word + 27,19200000,5,4200,wrongIrq ? 30U : 27U,1,5,0,0x12,1U << 27};
         memcpy(memory+0x4008,result,sizeof(result));
+    } else if (probe.mode == 8 && (probe.app->in.flags & BALDUR_VM_RTOS)) {
+        uint32_t branch, n;
+        memcpy(&branch, memory, 4);
+        memcpy(&n, memory+0x4020, 4);
+        assert(branch == 0x14004000 && n == 5 && !memcmp(memory+kAppText,BALDUR_VM_RTOS_TAG,8));
+        assert(!memcmp(memory+kAppInput,"input",5) && !memory[kGuestVector] && !memory[kAppTables+0x10]);
+        uint32_t result[] = {5,19200000,0,160000,0x80808,wrongOrigin ? 0U : 4U,5,~word,0xd2,
+                             wrongIrq ? 0U : 1U<<27,0,0xc50838};
+        memcpy(memory+0x4008,result,sizeof(result));
+        memcpy(memory+kAppOutput,"bytes",5);
     } else if (probe.mode == 8) {
         assert(!memcmp(memory, kAppMonitor, sizeof(kAppMonitor)));
         assert(!memcmp(memory+kAppInput, "input", 5));
@@ -883,6 +893,7 @@ static void check() {
     assert(!test(7) && probe.verified && strstr(status,"iar=27 irqs=1 origin=5"));
     wrongIrq = true;
     assert(test(7) == EIO && !probe.verified && !inUse && !isShared);
+    wrongIrq = false;
     assert(test(8) == EINVAL && allocations == releases);
     static BaldurVmJob job;
     job.in.version = BALDUR_VM_ABI;
@@ -913,6 +924,22 @@ static void check() {
     assert(!app() && probe.verified && strstr(status,"segments=1"));
     damageWord = true;
     assert(app() == EIO && !probe.verified && job.out.outputBytes == 0 && !inUse && !isShared);
+    damageWord = false;
+    job.in.flags = BALDUR_VM_RTOS | BALDUR_VM_SEGMENTS;
+    assert(app() == EINVAL && allocations == releases);
+    memcpy(job.in.image,BALDUR_VM_RTOS_TAG,8);
+    assert(!app() && probe.verified && job.out.origin == 4 && job.out.detail == 0x80808 &&
+           job.out.outputBytes == 5 && !memcmp(job.out.output,"bytes",5));
+    for (bool *fault : {&wrongIrq, &wrongOrigin}) {
+        *fault = true;
+        assert(app() == EIO && !inUse && !isShared && allocations == releases && !job.out.outputBytes);
+        *fault = false;
+    }
+    job.in.flags |= BALDUR_VM_PAGED;
+    assert(app() == EINVAL && allocations == releases);
+    job.in.flags = BALDUR_VM_PAGED | BALDUR_VM_SEGMENTS;
+    assert(app() == EINVAL && allocations == releases);
+    memcpy(job.in.image,"test",4);
     job.in.imageBytes = BALDUR_VM_IMAGE+1;
     assert(app() == EINVAL && allocations == releases);
     puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
