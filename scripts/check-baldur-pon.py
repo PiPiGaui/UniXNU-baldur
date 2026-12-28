@@ -16,6 +16,7 @@ struct IOLock { int held; };
 inline IOLock *IOLockAlloc(void) { return new IOLock{0}; }
 inline void IOLockFree(IOLock *l) { delete l; }
 inline void IOLockLock(IOLock *l) { if (l) l->held = 1; }
+inline bool IOLockTryLock(IOLock *l) { if (!l || l->held) return false; l->held = 1; return true; }
 inline void IOLockUnlock(IOLock *l) { if (l) l->held = 0; }
 '''
 

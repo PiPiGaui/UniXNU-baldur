@@ -2372,6 +2372,32 @@ baldur_rpmh_vote_camcc_rails(bool enable)
 	return voteSharedMmRails(kMmOwnerCam, enable);
 }
 
+static bool gCdspProxyActive = false;
+
+/* Report the APPS votes, not physical voltages. The CDSP proxy can
+ * temporarily raise CX. Do not rely on that transient vote. */
+extern "C" int
+baldur_rpmh_gmu_read(uint32_t *cx, uint32_t *mx)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l || !IOLockTryLock(l)) return EBUSY;
+	RegWin db = {}, rsc = {};
+	int rc = EBUSY;
+	if (!gCdspProxyActive && mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) &&
+	    mapWin(rsc, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		const uint32_t c = cmdDbFind(db.va, "cx.lvl"), m = cmdDbFind(db.va, "mx.lvl");
+		if (c && m && acquireDrv2Lock(1U)) {
+			rc = rscTransferLocked(rsc.va, &c, nullptr, 1U, cx) &&
+			     rscTransferLocked(rsc.va, &m, nullptr, 1U, mx) ? 0 : EIO;
+			releaseDrv2Lock();
+		}
+	}
+	unmapWin(rsc);
+	unmapWin(db);
+	IOLockUnlock(l);
+	return rc;
+}
+
 extern "C" int
 baldur_rpmh_vote_cdsp_proxy(bool enable)
 {
@@ -2385,7 +2411,6 @@ baldur_rpmh_vote_cdsp_proxy(bool enable)
 	static uint32_t gMxcMax = 0U;
 	static uint32_t gNspTarget = 0U, gXoTarget = 0U;
 	static uint32_t gBcmCo0 = 0U, gBcmSh1 = 0U, gBcmSh0 = 0U, gBcmMc0 = 0U;
-	static bool gCdspProxyActive = false;
 
 	ensureMxcAndMm1Locked();
 	if (!gCdspResResolved) {

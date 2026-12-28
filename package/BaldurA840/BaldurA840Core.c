@@ -6838,8 +6838,160 @@ gpu_ifpc_check_pwrup(void)
 	return 0;
 }
 
+/* Canoe GPUCC -> GCC debug muxes. Keep the GPU and PERF votes held.
+ * Discard both the count and the measurement if a gate times out.
+ * All debug selectors, branches and the XO/4 reference are restored. */
+extern int baldur_rpmh_gmu_read(uint32_t *, uint32_t *) __attribute__((weak_import));
+static vm_offset_t gpu_debug_gcc;
+
+static uint32_t
+gpu_clock_count(vm_offset_t gcc, uint32_t base, uint32_t ticks)
+{
+	gpu_wr(gcc, 0x48, base | 0x200000u);
+	gpu_spin_us(1);
+	gpu_wr(gcc, 0x48, base | ticks);
+	gpu_wr(gcc, 0x48, base | ticks | 0x100000u);
+	bool ok = false;
+	(void)gpu_poll(gcc, 0x4c, 0x2000000u, 0x2000000u, 7000, &ok);
+	gpu_wr(gcc, 0x48, base | ticks);
+	return ok ? gpu_rd(gcc, 0x4c) & 0x1ffffffu : 0;
+}
+
+static int
+gpu_clock_measure(uint32_t sel, uint32_t expected)
+{
+	const vm_offset_t gcc = gpu_debug_gcc;
+	struct field { vm_offset_t base; uint32_t off, mask, bits, saved; } fields[] = {
+		{ gpu_cc, 0x9564, 0xff, sel, 0 }, { gpu_cc, 0x9278, 15, 1, 0 },
+		{ gcc, 0x24, 0x3ff, 0x1b0, 0 }, { gcc, 0, 15, 1, 0 },
+		{ gpu_cc, 0x9280, 1, 1, 0 }, { gcc, 4, 1, 1, 0 }, { gcc, 8, 1, 1, 0 },
+	};
+	const unsigned n = sizeof(fields) / sizeof(fields[0]);
+	const uint32_t ctl = gpu_rd(gcc, 0x48);
+	if (ctl & 0x300000u) return EBUSY;
+	for (unsigned i = 0; i < n; ++i) {
+		struct field *f = &fields[i];
+		f->saved = gpu_rd(f->base, f->off);
+		if (f->saved == UINT32_MAX || (i >= 4 && (f->saved & 1))) return EBUSY;
+	}
+	uint32_t a = 0, b = 0, restored = 1;
+	unsigned changed = 0;
+	for (unsigned i = 0; i < n; ++i) {
+		struct field *f = &fields[i];
+		gpu_wr(f->base, f->off, (f->saved & ~f->mask) | f->bits);
+		++changed;
+		if ((gpu_rd(f->base, f->off) & f->mask) != f->bits) break;
+		if (i + 1 == n) {
+			a = gpu_clock_count(gcc, ctl & ~0x3fffffu, 0x1000u);
+			b = gpu_clock_count(gcc, ctl & ~0x3fffffu, 0x4000u);
+			gpu_wr(gcc, 0x48, ctl);
+			if (gpu_rd(gcc, 0x48) != ctl) restored = 0;
+		}
+	}
+	while (changed) {
+		struct field *f = &fields[--changed];
+		gpu_wr(f->base, f->off, f->saved);
+		if ((gpu_rd(f->base, f->off) ^ f->saved) & f->mask) restored = 0;
+	}
+	const uint32_t khz = baldur_a840_debug_khz(a, b, 0x4000u);
+	printf("[IFPC] meter=%02x raw=%u/%u khz=%u target=%u restored=%u\n", sel, a, b, khz, expected, restored);
+	return restored && baldur_a840_clock_matches(khz, expected) ? 0 : EIO;
+}
+
+/* PLL0 is unused in the 0x505 boot configuration. Test its first
+ * supported GMU rate with PERF and GPU_SET both active. Never turn
+ * PLL0 off unless the original RCG update has completed. */
+static int
+gpu_clock_pll_trial(bool route)
+{
+	static const struct { uint32_t off, value; } setup[] = {
+		{ 0x10, 0x44440031u }, { 0x14, 0x7aaau },
+		{ 0x20, 0x25c400e7u }, { 0x24, 0x0a8062e0u }, { 0x28, 0xf51dea20u },
+		{ 0x18, 0x40fu }, { 0x1c, 2u }, { 0x2c, 0 }, { 0x30, 0 }
+	};
+	const unsigned n = sizeof(setup) / sizeof(setup[0]);
+	uint32_t old[sizeof(setup) / sizeof(setup[0])];
+	const uint32_t mode = gpu_rd(gpu_cc, GPUCC_PLL0);
+	if (mode != 0x100u || gpu_rd(gpu_cc, 4) ||
+	    gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4) != 0x505u || (gpu_rd(gpu_cc, GPUCC_GMU_RCG) & 1))
+		return EBUSY;
+	for (unsigned i = 0; i < n; ++i) old[i] = gpu_rd(gpu_cc, setup[i].off);
+	if ((old[0] & 0xffffu) || (old[5] & (1u << 25))) return EBUSY;
+	for (unsigned i = 0; i < n; ++i) gpu_wr(gpu_cc, setup[i].off, setup[i].value);
+	gpu_wr(gpu_cc, GPUCC_PLL0, mode | 4u);
+	gpu_wr(gpu_cc, 4, 1);
+	bool locked = false;
+	const uint32_t running = gpu_poll(gpu_cc, GPUCC_PLL0, 1u << 31, 1u << 31, 1000, &locked);
+	const uint32_t l = gpu_rd(gpu_cc, 0x10), alpha = gpu_rd(gpu_cc, 0x14);
+	const uint32_t user = gpu_rd(gpu_cc, 0x18);
+	printf("[IFPC] pll0 mode=%08x l=%08x alpha=%08x user=%08x lock=%u route=%u\n",
+	    running, l, alpha, user, locked, route);
+	int rc = EIO;
+	if (locked && (l & 0xffffu) == 0x31u && (alpha & 0xffffu) == 0x7aaau &&
+	    (user & 0x3c07u) == 0x407u) {
+		gpu_wr(gpu_cc, GPUCC_PLL0, mode | 5u);
+		gpu_spin_us(5);
+		if ((gpu_rd(gpu_cc, GPUCC_PLL0) & 0x80000005u) == 0x80000005u) {
+			if (!route) rc = 0;
+			else {
+				if (gpu_set_rcg(GPUCC_GMU_RCG, 0x201u) &&
+				    gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4) == 0x201u)
+					rc = gpu_clock_measure(0x1a, 475000);
+				if (!gpu_set_rcg(GPUCC_GMU_RCG, 0x505u) ||
+				    gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4) != 0x505u ||
+				    gpu_clock_measure(0x1a, 200000)) {
+					printf("[IFPC] GMU restore unconfirmed, retaining PLL0\n");
+					return EIO;
+				}
+			}
+		}
+	}
+	gpu_wr(gpu_cc, GPUCC_PLL0, mode | 4u);
+	gpu_wr(gpu_cc, 4, 0);
+	gpu_wr(gpu_cc, GPUCC_PLL0, mode);
+	bool stopped = false;
+	(void)gpu_poll(gpu_cc, GPUCC_PLL0, 1u << 31, 0, 1000, &stopped);
+	if (!stopped) return EIO;
+	unsigned diff = 0;
+	for (unsigned i = n; i-- > 0;) {
+		gpu_wr(gpu_cc, setup[i].off, old[i]);
+		if (gpu_rd(gpu_cc, setup[i].off) != old[i]) diff |= 1u << i;
+	}
+	if (gpu_rd(gpu_cc, GPUCC_PLL0) != mode || gpu_rd(gpu_cc, 4) != 0) diff |= 1u << n;
+	printf("[IFPC] pll0 restore=%x rc=%d\n", diff, rc);
+	return diff ? EIO : rc;
+}
+
+static int
+gpu_ifpc_clock(int val)
+{
+	if (!baldur_rpmh_gmu_read) return ENXIO;
+	if (!gpu_debug_gcc) gpu_debug_gcc = ml_io_map(GCC_PA + 0x62000, 0x1000);
+	if (!gpu_debug_gcc || !gpu_oob_gpu_set_locked()) return EIO;
+	uint16_t cx[32], mx[32];
+	const unsigned nc = gpu_lvl("cx.lvl", cx, 32), nm = gpu_lvl("mx.lvl", mx, 32);
+	uint32_t ci = UINT32_MAX, mi = UINT32_MAX;
+	const int votes = baldur_rpmh_gmu_read(&ci, &mi);
+	const bool ready = !votes && baldur_a840_gmu_corner(cx, nc, ci, mx, nm, mi);
+	printf("[IFPC] clk=%d votes=%d cx=%u/%u/%u mx=%u/%u/%u ready=%u\n",
+	    val, votes, ci, nc, ci < nc ? cx[ci] : 0, mi, nm, mi < nm ? mx[mi] : 0, ready);
+	int rc = gpu_clock_measure(0x1b, 19200);
+	if (!rc) rc = gpu_clock_measure(0x1c, 150000);
+	if (!rc) rc = gpu_clock_measure(0x1a, 200000);
+	if (!rc && val >= 9) {
+		if (!ready) rc = votes ? votes : EAGAIN;
+		else rc = gpu_clock_pll_trial(val == 10);
+	}
+	const uint32_t irq = gr(RBBM_INT_0_STATUS), ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
+	if (irq || (ao & 0x29u) || gmu_check_fatal("gmu-clock", NULL, NULL, NULL)) rc = EIO;
+	gpu_oob_gpu_clr_locked();
+	printf("[IFPC] clk=%d rc=%d irq=%x ao=%x perf=%u\n", val, rc, irq, ao, gpu_oob_perf_active);
+	return rc;
+}
+
 /* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
- * 3 = GPU_SET control, 4 = release, 5/6/7 = HOST flush/GX halt/restore check with PERF held. */
+ * 3 = GPU_SET control, 4 = release, 5/6/7 = HOST flush/GX halt/restore check.
+ * 8/9/10 = meter/PLL lock/GMU clock pulse, PERF and GPU_SET both held. */
 static int
 gpu_ifpc_once(int val)
 {
@@ -6873,6 +7025,7 @@ gpu_ifpc_once(int val)
 	if (val == 5) return gpu_ifpc_host_flush();
 	if (val == 6) return gpu_ifpc_gx_halt();
 	if (val == 7) return gpu_ifpc_check_pwrup();
+	if (val >= 8) return gpu_ifpc_clock(val);
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;
@@ -6947,7 +7100,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	int val = active ? (int)__atomic_load_n(&gpu_ifpc_kick_mode, __ATOMIC_ACQUIRE) : 0;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
-	if (val < 0 || val > 7) return EINVAL;
+	if (val < 0 || val > 10) return EINVAL;
 	if (!baldur_a840_ready() || !boot_ok) return ENOTSUP;
 	lck_mtx_lock(&gpu_lock);
 	if (gpu_ifpc_trip) {
@@ -6967,7 +7120,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush, 6=GX halt pulse, 7=check restore table)");
+    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush, 6=GX halt pulse, 7=check restore table, 8=meter, 9=PLL lock, 10=475 MHz pulse)");
 
 static int
 gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS

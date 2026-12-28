@@ -17,6 +17,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Canoe debugcc measures the selected clock after two divide-by-two
+ * stages against XO/4. See clk-qcom run_measurement. Equal counts for
+ * two distinct gates mean a stopped clock or a stale sample. */
+static inline uint32_t
+baldur_a840_debug_khz(uint32_t short_count, uint32_t count, uint32_t ticks)
+{
+	if (ticks <= 0x1000u || ticks > 0xfffffu || !short_count ||
+	    count <= short_count || count >= 0x1ffffffu) return 0;
+	const uint32_t divisor = ticks * 10u + 35u;
+	const uint64_t rate = (10ull * count + 15u) * 19200u;
+	return (uint32_t)((rate + divisor / 2u) / divisor);
+}
+
+static inline bool
+baldur_a840_clock_matches(uint32_t khz, uint32_t target)
+{
+	return target && khz >= target - target / 50u && khz <= target + target / 50u;
+}
+
+/* gpucc-canoe votes level 0x38 on both CX and MX for the first GMU
+ * corner. Check actual cmd-db levels, not just their array indices. */
+static inline bool
+baldur_a840_gmu_corner(const uint16_t *cx, unsigned ncx, uint32_t ci,
+    const uint16_t *mx, unsigned nmx, uint32_t mi)
+{
+	return ci < ncx && mi < nmx && cx[ci] >= 0x38u && mx[mi] >= 0x38u;
+}
+
 /* Command DB levels are padded with zero words. Keep index zero (off)
  * but never fall back to a padding slot when the secondary rail tops out. */
 static inline unsigned

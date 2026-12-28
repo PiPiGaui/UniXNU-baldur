@@ -83,6 +83,7 @@ int baldur_rpmh_vote_cam_rear_sensor_rails(bool enable, uint32_t *mask);
 /* Shared refcounted MMCX/MXC >= NOM + MMNOC MM1 vote for CAMCC TITAN_TOP_GDSC. */
 int baldur_rpmh_vote_camcc_rails(bool enable);
 int baldur_rpmh_vote_video_rails(bool enable);
+int baldur_rpmh_gmu_read(uint32_t *cx, uint32_t *mx);
 /* CDSP proxy rails: xo.lvl + cx.lvl (>=NOM) + shared refcounted mxc.lvl (>=NOM) + nsp.lvl.
  * On disable (SMP2P HANDOVER), drops nsp.lvl->0 and releases CDSP mxc refcount without lowering
  * active Video/Cam or ever writing cx.lvl=0. */
