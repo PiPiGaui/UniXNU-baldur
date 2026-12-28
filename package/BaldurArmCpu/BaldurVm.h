@@ -13,6 +13,7 @@
 #define BALDUR_VM_SEGMENTS 4U /* ELF image with separate writable data */
 #define BALDUR_VM_NO_FLOOR 8U /* host only, no screen-off CPU vote */
 #define BALDUR_VM_RTOS 16U /* tagged EL1 ELF, never combined with PAGED */
+#define BALDUR_LINUX_SMP 32U /* two proxy vCPUs, Linux requests only */
 #define BALDUR_VM_RTOS_TAG "\x02\x00\x00\x14" "BRT1" /* b .+8 followed by the ABI tag */
 #define BALDUR_VM_ENTRY 0x80010000U
 #define BALDUR_VM_RX_BYTES 24576U

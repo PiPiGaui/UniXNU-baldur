@@ -171,13 +171,15 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[arg], "--linux") && !linux_boot) linux_boot = 1;
 		else if (!strcmp(argv[arg], "--linux-cmd") && !linux_boot) linux_boot = 2;
 		else if (!strcmp(argv[arg], "--rtos")) flags |= BALDUR_VM_RTOS;
+		else if (!strcmp(argv[arg], "--smp")) flags |= BALDUR_LINUX_SMP;
 		else if (!strcmp(argv[arg], "--poll")) flags |= BALDUR_VM_POLL;
 		else if (!strcmp(argv[arg], "--no-floor")) flags |= BALDUR_VM_NO_FLOOR;
 		else break;
 	}
-	if (arg + 1 != argc || (linux_boot && (flags & (BALDUR_VM_RTOS | BALDUR_VM_PAGED))) ||
+	if (arg + 1 != argc || (!linux_boot && (flags & BALDUR_LINUX_SMP)) ||
+	    (linux_boot && (flags & (BALDUR_VM_RTOS | BALDUR_VM_PAGED))) ||
 	    ((flags & BALDUR_VM_RTOS) && (flags & BALDUR_VM_PAGED))) {
-		fprintf(stderr, "Usage: %s [--paged|--rtos|--linux|--linux-cmd] [--poll] [--no-floor] guest.bin|guest.elf|Image <input >output\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--paged|--rtos|--linux|--linux-cmd] [--smp] [--poll] [--no-floor] guest.bin|guest.elf|Image <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;

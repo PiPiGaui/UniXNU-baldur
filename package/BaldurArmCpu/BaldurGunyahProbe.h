@@ -28,6 +28,33 @@ struct BaldurLinuxPool {
 	}
 };
 
+// CPU1 is initially powered off. It may transition through PSCI CPU_ON
+// and CPU_OFF more than once. Only CPU0 and RM decide when the VM exits.
+// The worker touches no RM queue, memory parcel or user buffer.
+struct BaldurRmSecondary {
+	uint64_t cap;
+	uint32_t runs, active, state, stop, done;
+	int rc, error;
+
+	void execute(int (*run)(uint64_t, uint32_t *), void (*pause)(bool))
+	{
+		while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
+			++runs;
+			rc = run(cap, &state);
+			if (rc) { error = EIO; break; }
+			if (state == 0x100) break;
+			if (state != 0 && state != 1 && state != 2 && state != 3 && state != 8) {
+				error = EIO;
+				break;
+			}
+			if (state != 2) ++active;
+			if (state) pause(false);
+		}
+		// Last access. The owner joins us before any stop/reset/reclaim.
+		__atomic_store_n(&done, 1U, __ATOMIC_RELEASE);
+	}
+};
+
 struct BaldurRmOps {
 	int (*transfer)(bool, uint64_t, void *, size_t, size_t *, bool);
 	int (*run)(uint64_t, uint32_t *);
@@ -37,6 +64,7 @@ struct BaldurRmOps {
 	void (*pause)(bool receive);
 	uint64_t (*nowUs)();
 	BaldurLinuxPool *pool;
+	int (*startSecondary)(BaldurRmSecondary *);
 };
 
 /* One transaction at a time under gBaldurRmLock. Keep ownership and the
@@ -54,6 +82,8 @@ struct BaldurRmProbe {
 	BaldurGuestRam extra[kLinuxPieces - 1];
 	uint32_t handle, input;
 	uint64_t vcpu;
+	BaldurRmSecondary peer;
+	bool smp;
 	bool shared, running, resetNeeded, exited, resetDone, resetFailed;
 	int firstError;
 	const char *failedStep;
@@ -188,11 +218,16 @@ struct BaldurRmProbe {
 			const uint8_t *p = payload + 4 + 44 * i;
 			uint32_t label;
 			memcpy(&label, p + 8, 4);
-			if (p[0] != 4 || label != 0) continue;
-			memcpy(&vcpu, p + 12, 8);
-			++matches;
+			if (p[0] != 4) continue;
+			if (label > (smp ? 1U : 0U) || (matches & (1U << label))) return false;
+			uint64_t id;
+			memcpy(&id, p + 12, 8);
+			if (id == UINT64_MAX) return false;
+			if (label) peer.cap = id;
+			else vcpu = id;
+			matches |= 1U << label;
 		}
-		return matches == 1 && vcpu != UINT64_MAX;
+		return smp ? (matches == 3 && vcpu != peer.cap) : matches == 1;
 	}
 
 	uint32_t ramSize() const
@@ -398,16 +433,34 @@ struct BaldurRmProbe {
 			*where = "vcpu";
 			const uint64_t begin = mode == 9 ? ops.nowUs() : 0;
 			const uint32_t limit = mode == 9 ? 65536U : (mode == 8 ? 1024U : 64U);
+			if (smp) {
+				rc = ops.startSecondary(&peer);
+				if (rc) return rc;
+			}
+			rc = ETIMEDOUT;
 			while (runs < limit) {
 				if (mode == 9 && ops.nowUs() - begin >= 5000000U) break;
+				if (smp && __atomic_load_n(&peer.done, __ATOMIC_ACQUIRE) && peer.error) {
+					rc = peer.error;
+					break;
+				}
 				++runs;
 				runRc = ops.run(vcpu, &runState);
-				if (runRc) return EIO;
-				if (runState == 0x100 || runState == 2) { phase = WaitExit; return 0; }
-				if (runState != 0 && runState != 1 && runState != 3 && runState != 8) return EIO;
+				if (runRc) { rc = EIO; break; }
+				if (runState == 0x100 || runState == 2) { rc = 0; break; }
+				if (runState != 0 && runState != 1 && runState != 3 && runState != 8) {
+					rc = EIO;
+					break;
+				}
 				if (runState) ops.pause(false);
 			}
-			return ETIMEDOUT;
+			if (smp) {
+				__atomic_store_n(&peer.stop, 1U, __ATOMIC_RELEASE);
+				while (!__atomic_load_n(&peer.done, __ATOMIC_ACQUIRE)) ops.pause(false);
+				if (!rc) rc = peer.error;
+			}
+			if (!rc) phase = WaitExit;
+			return rc;
 		}
 		case WaitExit:
 		case WaitStop:
@@ -463,6 +516,7 @@ struct BaldurRmProbe {
 		    (requested >= 8) != (job != nullptr)) return EINVAL;
 		if (requested == 8 && !baldur_vm_valid(job->in)) return EINVAL;
 		if (requested == 9 && (!ops.pool || !baldur_linux_valid(*job))) return EINVAL;
+		if (requested == 9 && (job->in.flags & BALDUR_LINUX_SMP) && !ops.startSecondary) return ENOTSUP;
 		if (phase != Idle && (requested != mode || app != job)) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
@@ -470,6 +524,7 @@ struct BaldurRmProbe {
 			seq = saved;
 			mode = requested;
 			app = job;
+			smp = mode == 9 && (app->in.flags & BALDUR_LINUX_SMP);
 			if (app) {
 				memset(&app->out, 0, sizeof(app->out));
 				app->sctlr = app->bootArg = app->consoleBytes = 0;
@@ -513,7 +568,7 @@ struct BaldurRmProbe {
 			rc = firstError;
 			step = failedStep ? failedStep : "ok";
 			if (firstError) error = firstRmError;
-			vcpu = 0;
+			vcpu = peer.cap = 0;
 			handle = 0;
 		}
 		int written = snprintf(buf, cap, "mode=%d step=%s rc=%d self=%u guest=%u released=%u held=%u seq=%u pending=%x "
@@ -542,10 +597,10 @@ struct BaldurRmProbe {
 			         (app->in.flags & BALDUR_VM_RTOS) ? " rtos=1" : "");
 		if (mode == 9 && written > 0 && static_cast<size_t>(written) < cap)
 			snprintf(buf + written, cap - written,
-			         " linux=1 regions=%u hz=%u image_bytes=%u input_bytes=%u output_bytes=%u console_bytes=%u boot_x0=%x sctlr=%x reused=%u pool_bytes=%u",
+			         " linux=1 regions=%u hz=%u image_bytes=%u input_bytes=%u output_bytes=%u console_bytes=%u boot_x0=%x sctlr=%x reused=%u pool_bytes=%u vcpus=%u cpu1_runs=%u cpu1_active=%u cpu1_state=%x cpu1_rc=%d joined=%u",
 			         kLinuxPieces, app->out.hz, app->in.imageBytes, app->in.inputBytes, app->out.outputBytes,
 			         app->consoleBytes, app->bootArg, app->sctlr, reused ? 1U : 0U,
-			         ops.pool->full ? kLinuxRam : 0U);
+			         ops.pool->full ? kLinuxRam : 0U, smp ? 2U : 1U, peer.runs, peer.active, peer.state, peer.rc, peer.done);
 		if (phase == Idle) app = nullptr;
 		return rc;
 	}

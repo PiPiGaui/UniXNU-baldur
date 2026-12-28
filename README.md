@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176s](records/2026-12-27-r176s.md) 定位到 4K AV1 片段的 MP4 依赖标志问题。平板工具为每条片修正 90 个字节，保留原片。修正副本通过全部 708 次非关键帧直接定位和 354 次取消。
+**最近一次真机验证**　[R176t](records/2026-12-27-r176t.md) 原厂 Gunyah 双核 Linux 实机通过。158 次启动中双核 101 次、单核 57 次，全部回收。双进程计算 42 组中双核快 41 组。物理 EL2 仍由 Gunyah 管理。
+
+**R176s 记录**　[R176s](records/2026-12-27-r176s.md) 定位到 4K AV1 片段的 MP4 依赖标志问题。平板工具为每条片修正 90 个字节，保留原片。修正副本通过全部 708 次非关键帧直接定位和 354 次取消。
 
 **R176r 记录**　[R176r](records/2026-12-27-r176r.md) 4K AV1 播放器首帧后的最长间隔从约 1.25 秒降到 89.703–96.290 毫秒。四轮共 1440 帧，48 个顺放定位目标和 24 次取消均通过。直接跳到第 17 帧仍失败。
 
@@ -642,7 +644,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176s](records/2026-12-27-r176s.md) An optional Y700 tool corrected 90 bytes of MP4 sample dependency metadata per AV1 clip. The copies passed all 708 direct non-keyframe seeks and 354 cancellations. Original files remain unchanged.
+**Last device test**　[R176t](records/2026-12-27-r176t.md) Stock Gunyah ran 101 dual-vCPU and 57 single-vCPU Linux guests on Y700. All 158 shut down and released their resources. Two vCPUs finished sooner in 41 of 42 paired runs of a two-process workload.
+
+**R176s baseline**　[R176s](records/2026-12-27-r176s.md) An optional Y700 tool corrected 90 bytes of MP4 sample dependency metadata per AV1 clip. The copies passed all 708 direct non-keyframe seeks and 354 cancellations. Original files remain unchanged.
 
 **R176r baseline**　[R176r](records/2026-12-27-r176r.md) The longest gap after the first 4K AV1 frame fell from about 1.25 s to 89.703–96.290 ms. AVPlayer delivered all 1,440 frames. All 48 seeks with explicit keyframe preroll and 24 cancellations passed. Direct seeking to frame 17 still failed.
 
