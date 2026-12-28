@@ -231,7 +231,7 @@ void camProbeThread(void *arg, wait_result_t)
 }
 
 static char gCamPhase0Report[768] = "";
-static char gCamPhase1Status[896] = "phase1=idle";
+static char gCamPhase1Status[1152] = "phase1=idle";
 static IOLock *gCamPhase1Lock = nullptr;
 
 IOLock *getCamPhase1Lock(void)
@@ -596,6 +596,7 @@ struct RawReport {
 	uint16_t bars[8];
 	uint32_t frames, fresh, minUs, maxUs, spanUs, cfa, yuv[8];
 	uint32_t edges, edgeMask, yErr, uvPairs, uvErr, rangeErr;
+	uint32_t converted, convertUs, maxConvertUs, outputUs, changes;
 	uint8_t pattern;
 	bool held;
 };
@@ -665,9 +666,37 @@ static bool rawCheckRows(uint8_t *va, RawReport &s, bool requeue)
 	return true;
 }
 
-static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char **step)
+static constexpr uint32_t kPreviewW = 640, kPreviewH = 480;
+static constexpr size_t kPreviewBytes = kPreviewW * kPreviewH * 2U;
+
+/* BUF_DONE transfers this slot to the CPU. Finish reading it before
+ * refreshing row markers or submitting its IOVA to the write master.
+ * Compare full YUY2 frames only for the static sensor test pattern. */
+static bool rawConvertBars(uint8_t *va, uint8_t *frames, RawReport &s, uint64_t &first)
 {
-	uint64_t first = 0, last = 0;
+	uint64_t start = mach_absolute_time();
+	rawClean(va, BALDUR_RAW_BYTES);
+	uint8_t *dst = frames + (s.converted ? kPreviewBytes : 0);
+	memset(dst, 0, kPreviewBytes);
+	if (qcom_cam_debayer_raw10_to_yuy2(va, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
+	                                    QCOM_CAM_BAYER_RGGB, dst, kPreviewW, kPreviewH)) return false;
+	uint64_t now = mach_absolute_time(), ns = 0;
+	absolutetime_to_nanoseconds(now - start, &ns);
+	uint32_t us = static_cast<uint32_t>(ns / 1000ULL);
+	s.convertUs += us;
+	if (us > s.maxConvertUs) s.maxConvertUs = us;
+	if (!s.converted) first = now;
+	else if (memcmp(frames, dst, kPreviewBytes) != 0) ++s.changes;
+	absolutetime_to_nanoseconds(now - first, &ns);
+	s.outputUs = static_cast<uint32_t>(ns / 1000ULL);
+	++s.converted;
+	return true;
+}
+
+static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char **step,
+                     uint8_t *preview)
+{
+	uint64_t first = 0, last = 0, firstOutput = 0;
 	// The two initial addresses have been queued. RDI0 consumes in FIFO order.
 	for (unsigned i = 0; i < BALDUR_RAW_BURST; ++i) {
 		*step = "burst-done";
@@ -692,22 +721,30 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 			if (us > s.maxUs) s.maxUs = us;
 		}
 		last = now;
+		// Ack before processing. The other slot may complete while the CPU
+		// is converting this frame. Do not clear its completion on refill.
+		if (i + 1 < BALDUR_RAW_BURST) {
+			const uint32_t top = rxRead(r.csid, 0x180), rdi = rxRead(r.csid, 0x224);
+			if (top == UINT32_MAX || rdi == UINT32_MAX) return false;
+			rxWrite(r.csid, 0x188, top);
+			rxWrite(r.csid, 0x1a8, 1U << 16);
+			rxWrite(r.csid, 0x22c, rdi);
+			rxWrite(r.csid, 0x110, 1);
+		}
+		if (preview) {
+			*step = "burst-convert";
+			if (!rawConvertBars(c.image[i & 1].va, preview, s, firstOutput)) return false;
+		}
 		*step = "burst-rows";
 		const bool refill = i + 2 < BALDUR_RAW_BURST;
 		if (!rawCheckRows(c.image[i & 1].va, s, refill)) return false;
 		++s.frames;
 		if (i + 1 == BALDUR_RAW_BURST) break;
-		const uint32_t top = rxRead(r.csid, 0x180), rdi = rxRead(r.csid, 0x224);
-		if (top == UINT32_MAX || rdi == UINT32_MAX) return false;
-		rxWrite(r.csid, 0x188, top);
-		rxWrite(r.csid, 0x1a8, 1U << 16);
-		rxWrite(r.csid, 0x22c, rdi);
 		if (refill) {
 			rxWrite(r.vfe, 0xd04, BALDUR_RAW_IOVA(i & 1U) >> 8);
 			rxWrite(r.csid, 0x118, 0x100);
 			rxWrite(r.csid, 0x11c, 1);
 		}
-		rxWrite(r.csid, 0x110, 1);
 	}
 	uint64_t elapsed;
 	absolutetime_to_nanoseconds(last - first, &elapsed);
@@ -761,9 +798,10 @@ static bool rawCompare(const uint8_t *raw, const uint8_t *yuy, RawReport &s)
 
 /* The sensor is in colour-bar mode. Record Bayer high bits and packed
  * BT.601 bar centres for diagnosis, never save a frame in the probe. */
-static bool rawPreview(RawContext &ctx, RawReport &s)
+static bool rawPreview(RawContext &ctx, RawReport &s, uint8_t *preview)
 {
-	const uint8_t *a = ctx.image[0].va;
+	// Mode 12 already converted the last completed frame, not slot zero.
+	const uint8_t *a = ctx.image[preview ? ((s.frames - 1U) & 1U) : 0].va;
 	const uint8_t *mid = a + 1224 * BALDUR_RAW_STRIDE;
 	for (unsigned i = 0; i < 8; ++i) {
 		const unsigned x = i * 408 + 204;
@@ -771,11 +809,11 @@ static bool rawPreview(RawContext &ctx, RawReport &s)
 			s.cfa = (s.cfa << 1) | (qcom_cam_raw10_px10(
 			         mid + (j >> 1) * BALDUR_RAW_STRIDE, x + (j & 1)) >> 9);
 	}
-	const uint32_t w = 640, h = 480;
+	const uint32_t w = kPreviewW, h = kPreviewH;
 	const size_t cap = qcom_cam_yuy2_bytes(w, h);
-	auto *yuy = static_cast<uint8_t *>(IOMallocZeroData(cap));
+	auto *yuy = preview ? preview + kPreviewBytes : static_cast<uint8_t *>(IOMallocZeroData(cap));
 	if (!yuy) return false;
-	int rc = qcom_cam_debayer_raw10_to_yuy2(a, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
+	int rc = preview ? 0 : qcom_cam_debayer_raw10_to_yuy2(a, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
 	                                        QCOM_CAM_BAYER_RGGB, yuy, w, h);
 	if (!rc) {
 		unsigned unique = 0;
@@ -794,12 +832,12 @@ static bool rawPreview(RawContext &ctx, RawReport &s)
 			rc = -1;
 		}
 	}
-	IOFreeData(yuy, cap);
-	return rc == 0;
+	if (!preview) IOFreeData(yuy, cap);
+	return rc == 0 && (!preview || (s.converted == BALDUR_RAW_BURST && s.outputUs && !s.changes));
 }
 
 static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
-                       RawReport &s, const char **step, bool burst)
+                       RawReport &s, const char **step, bool burst, uint8_t *preview)
 {
 	*step = "sensor-bars";
 	if (!rawTestPattern(io, s)) return false;
@@ -835,7 +873,7 @@ static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
 	s.cci = qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 1, 1);
 	bool complete = !s.cci;
 	if (complete && burst) {
-		complete = rawBurst(r, c, s, step);
+		complete = rawBurst(r, c, s, step, preview);
 	} else if (complete) {
 		*step = "buf-done";
 		for (unsigned i = 0; i < 250; ++i) {
@@ -872,7 +910,7 @@ static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
 	if (!rawInspect(c, s)) return false;
 	if (!burst) return true;
 	*step = "burst-yuy2";
-	return rawPreview(c, s);
+	return rawPreview(c, s, preview);
 }
 
 static bool rawTrial(FrontReceiver &r, const QcomCamOps *io, RawReport &s,
@@ -890,7 +928,16 @@ static bool rawTrial(FrontReceiver &r, const QcomCamOps *io, RawReport &s,
 			ok = s.attachRc == 0;
 			if (ok && mode >= 7) {
 				s.pattern = baldur_gc08_pattern(mode);
-				ok = s.pattern != 0xff && rawCapture(r, c, io, s, step, mode >= 8);
+				*step = "preview-allocate";
+				uint8_t *preview = mode == 12
+				    ? static_cast<uint8_t *>(IOMallocZeroData(2 * kPreviewBytes)) : nullptr;
+				if (preview) baldur_cpufreq_camera_convert(true);
+				ok = s.pattern != 0xff && (mode != 12 || preview) &&
+				     rawCapture(r, c, io, s, step, mode >= 8, preview);
+				if (preview) {
+					baldur_cpufreq_camera_convert(false);
+					IOFreeData(preview, 2 * kPreviewBytes);
+				}
 			}
 			if (c.attached && !c.keep) {
 				if (!baldur_apps_smmu_lock()) {
@@ -994,7 +1041,7 @@ baldur_cam_format_status(char *dst, size_t cap)
 extern "C" int
 baldur_cam_trigger_probe(int mode)
 {
-	if (mode < 1 || mode > 11) return EINVAL;
+	if (mode < 1 || mode > 12) return EINVAL;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamPhase1Lock();
 	if (!l) return ENOMEM;
@@ -1190,6 +1237,12 @@ teardown:
 		         raw.frames, raw.fresh, raw.spanUs, raw.minUs, raw.maxUs, raw.cfa, raw.yuv[0],
 		         raw.yuv[1], raw.yuv[2], raw.yuv[3], raw.yuv[4], raw.yuv[5], raw.yuv[6], raw.yuv[7],
 		         raw.edges, raw.edgeMask, raw.yErr, raw.uvPairs, raw.uvErr, raw.rangeErr, raw.pattern);
+	}
+	if (mode == 12) {
+		const size_t pos = strlen(gCamPhase1Status);
+		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
+		         " converted=%u convert_us=%u max_convert_us=%u output_us=%u changes=%u",
+		         raw.converted, raw.convertUs, raw.maxConvertUs, raw.outputUs, raw.changes);
 	}
 	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
 	if (IOService *res = IOService::getResourceService()) {

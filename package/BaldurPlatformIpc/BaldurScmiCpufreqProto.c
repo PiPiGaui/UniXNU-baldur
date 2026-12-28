@@ -865,6 +865,14 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			}
 		}
 
+		/* One 3264x2448 RAW10 slot is due back every 33 ms. At OPP0
+		 * the conversion alone takes 31 ms. Allow migration across
+		 * clusters, with battery and thermal limits still applied below. */
+		if (mode >= 2U && (thermal_flags & WUJI_CPU_CAMERA_CONVERT)) {
+			const uint32_t camera = (top + 2U) / 3U;
+			if (want < camera) want = camera;
+		}
+
 		/* Hard cap on battery small cluster when not unlocked (applies even on screen-off
 		 * so E-cores never linger above cap before thermal enforcement). */
 		if (mode >= 2U && d == 0U && on_battery && !legacy_prof && !batt_small_unlocked) {

@@ -820,7 +820,8 @@ static void check_raw_mapping(void) {
     pair[2] = 16; pair[1] = 241;
     assert(!baldur_raw_yuy_range(pair));
     assert(BALDUR_RAW_BURST >= 2 && !(BALDUR_RAW_BURST & 1));
-    assert(baldur_gc08_pattern(8) == 0x10 && baldur_gc08_pattern(12) == 0xff);
+    assert(baldur_gc08_pattern(8) == 0x10 && baldur_gc08_pattern(12) == 0x10);
+    assert(baldur_gc08_pattern(13) == 0xff);
     assert(baldur_gc08_primary(baldur_gc08_pattern(9),0x88888888U,0x525af0));
     assert(baldur_gc08_primary(baldur_gc08_pattern(10),0x66666666U,0x8c3925));
     assert(baldur_gc08_primary(baldur_gc08_pattern(11),0x11111111U,0x29f06e));

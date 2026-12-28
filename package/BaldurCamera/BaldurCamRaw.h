@@ -28,7 +28,7 @@ static inline bool baldur_raw_row_fresh(const uint8_t *row)
 static inline uint8_t baldur_gc08_pattern(int mode)
 {
 	switch (mode) {
-	case 7: case 8: return 0x10;
+	case 7: case 8: case 12: return 0x10;
 	case 9: return 5;
 	case 10: return 6;
 	case 11: return 7;

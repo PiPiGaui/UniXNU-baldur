@@ -2660,6 +2660,9 @@ pkt4(uint32_t reg, uint32_t cnt)
 #define RBBM_PERFCTR_SRAM_INIT_CMD        0x449u
 #define RBBM_SLICE_PERFCTR_SRAM_INIT_CMD  0x5e8u
 #define RBBM_PERFCTR_SRAM_INIT_STATUS     0x19fu
+#define RBBM_PERFCTR_FLUSH_HOST_CMD       0x44cu
+#define RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD 0x5ebu
+#define RBBM_PERFCTR_FLUSH_HOST_STATUS    0x1a1u
 #define CP_SCRATCH_GLOBAL2                0x82cu
 #define MEMPTRS_OFF                       0x100u
 
@@ -6580,8 +6583,40 @@ gpu_ifpc_check_idle(void)
 	return mask ? EBUSY : 0;
 }
 
+/* KGSL gen8_rbbm_perfctr_flush uses a separate HOST command pair.
+ * Sample both sides of the request since DONE may already be set.
+ * Keep PERF and the existing power votes unchanged throughout. */
+static int
+gpu_ifpc_host_flush(void)
+{
+	const uint32_t sram = gr(RBBM_PERFCTR_SRAM_INIT_STATUS);
+	const uint32_t before = gr(RBBM_PERFCTR_FLUSH_HOST_STATUS);
+	if (sram == UINT32_MAX || before == UINT32_MAX || !(sram & 1u)) {
+		printf("[IFPC] host-flush skipped sram=%x before=%x\n", sram, before);
+		return EIO;
+	}
+	gw(RBBM_PERFCTR_FLUSH_HOST_CMD, 1);
+	gw(RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD, 1);
+	__asm__ volatile("dsb sy" ::: "memory");
+	unsigned waits = 0;
+	uint32_t status = gr(RBBM_PERFCTR_FLUSH_HOST_STATUS);
+	const uint32_t first = status;
+	while (!(status & 1u) && waits < 10u) {
+		gpu_spin_us(10);
+		++waits;
+		status = gr(RBBM_PERFCTR_FLUSH_HOST_STATUS);
+	}
+	const uint32_t irq = gr(RBBM_INT_0_STATUS);
+	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
+	printf("[IFPC] host-flush sram=%x before=%x first=%x after=%x waits=%u irq=%x ao=%x\n",
+	    sram, before, first, status, waits, irq, ao);
+	if (status == UINT32_MAX || irq || (ao & 0x29u) ||
+	    gmu_check_fatal("host-flush", NULL, NULL, NULL)) return EIO;
+	return (status & 1u) ? 0 : ETIMEDOUT;
+}
+
 /* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
- * 3 = GPU_SET control, 4 = release. */
+ * 3 = GPU_SET control, 4 = release, 5 = HOST flush without release. */
 static int
 gpu_ifpc_once(int val)
 {
@@ -6612,6 +6647,7 @@ gpu_ifpc_once(int val)
 	if (idle) return idle;
 	if (gr(RBBM_INT_0_STATUS) || (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)))
 		return EBUSY;
+	if (val == 5) return gpu_ifpc_host_flush();
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;
@@ -6686,7 +6722,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	int val = active ? (int)__atomic_load_n(&gpu_ifpc_kick_mode, __ATOMIC_ACQUIRE) : 0;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
-	if (val < 0 || val > 4) return EINVAL;
+	if (val < 0 || val > 5) return EINVAL;
 	if (!baldur_a840_ready() || !boot_ok) return ENOTSUP;
 	lck_mtx_lock(&gpu_lock);
 	if (gpu_ifpc_trip) {
@@ -6706,7 +6742,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once)");
+    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush)");
 
 static int
 gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
@@ -6915,7 +6951,7 @@ static int
 cam_status_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	char text[896];
+	char text[1152];
 	size_t n = baldur_cam_format_status
 	    ? baldur_cam_format_status(text, sizeof(text))
 	    : (size_t)snprintf(text, sizeof(text), "unavailable");
@@ -6936,7 +6972,7 @@ cam_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_cam_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2, 9/10/11=red/green/blue)");
+    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2, 9/10/11=red/green/blue, 12=continuous YUY2)");
 
 static int
 video_status_read SYSCTL_HANDLER_ARGS

@@ -181,6 +181,7 @@ void   baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32
 void   baldur_cpufreq_schedule_start(void);
 void   baldur_cpufreq_kick_touch(void);
 void   baldur_cpufreq_wake_now(void);
+void   baldur_cpufreq_camera_convert(bool active);
 void   baldur_cpufreq_set_mode(uint32_t mode);
 size_t baldur_cpufreq_format_diag(char *buf, size_t cap);
 

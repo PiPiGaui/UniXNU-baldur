@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 增加 hw.baldur_cam_probe=12 逐帧 YUY2 和 hw.baldur_gpu_ifpc=5 持电主机刷新。开机不启动相机，GPU 仍默认持电。",
   "R176b (records/2026-12-27-r176b.md) 新增 hw.baldur_rm_probe=7 及 hw.baldur_cam_probe=9/10/11。均为按需测试，不改变启动默认值。",
   "R176a1 (records/2026-12-27-r176a1.md) 新增 hw.baldur_cam_probe=8，在 R175y 内置彩条模式上连续排队，原模式 6、7 保留。默认不开启相机。",
   "R176 (records/2026-12-27-r176.md) hw.baldur_rm_probe 增加模式 6，固定 EL0 运算、EL1 同步异常及虚拟定时器，模式 5 旧负载复测通过。",
@@ -153,6 +154,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) CPU 自动调频阶段仅在连续相机转换时设置各簇最高 OPP 索引的三分之一向上取整作为下限。保留电池和热限频，结束立即撤销。熄屏回读 1440/1978 MHz，结束 384/768 MHz。",
   "R176b (records/2026-12-27-r176b.md) 通过原厂 Gunyah 运行 EL1 来宾，使用虚拟 GICv3 的 PPI 27。跨 SS3 100 次均正确执行 EOI 与 ERET，输出为输入加 27。XNU 仍在 EL1。",
   "R176 (records/2026-12-27-r176.md) 单 vCPU 实机 100 轮，EL0 两次 SVC、EL1 异常返回、19.2 MHz 虚拟定时器到期状态和输出全部核对。未测试虚拟定时器中断递送或 Apple 系统框架。",
   "R175z1 (records/2026-12-27-r175z1.md) XNU 在 EL1 使用 Gunyah 创建普通来宾。单 vCPU 读取 CurrentEL=4 并按本轮输入运算，主机独立核对 14/14，含 SS3 后 3 次。未验证嵌套 EL2 或通用来宾系统。",
@@ -214,6 +216,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 复用两个 614400 字节的 YUY2 区，逐帧做缓存同步。一组内首帧和后续各帧完整对比，RAW10 保护区完整，未遗留映射。",
   "R176b (records/2026-12-27-r176b.md) 100 次独立来宾的 2 MiB 共享内存及 VMID 全部收回。相机 1152 次行标记覆盖，保护区完整。",
   "R176a1 (records/2026-12-27-r176a1.md) 两块 3264×2448 RAW10 缓冲经 SID 0x1c00 输入，完成后按 FIFO 顺序重排。14 轮 guard=0、held=0。",
   "R176 (records/2026-12-27-r176.md) 2 MiB 来宾内存内的输入输出各 4096 B。100 轮共 102400 字通过逐项比对，无待回收内存或 VMID。",
@@ -452,6 +455,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 按 Gen8 HOST 接口写主机和切片的刷新命令，首次从 0 到 1。保留 PERF，不触碰 GMU 专用寄存器。GX 断电重启的原因仍待定位。",
   "R176b (records/2026-12-27-r176b.md) GMU 0x50030021 实测 hyst=1680，隔离与刷新条件均成立，保存列表字段非零。持有 GPU_SET 的两次控制测试无错误，GX 断电仍待解决。",
   "R176a1 (records/2026-12-27-r176a1.md) A840Core 中只更新相机 sysctl 说明。GPU 保持供电，SS3 后复测系统 Metal 和共享读写。",
   "R175y (records/2026-12-27-r175y.md) Enlarged the existing camera sysctl status buffer in A840. No GPU policy changes. Metal shared-rw verified 2064384 words and 20611584 pixels after SS3 without mismatches.",
@@ -717,6 +721,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 接电整机 SS3 后内屏和相机工作正常。自动调频、内存自动模式、GPU 供电保持与 IRQ 模式均恢复。",
   "R176b (records/2026-12-27-r176b.md) 接电 SS3 补时 12.007156 秒，24 次 SS3 返回无错误。8 核、内屏、SSH、Metal 和虚拟机正常。",
   "R176a1 (records/2026-12-27-r176a1.md) 接电 SS3 后再取 32 帧，内屏恢复 165 Hz，ur=0/0。",
   "R176 (records/2026-12-27-r176.md) AC 供电 SS3 定时 12 秒，补时 12.007146 秒，24 次正常返回。8 核、SSH、内屏 165 Hz、Metal、前摄彩条和来宾恢复。",
@@ -871,6 +876,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 预先应答 CSID，完成行标记和转换后才重新排队。768 帧内置彩条连续输出 640×480 YUY2，组内 30.245 帧/秒，逐字节对照和各组末帧 NV12 对照均无差异。实景和相机应用尚未验收。",
   "R176b (records/2026-12-27-r176b.md) GC08A8 的红、绿、蓝和彩条在亮屏、熄屏和 SS3 后共取 384 帧，确认 RGGB。每组一帧 YUY2 与 NV12 交叉验证，全部相符。",
   "R176a1 (records/2026-12-27-r176a1.md) 前摄 GC08A8 经 PHY2、CSID_LITE1、VFE_LITE1 和 RDI0 连续取流。14 组 32 帧，首中末行每次均覆盖标记。每组对一个 640×480 YUY2 帧执行 NV12 亮度和同源色度对照。累计 448 帧，取流平均 30.263 帧/秒。",
   "R175y (records/2026-12-27-r175y.md) CSIPHY2 to CSID_LITE1 and VFE_LITE1 RDI0 delivered 3264x2448 MIPI RAW10. First, middle and last rows changed in all 14 trials. Eight Bayer cell averages were 510/765/1020/255/255/510/765/1020. This does not validate live camera output.",
@@ -1007,6 +1013,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 两版均通过 12 套主机测试、CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、HPD No、旧镜像双备份、写后双读回与内核 UUID 核对。",
   "R176b (records/2026-12-27-r176b.md) 主机 12 套件、CDSP、W01 六对象、W04、VM16K、三属性 AVB2 2368 B、HPD No、刷前备份和刷后双读回通过。",
   "R176a1 (records/2026-12-27-r176a1.md) 12 组主机测试、CDSP、W01 六对象、W04、VM16K、三属性 2368 B AVB2、HPD No、旧镜像双备份、新镜像双读回和 UUID 对照通过。",
   "R176 (records/2026-12-27-r176.md) 主机 12 组、CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、双备份与双回读均通过。最终内核中的 312 B 来宾指令与独立汇编结果逐字节一致。",
@@ -1080,6 +1087,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176c1 (records/2026-12-27-r176c1.md) 保留 R176c 默认和仅抬升 DDR 时各一次第 32 帧超时记录，补充两个 CPU 簇的频率回读、计数器刷新前后值、逐帧转换耗时和交付间隔。",
   "R176b (records/2026-12-27-r176b.md) 来宾中断记录 IAR、SPSR 来源和计时。19.2 MHz 下 4110 至 67058 ticks。GPU 诊断仅采集已知版本的状态，未执行裸释放。",
   "R176a1 (records/2026-12-27-r176a1.md) 初版因相邻亮度不等误报，修订后检查全部 307200 个亮度值并比较取样方式一致的色度，同时保留不等亮度的计数和位置。",
   "R176 (records/2026-12-27-r176.md) 新增 24 份分散存放的心跳头供原三份受损时逐位表决，保留原校验和 panic 优先级。同一镜像重启实测 heartbeat-spread seq=74 up_ms=136845，通过原校验。",
