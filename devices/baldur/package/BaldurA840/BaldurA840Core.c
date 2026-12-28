@@ -451,9 +451,11 @@ static const struct {
 	{ 0x9008u, "cxo_aon" }, { 0x93e8u, "rscc_hub_aon" }, { 0x9004u, "rscc_xo_aon" },
 	{ GPUCC_CXO, "cxo" }, { GPUCC_HUB_CX_INT, "hub_cx_int" }, { GPUCC_CX_GMU, "cx_gmu" },
 	{ GPUCC_AHB, "ahb" }, { GPUCC_SMMU_VOTE, "smmu_vote" },
+	{ 0x93a4u, "canoe_93a4" }, { 0x8060u, "canoe_8060" }, { 0x90ccu, "canoe_90cc" },
 };
 #define GPU_BRANCH_COUNT (sizeof(gpu_branches) / sizeof(gpu_branches[0]))
-struct gpu_branch_snapshot { uint32_t en, off; };
+_Static_assert(GPU_BRANCH_COUNT == BALDUR_A840_GPUCC_COUNT, "GPUCC sequence");
+struct gpu_branch_snapshot { uint32_t en, off, raw[GPU_BRANCH_COUNT]; };
 static struct gpu_branch_snapshot gpu_clk_before, gpu_clk_after;
 
 static struct gpu_branch_snapshot
@@ -462,22 +464,25 @@ gpu_branch_sample(void)
 	struct gpu_branch_snapshot s = {0};
 	for (unsigned i = 0; i < GPU_BRANCH_COUNT; ++i) {
 		const uint32_t v = gpu_rd(gpu_cc, gpu_branches[i].off);
-		if (v & CBCR_CLK_ENABLE) s.en |= 1u << i;
-		if (v & CBCR_CLK_OFF) s.off |= 1u << i;
+		s.raw[i] = v;
+		if (v != UINT32_MAX && (v & CBCR_CLK_ENABLE)) s.en |= 1u << i;
+		if (i < 8 && (v & CBCR_CLK_OFF)) s.off |= 1u << i;
 	}
 	return s;
 }
 
 static bool
-gpu_branch_on(uint32_t cbcr, const char *name)
+gpu_branch_on(unsigned i)
 {
+	const uint32_t cbcr = gpu_branches[i].off;
 	const uint32_t before = gpu_rd(gpu_cc, cbcr);
 	if (before == UINT32_MAX) return false;
 	const uint32_t desired = baldur_a840_clock_vote(before);
 	if (before != desired) gpu_wr(gpu_cc, cbcr, desired);
-	bool ok;
-	const uint32_t v = gpu_poll(gpu_cc, cbcr, CBCR_CLK_OFF, 0, 500, &ok);
-	printf("[BALDUR-A840]: gpu_cc_%s %08x -> %08x\n", name, before, v);
+	bool ok = true;
+	const uint32_t v = i < 8 ? gpu_poll(gpu_cc, cbcr, CBCR_CLK_OFF, 0, 500, &ok)
+	                         : gpu_rd(gpu_cc, cbcr);
+	printf("[BALDUR-A840]: gpu_cc_%s %08x -> %08x\n", gpu_branches[i].name, before, v);
 	return ok;
 }
 
@@ -522,9 +527,10 @@ gpu_level2(void)
 	gpu_step("GPUCC AON and CX votes");
 	gpu_clk_before = gpu_branch_sample();
 	bool running = true;
-	for (unsigned i = 0; i < GPU_BRANCH_COUNT; ++i) {
+	for (unsigned n = 0; n < GPU_BRANCH_COUNT; ++n) {
+		const unsigned i = baldur_a840_gpucc_order[n];
 		const uint32_t off = gpu_branches[i].off;
-		if (!gpu_branch_on(off, gpu_branches[i].name) &&
+		if (!gpu_branch_on(i) &&
 		    (off == GPUCC_AHB || off == GPUCC_SMMU_VOTE)) running = false;
 	}
 	gpu_clk_after = gpu_branch_sample();
@@ -1027,7 +1033,6 @@ gpu_level5(void)
 	for (uint32_t i = 0; i < 4; i++) {
 		gpu_wr(gbif, 4 * (GBIF_QSB_SIDE0 + i - GBIF_CX_CONFIG), 0x00071e20);
 	}
-	gpu_wr(gbif, 0, 0x20023000);
 	gpu_wr(gbif, 0, 0x20023000);
 	gmu_wr(GMU_MRC_GBIF_QOS_CTRL, 0x33);
 	/* Clear retained GBIF halt requests before releasing CM3. Keep
@@ -5236,7 +5241,8 @@ gpu_level15(void)
 	    br_gmemp, gr(RBBM_INT_0_MASK), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
-/* Verbatim upstream Linux a8xx_set_hwcg(gpu, true) (a8xx_gpu.c:204-241):
+/* Gen8.2 AO mode in the downstream boot profile. RBBM load follows a8xx_set_hwcg.
+ *
  * MUST run STRICTLY AFTER baldur_a840_ifpc_pack_pwrup() (a8xx_gpu.c:850-856) so
  * all 242 GX registers are sampled while clocks are ungated! */
 static void
@@ -5246,7 +5252,7 @@ gpu_enable_hwcg(void)
 	(void)PE_parse_boot_argn("baldur-gpu-hwcg", &hwcg_en, sizeof(hwcg_en));
 	bool hwcg_txdone = false;
 	if (hwcg_en != 0u) {
-		gmu_wr(BALDUR_A840_GMU_CGC_MODE_CNTL, 0u);
+		gmu_wr(BALDUR_A840_GMU_CGC_MODE_CNTL, baldur_a840_cgc_mode(gmu_boot_policy));
 		gmu_wr(BALDUR_A840_GMU_CGC_DELAY_CNTL, BALDUR_A840_GMU_CGC_DELAY_VAL);
 		gmu_wr(BALDUR_A840_GMU_CGC_HYST_CNTL, BALDUR_A840_GMU_CGC_HYST_VAL);
 		gw(BALDUR_A840_RBBM_CLOCK_CNTL_GLOBAL, 1u);
@@ -5272,7 +5278,7 @@ gpu_enable_hwcg(void)
 		gmu_wr(BALDUR_A840_GMU_CGC_HYST_CNTL, 0u);
 		gw(BALDUR_A840_RBBM_CLOCK_CNTL_GLOBAL, 1u);
 		gw(BALDUR_A840_RBBM_CGC_GLOBAL_LOAD_CMD, 0u);
-		gw(0x3c00, gr(0x3c00) & ~1u);
+		gw(GBIF_CX_CONFIG, baldur_a840_gbif_gate_off(gr(GBIF_CX_CONFIG), gmu_boot_policy));
 		__atomic_store_n(&gpu_hwcg_enabled, 0u, __ATOMIC_RELEASE);
 	}
 	printf("[BALDUR-A840]: HWCG=%u(tx=%u) gbif_cx=%08x\n",
@@ -6962,6 +6968,10 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		ml_io_unmap(gx_va, 0x4000u);
 	}
 	const struct gpu_branch_snapshot live_clk = gpu_branch_sample();
+	const uint32_t cgc_mode = gmu_rd(BALDUR_A840_GMU_CGC_MODE_CNTL);
+	const uint32_t cgc_delay = gmu_rd(BALDUR_A840_GMU_CGC_DELAY_CNTL);
+	const uint32_t cgc_hyst = gmu_rd(BALDUR_A840_GMU_CGC_HYST_CNTL);
+	const uint32_t gbif_cx = gr(GBIF_CX_CONFIG);
 	const uint32_t cx_vote = gpu_rd(gpu_cc, GPUCC_CX_GDSCR);
 	const uint32_t cx_hw = gpu_rd(gpu_cc, GPUCC_CX_GDS_HW);
 	const uint32_t misc_pwr = gmu_rd(0x27883u);
@@ -6997,7 +7007,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		const uint32_t *lp = (const uint32_t *)gmu_bufs[2].va;
 		for (unsigned i = 0; i < 8u; ++i) gl[i] = lp[i];
 	}
-	char text[1024];
+	char text[1280];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
@@ -7007,7 +7017,10 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "saved=%u complete=%u pipe_mask=%x slice_mask=%x endpoints=%x/%x final_reg=%x "
 	    "init_policy=%u rpmh_boot=%x/%x/%x/%x gbif_boot=%x/%x/%x gbif_live=%x/%x "
 	    "rsc=%x busy=%x tcs_ready=%x invalid=%x "
-	    "cc_vote=%02x/%02x/%02x cc_off=%02x/%02x/%02x cx=%08x/%08x",
+	    "cc_vote=%02x/%02x/%02x cc_off=%02x/%02x/%02x cx=%08x/%08x "
+	    "ao_cgc=%08x/%08x/%08x gbif_cx=%08x "
+	    "cc9008=%08x/%08x/%08x cc90bc=%08x/%08x/%08x "
+	    "cc93a4=%08x/%08x/%08x cc8060=%08x/%08x/%08x cc90cc=%08x/%08x/%08x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
@@ -7018,8 +7031,14 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    path.pipes, path.slices, path.first, path.last, path.final_reg,
 	    gmu_boot_policy, rpmh_before, rpmh_init, rpmh_started, rpmh_gx,
 	    gbif_before, gbif_init, gbif_started, halt, halt_ack, rsc, busy, ready, invalid,
-	    gpu_clk_before.en, gpu_clk_after.en, live_clk.en, gpu_clk_before.off, gpu_clk_after.off,
-	    live_clk.off, cx_vote, cx_hw);
+	    gpu_clk_before.en & 0xffu, gpu_clk_after.en & 0xffu, live_clk.en & 0xffu,
+	    gpu_clk_before.off, gpu_clk_after.off, live_clk.off, cx_vote, cx_hw,
+	    cgc_mode, cgc_delay, cgc_hyst, gbif_cx,
+	    gpu_clk_before.raw[0], gpu_clk_after.raw[0], live_clk.raw[0],
+	    gpu_clk_before.raw[6], gpu_clk_after.raw[6], live_clk.raw[6],
+	    gpu_clk_before.raw[8], gpu_clk_after.raw[8], live_clk.raw[8],
+	    gpu_clk_before.raw[9], gpu_clk_after.raw[9], live_clk.raw[9],
+	    gpu_clk_before.raw[10], gpu_clk_after.raw[10], live_clk.raw[10]);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

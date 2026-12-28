@@ -56,6 +56,25 @@ baldur_a840_clock_vote(uint32_t cbcr)
 	return cbcr | 1u;
 }
 
+/* First six writes from the TB323FU Canoe GPUCC probe, then the
+ * ordinary CX branches. Keep the R176n diagnostic bits 0..7 stable.
+ * The extra three registers are masked enables, not halt indicators. */
+static const uint8_t baldur_a840_gpucc_order[] = {8, 0, 9, 1, 2, 10, 3, 4, 5, 6, 7};
+#define BALDUR_A840_GPUCC_COUNT (sizeof(baldur_a840_gpucc_order) / sizeof(baldur_a840_gpucc_order[0]))
+
+/* Gen8.2 AO clock gating. Keep the baseline profile unchanged. */
+static inline uint32_t
+baldur_a840_cgc_mode(uint32_t policy)
+{
+	return policy == 1u ? 0x02220000u : 0u;
+}
+
+static inline uint32_t
+baldur_a840_gbif_gate_off(uint32_t config, uint32_t policy)
+{
+	return config & ~(policy == 1u ? 7u << 16 : 1u);
+}
+
 /* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
 #define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
 #define BALDUR_A840_GMU_PREEMPT_KEEPALIVE    0x1f7e5u
