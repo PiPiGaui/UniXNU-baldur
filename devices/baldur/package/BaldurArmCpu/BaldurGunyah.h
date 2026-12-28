@@ -35,8 +35,7 @@ baldur_gunyah_rm_info(const uint32_t *area, size_t bytes, BaldurRmInfo *rm)
 	return false;
 }
 
-/* Gunyah RM RPC v1. The diagnostic requests only its own VMID and
- * optionally a dynamic ID which it returns to RM in the same call. */
+/* Gunyah RM RPC v1. All IDs and parcel handles are assigned by RM. */
 struct BaldurRmHeader {
 	uint8_t api, type;
 	uint16_t seq;
@@ -51,11 +50,61 @@ static constexpr uint32_t kBaldurRmGetVmid = 0x56000024;
 static constexpr uint32_t kBaldurRmAlloc = 0x56000001;
 static constexpr uint32_t kBaldurRmRelease = 0x56000002;
 
+/* Gunyah RM v1 shared normal memory, one contiguous extent and two
+ * ACL entries. These are wire structures, never kernel object addresses. */
+static constexpr uint32_t kBaldurRmShare = 0x51000013;
+static constexpr uint32_t kBaldurRmReclaim = 0x51000015;
+static constexpr uint32_t kBaldurRmConfigure = 0x56000009;
+static constexpr uint32_t kBaldurRmInit = 0x5600000b;
+static constexpr uint32_t kBaldurRmResources = 0x56000020;
+static constexpr uint32_t kBaldurRmStart = 0x56000004;
+static constexpr uint32_t kBaldurRmStop = 0x56000005;
+static constexpr uint32_t kBaldurRmReset = 0x56000006;
+static constexpr uint32_t kBaldurRmExited = 0x56100001;
+static constexpr uint32_t kBaldurRmStatus = 0x56100008;
+static constexpr uint32_t kBaldurRmInvalidHandle = ~0U;
+
+struct BaldurRmAcl {
+	uint16_t vmid;
+	uint8_t perms, reserved;
+};
+
+struct BaldurRmShare {
+	uint32_t typeFlags, label, aclCount;
+	BaldurRmAcl guest, host;
+	uint32_t regionCount;
+	uint64_t start, length;
+	uint32_t attributes;
+};
+static constexpr size_t kBaldurShareBytes = offsetof(BaldurRmShare, attributes) + 4;
+static_assert(kBaldurShareBytes == 44 && offsetof(BaldurRmShare, start) == 24, "RM share layout");
+
+struct BaldurRmImage {
+	uint16_t vmid, auth;
+	uint32_t handle;
+	uint64_t offset, length, dtOffset, dtSize;
+};
+static_assert(sizeof(BaldurRmImage) == 40, "RM image layout");
+
+static inline bool
+baldur_rm_share(BaldurRmShare *p, uint16_t host, uint16_t guest,
+                uint64_t start, uint64_t length, bool executable)
+{
+	if (!p || host == guest || !guest || guest == 0xffff || host == 0xffff ||
+	    !start || !length || ((start | length) & 0x3fff) || start > UINT64_MAX - length)
+		return false;
+	*p = {0, 0, 2, {guest, static_cast<uint8_t>(executable ? 7 : 6), 0},
+	      {host, 7, 0}, 1, start, length, 0};
+	return true;
+}
+
 static inline bool
 baldur_rm_match(const BaldurRmReply *rep, size_t size, const BaldurRmHeader &req)
 {
 	return rep && size >= 12 && rep->header.api == req.api && rep->header.type == 2 &&
 	       rep->header.seq == req.seq && rep->header.msg == req.msg &&
-	       (rep->error || req.msg == kBaldurRmRelease || size >= sizeof(*rep));
+	       (rep->error || size >= sizeof(*rep) ||
+	        (req.msg != kBaldurRmGetVmid && req.msg != kBaldurRmAlloc &&
+	         req.msg != kBaldurRmShare && req.msg != kBaldurRmResources));
 }
 #endif

@@ -191,7 +191,7 @@ struct MediaSession {
 	struct baldur_iris_buf_mem intBufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem oldIntBufs[BALDUR_IRIS_INT_BUF_CNT];
 	struct baldur_iris_buf_mem dpbBufs[BALDUR_IRIS_MAX_OUT_BUFS];
-	uint32_t dpbCount;
+	uint32_t dpbCount, activeComvCount;
 
 	/* USERPTR queues */
 	UserSlot in[MaxInputs];
@@ -334,10 +334,10 @@ bool queueIntListLocked(struct baldur_iris_hfi_state *hfi,
                         const struct baldur_iris_int_list &list,
                         const struct baldur_iris_buf_mem *mem,
                         uint32_t comvCount,
-                        bool skipPersist) {
+                        uint32_t keepMask) {
 	for (uint32_t i = 0U; i < list.count; ++i) {
 		const auto &d = list.d[i];
-		if (skipPersist && d.type == BALDUR_HFI_BUF_PERSIST) continue;
+		if (keepMask & (1U << i)) continue;
 		if (!mem[i].iova || !mem[i].size) return false;
 		if (d.type == BALDUR_HFI_BUF_COMV) {
 			if (!comvCount ||
@@ -994,6 +994,7 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 		struct baldur_iris_int_list initList = {};
 		if (!baldur_iris_list(&m->plan, &initList)) return Einval;
 		m->activeList = initList;
+		m->activeComvCount = m->plan.comv_count;
 		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
 			if (!m->intBufs[i].iova) {
 				if (!baldur_iris_dev_alloc_buf(m->activeList.d[i].bytes, &m->intBufs[i])) return Enomem;
@@ -1007,7 +1008,7 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 				return Eio;
 			}
 		}
-		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, false) ||
+		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, 0U) ||
 		    !baldur_iris_hfi_enqueue_subscribe_mode(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
 		        BALDUR_HFI_MODE_PSC, pscList, pscCnt) ||
 		    !baldur_iris_hfi_enqueue_subscribe_mode(hfi, m->hfiSid, BALDUR_HFI_PORT_BITSTREAM,
@@ -1030,7 +1031,10 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 	m->dpbCount = m->plan.dpb_count;
 	if (!m->dpbCount || m->dpbCount > BALDUR_IRIS_MAX_OUT_BUFS) return Einval;
 	for (uint32_t i = 0U; i < m->dpbCount; ++i) {
-		if (!baldur_iris_dev_alloc_buf(m->plan.dpb_bytes, &m->dpbBufs[i])) return Enomem;
+		if (!baldur_iris_dev_alloc_buf(m->plan.dpb_bytes, &m->dpbBufs[i])) {
+			IOLog("baldur-iris: DPB %u/%u allocation failed bytes=%u\n", i, m->dpbCount, m->plan.dpb_bytes);
+			return Enomem;
+		}
 		memset(m->dpbBufs[i].va, 0, m->dpbBufs[i].size);
 		baldur_iris_dev_sync_kva(m->dpbBufs[i].va, m->dpbBufs[i].size, false);
 	}
@@ -1061,19 +1065,21 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 			}
 		}
 		m->oldList = {};
-		struct baldur_iris_buf_mem persistMem = {};
-		bool keepPersist = false;
+		/* Keep unchanged AV1 work buffers owned by the firmware. In 4K the
+		 * BIN alone is nearly 60 MiB. Replacing it while the release request
+		 * is in flight doubles the wired allocation for no geometry change. */
+		const bool reuse = m->codec == BALDUR_IRIS_CODEC_AV1 && m->fwWidth >= 3840U;
+		uint32_t keep = baldur_iris_keep_mask(&m->activeList, &nextList, m->activeComvCount,
+		                                      m->plan.comv_count, reuse);
+		uint32_t retained = 0;
 		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
 			const auto &d = m->activeList.d[i];
-			if (d.type == BALDUR_HFI_BUF_PERSIST &&
-			    nextList.count > 0U &&
-			    nextList.d[0].type == BALDUR_HFI_BUF_PERSIST &&
-			    m->intBufs[i].iova != 0U &&
-			    m->intBufs[i].size >= nextList.d[0].bytes) {
-				persistMem = m->intBufs[i];
-				memset(&m->intBufs[i], 0, sizeof(m->intBufs[i]));
-				keepPersist = true;
-				continue;
+			if (keep & (1U << i)) {
+				if (m->intBufs[i].iova && m->intBufs[i].size >= nextList.d[i].bytes) {
+					retained += m->intBufs[i].size;
+					continue;
+				}
+				keep &= ~(1U << i);
 			}
 			const uint32_t oi = m->oldList.count;
 			if (oi < BALDUR_IRIS_INT_BUF_CNT) {
@@ -1086,18 +1092,21 @@ int ioctlStreamOnLocked(IOLock *l, MediaSession *m, uint32_t type) {
 				}
 			}
 		}
+		if (reuse) IOLog("baldur-iris: AV1 PSC keep=%x bytes=%u comv=%u/%u\n",
+		                 keep, retained, m->activeComvCount, m->plan.comv_count);
 		m->activeList = nextList;
+		m->activeComvCount = m->plan.comv_count;
 		for (uint32_t i = 0U; i < m->activeList.count; ++i) {
+			if (keep & (1U << i)) continue;
 			const auto &d = m->activeList.d[i];
-			if (d.type == BALDUR_HFI_BUF_PERSIST && keepPersist) {
-				m->intBufs[i] = persistMem;
-				continue;
+			if (!baldur_iris_dev_alloc_buf(d.bytes, &m->intBufs[i])) {
+				IOLog("baldur-iris: PSC type=%u allocation failed bytes=%u\n", d.type, d.bytes);
+				return Enomem;
 			}
-			if (!baldur_iris_dev_alloc_buf(d.bytes, &m->intBufs[i])) return Enomem;
 			memset(m->intBufs[i].va, 0, m->intBufs[i].size);
 			baldur_iris_dev_sync_kva(m->intBufs[i].va, m->intBufs[i].size, false);
 		}
-		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, keepPersist)) {
+		if (!queueIntListLocked(hfi, m, m->activeList, m->intBufs, m->plan.comv_count, keep)) {
 			return Eio;
 		}
 	}

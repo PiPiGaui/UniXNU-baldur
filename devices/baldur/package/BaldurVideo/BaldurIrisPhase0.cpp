@@ -397,11 +397,14 @@ bool sessAllocBuf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *out)
 	    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
 	    allocBytes, kPhys40);
 	if (!d || d->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		IOLog("baldur-iris: allocation fail bytes=%u descriptor=%u live=%u pages=%u\n",
+		      bytes, d ? 1U : 0U, v->mmu.active_maps, v->mmu.active_pages);
 		if (d) d->release();
 		return false;
 	}
 	auto *frames = static_cast<uint64_t *>(IOMallocZeroData((size_t)page4kCnt * sizeof(uint64_t)));
 	if (!frames) {
+		IOLog("baldur-iris: page list failed pages=%u\n", page4kCnt);
 		d->complete(kIODirectionInOut);
 		d->release();
 		return false;
@@ -426,6 +429,8 @@ bool sessAllocBuf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *out)
 	}
 	IOFreeData(frames, (size_t)page4kCnt * sizeof(uint64_t));
 	if (iova == 0U || !d->getBytesNoCopy()) {
+		IOLog("baldur-iris: map failed pages=%u/%u live=%u pages=%u\n",
+		      idx, page4kCnt, v->mmu.active_maps, v->mmu.active_pages);
 		if (iova != 0U) (void)baldur_iris_mmu_unmap(&v->mmu, iova);
 		d->complete(kIODirectionInOut);
 		d->release();

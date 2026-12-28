@@ -47,6 +47,11 @@ struct baldur_av1_scan {
 bool baldur_iris_list(const struct baldur_iris_dec_buf_plan *p,
                       struct baldur_iris_int_list *list);
 
+/* Entries that can remain queued across a bitstream settings change. */
+uint32_t baldur_iris_keep_mask(const struct baldur_iris_int_list *active,
+                              const struct baldur_iris_int_list *next,
+                              uint32_t old_comv, uint32_t new_comv, bool reuse_work);
+
 bool baldur_av1_scan_obus(const uint8_t *p,
                           uint32_t n,
                           bool known,

@@ -117,7 +117,7 @@ static size_t host_strlcpy(char *dst, const char *src, size_t cap) {
 #include "BaldurGccArbiter.h"
 #include "BaldurGeniI2c.h"
 #include "BaldurPlatformIpc.h"
-#include "BaldurArmCpu/BaldurGunyah.h"
+#include "BaldurArmCpu/BaldurGunyahProbe.h"
 #include "BaldurQcomRpmh.h"
 #include "BaldurQcomSmem.h"
 #include "BaldurUfsFat.h"
@@ -600,6 +600,8 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
 
     /* 2. Record heartbeat + panic ring tail into all 3 replicas */
     baldur_flight_record_heartbeat(123456ULL, 420, 410, 384, 768, 1200, 0, 0, 4300, -120, 0, 1);
+    for (unsigned i = 0; i < kFlightRecReplicas; ++i)
+        assert(flightValid(*reinterpret_cast<const BaldurFlightRec *>(flight.buf.data() + i * kFlightRecStride)));
     const char *msg = "panic(cpu 0): SError pc=0xfffffe0012345678 esr=0xbf000002 far=0x03d00048";
     uint8_t ring[256] = {};
     memcpy(ring, msg, strlen(msg));
@@ -656,7 +658,139 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
     assert(strstr(summary, "pc=0xfffffe00deadbeef") != nullptr);
 }
 
+/* Use the kernel state machine with a scripted RM queue. Delays span
+ * calls and a failed reclaim must retain both the allocation and VMID. */
+namespace RmTest {
+static BaldurRmProbe probe;
+static const BaldurRmInfo queues = {992,993,8,240,8,240,14,15};
+static uint8_t memory[kBaldurGuestBytes];
+static BaldurRmHeader req;
+static unsigned allocations, shares, resets, releases, delay, fragment;
+static bool denied, failReclaim, failInit, isShared, alive, inUse;
+static uint32_t notification;
+
+static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received) {
+    uint8_t *p = static_cast<uint8_t *>(buf);
+    if (send) {
+        assert(channel == queues.tx && n >= 8 && n <= 52);
+        memcpy(&req, p, 8);
+        assert(req.api == 0x21 && req.type == 1);
+        uint32_t id = 0;
+        if (n >= 12) memcpy(&id, p+8, 4);
+        if (req.msg == kBaldurRmGetVmid) assert(n == 8);
+        else if (req.msg == kBaldurRmAlloc) { assert(!id && n == 12); ++allocations; }
+        else if (req.msg == kBaldurRmShare) {
+            BaldurRmShare s = {};
+            assert(n == 52 && !isShared);
+            memcpy(&s, p+8, kBaldurShareBytes);
+            assert(s.aclCount == 2 && s.guest.vmid == 128 && s.host.vmid == 3);
+            assert(s.guest.perms == (probe.mode == 3 ? 6 : 7) && s.host.perms == 7);
+            assert(s.regionCount == 1 && s.start == 0x400000000 && !s.attributes);
+            assert(s.length == (probe.mode == 3 ? 0x4000 : kBaldurGuestBytes));
+            ++shares;
+            isShared = !denied;
+        } else if (req.msg == kBaldurRmReclaim) {
+            assert(n == 16 && id == 0x12345678 && isShared && !alive);
+            if (!failReclaim) isShared = false;
+        } else if (req.msg == kBaldurRmRelease) {
+            assert(id == 128 && !isShared && !alive); ++releases;
+        } else if (req.msg == kBaldurRmConfigure) {
+            BaldurRmImage img;
+            assert(n == sizeof(img)+8 && isShared);
+            memcpy(&img,p+8,sizeof(img));
+            assert(img.vmid == 128 && img.handle == 0x12345678 && img.dtOffset == kBaldurGuestDtb);
+            assert(!memcmp(memory+img.dtOffset,"\xd0\x0d\xfe\xed",4));
+            const char *dt = reinterpret_cast<const char *>(memory + img.dtOffset);
+            assert(std::string(dt, img.dtSize).find("memory@") == std::string::npos);
+        } else {
+            assert(id == 128 && isShared);
+            if (req.msg == kBaldurRmReset) { ++resets; alive = false; notification = kBaldurRmStatus; }
+            if (req.msg == kBaldurRmResources) fragment = 1;
+            if (req.msg == kBaldurRmStart) alive = true;
+        }
+        return 0;
+    }
+    assert(channel == queues.rx && n == 240);
+    if (delay && req.msg == kBaldurRmShare) { --delay; return 60; }
+    memset(p,0,n);
+    if (notification) {
+        BaldurRmHeader h = {0x21,3,0,notification};
+        memcpy(p,&h,8);
+        p[8] = 128;
+        p[12] = notification == kBaldurRmStatus ? 11 : 0;
+        notification = 0; *received = 16;
+        return 0;
+    }
+    BaldurRmReply r = {req,0,0};
+    r.header.type = 2; *received = 12;
+    if (req.msg == kBaldurRmAlloc) { r.value = 128; *received = 16; }
+    if (req.msg == kBaldurRmGetVmid) { r.value = 3; *received = 16; }
+    if (req.msg == kBaldurRmShare) { r.value = 0x12345678; *received = 16; if (denied) r.error = 7; }
+    if (req.msg == kBaldurRmReclaim && failReclaim) r.error = 3;
+    if (req.msg == kBaldurRmInit && failInit) r.error = 4;
+    if (req.msg == kBaldurRmResources) {
+        if (fragment++ == 1) {
+            r.header.type = 6; r.value = 6; *received = 240;
+        } else {
+            r.header.type = 4;
+            memcpy(p,&r.header,8);
+            p[16] = 0x67;
+            *received = 48;
+            return 0;
+        }
+    }
+    memcpy(p,&r,sizeof(r));
+    if (req.msg == kBaldurRmResources) p[236] = 4;
+    return 0;
+}
+static int run(uint64_t cap, uint32_t *state) {
+    assert(cap == 0x67 && alive && isShared);
+    uint32_t word;
+    memcpy(&word,memory+kBaldurGuestMailbox,4);
+    uint32_t out[] = {4, word ^ (word >> 13) ^ (word << 19)};
+    memcpy(memory+kBaldurGuestMailbox+4,out,sizeof(out));
+    *state = 0x100;
+    notification = kBaldurRmExited;
+    return 0;
+}
+static int alloc(BaldurGuestRam *ram, size_t len) {
+    assert(!inUse && len <= sizeof(memory));
+    *ram = {memory,memory,0x400000000ULL};
+    inUse = true;
+    return 0;
+}
+static void unpin(BaldurGuestRam *) {
+    assert(inUse && !isShared && !alive);
+    inUse = false;
+}
+static void check() {
+    const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},[](){}};
+    char status[512];
+    auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
+    assert(!test(1) && !allocations);
+    assert(!test(2) && allocations == 1 && releases == 1);
+    delay = 500;
+    assert(test(3) == ETIMEDOUT && inUse && isShared);
+    assert(test(2) == EBUSY && test(1) == EBUSY);
+    failReclaim = true;
+    assert(test(3) == EIO && inUse && isShared && shares == 1);
+    failReclaim = false;
+    assert(!test(3) && !inUse && probe.verified && !isShared && shares == 1);
+    denied = true;
+    assert(test(3) == EIO && !inUse && !isShared && probe.firstRmError == 7);
+    denied = false;
+    failInit = true;
+    assert(test(4) == EIO && !inUse && !isShared && resets == 1 && !probe.verified);
+    failInit = false;
+    assert(!test(4) && probe.resourceCount == 6 && probe.verified && !probe.runs);
+    assert(!test(5) && probe.verified && probe.runs == 1 && probe.el == 4 && probe.exited);
+    assert(resets == 3 && !inUse && releases == allocations);
+    puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
+}
+} // namespace RmTest
+
 int main(void) {
+    RmTest::check();
     uint32_t info[18] = {3U << 16, 40, 32, 1U << 31};
     info[8] = 3; info[9] = 12; info[10] = 4;
     info[12] = 51; info[13] = 52;

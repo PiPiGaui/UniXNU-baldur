@@ -1,0 +1,384 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#ifndef BALDUR_GUNYAH_PROBE_H
+#define BALDUR_GUNYAH_PROBE_H
+
+#include "BaldurGunyah.h"
+#include "BaldurGunyahGuest.h"
+
+/* The host binds allocation and the three documented Gunyah operations.
+ * No raw mapping, hypercall, VMID or payload is accepted from a caller. */
+struct BaldurGuestRam {
+	void *owner;
+	uint8_t *data;
+	uint64_t pa;
+};
+struct BaldurRmOps {
+	int (*transfer)(bool, uint64_t, void *, size_t, size_t *);
+	int (*run)(uint64_t, uint32_t *);
+	int (*allocate)(BaldurGuestRam *, size_t);
+	void (*free)(BaldurGuestRam *);
+	void (*sync)(const void *, size_t);
+	void (*pause)();
+};
+
+/* One transaction at a time under gBaldurRmLock. Keep ownership and the
+ * request sequence across a timeout. A retry receives the missing reply
+ * instead of reissuing the request or allocating a second VM. */
+struct BaldurRmProbe {
+	enum Phase {
+		Idle, Query, Allocate, Share, Configure, Init, Resources, Start,
+		Run, WaitExit, Stop, WaitStop, Reset, WaitReset, Reclaim, Release
+	};
+	Phase phase;
+	int mode;
+	uint16_t seq, self, guest;
+	BaldurGuestRam ram;
+	uint32_t handle, input;
+	uint64_t vcpu;
+	bool shared, running, resetNeeded, exited, resetDone, resetFailed;
+	int firstError;
+	const char *failedStep;
+	uint32_t firstRmError;
+	uint32_t sharedBytes, reclaimed, released, resourceCount, started;
+	uint32_t runs, runState, exitType, vmStatus, el, value, verified;
+	int runRc, tx, rx;
+	uint32_t error, size, other, polls, notifications;
+	BaldurRmHeader pending;
+	uint32_t used, more, fragments;
+	/* Only GET_HYP_RESOURCES spans multiple queue messages. */
+	uint8_t payload[4096];
+
+	void notice(const BaldurRmHeader &h, const uint8_t *buf, size_t n)
+	{
+		uint16_t id = 0;
+		if (n < 8 || !guest) return;
+		memcpy(&id, buf, 2);
+		if (id != guest) return;
+		if (h.msg == kBaldurRmExited) {
+			uint16_t reason;
+			memcpy(&reason, buf + 2, 2);
+			exitType = reason;
+			exited = true;
+		} else if (h.msg == kBaldurRmStatus) {
+			vmStatus = buf[4];
+			if (vmStatus == 9) exited = true;
+			if (vmStatus == 11) resetDone = true;
+			if (vmStatus == 12) resetFailed = true;
+		}
+		++notifications;
+	}
+
+	int receive(const BaldurRmOps &ops, const BaldurRmInfo &rm)
+	{
+		alignas(16) uint8_t bytes[240];
+		for (unsigned i = 0; i < 500; ++i) {
+			if (!pending.msg && (phase == WaitReset ? resetDone || resetFailed : exited))
+				return 0;
+			size_t n = 0;
+			rx = ops.transfer(false, rm.rx, bytes, sizeof(bytes), &n);
+			++polls;
+			if (rx == 60) { ops.pause(); continue; } // MSGQUEUE_EMPTY
+			if (rx || n > sizeof(bytes)) return EIO;
+			BaldurRmHeader h;
+			if (n < sizeof(h)) { ++other; continue; }
+			memcpy(&h, bytes, sizeof(h));
+			if (h.api != 0x21) { ++other; continue; }
+			if (h.type == 3) {
+				notice(h, bytes + 8, n - 8);
+				continue;
+			}
+			if (!pending.msg || h.seq != pending.seq || h.msg != pending.msg) {
+				++other;
+				continue;
+			}
+			if (!more) {
+				if ((h.type & 3) != 2 || n < 12) { ++other; continue; }
+				fragments = h.type >> 2;
+				if (fragments && h.msg != kBaldurRmResources) return EIO;
+				BaldurRmReply r = {};
+				memcpy(&r, bytes, n < sizeof(r) ? n : sizeof(r));
+				r.header.type = 2;
+				if (!baldur_rm_match(&r, n, pending)) return EIO;
+				error = r.error;
+				more = fragments;
+				used = static_cast<uint32_t>(n - 12);
+				memcpy(payload, bytes + 12, used);
+			} else {
+				if (h.type != fragments << 2 || n - 8 > sizeof(payload) - used)
+					return EIO;
+				memcpy(payload + used, bytes + 8, n - 8);
+				used += static_cast<uint32_t>(n - 8);
+				--more;
+			}
+			if (more) continue;
+			size = used + 12;
+			pending = {};
+			return error ? EIO : 0;
+		}
+		return ETIMEDOUT;
+	}
+
+	int call(const BaldurRmOps &ops, const BaldurRmInfo &rm, uint32_t msg,
+	         const void *data, size_t len)
+	{
+		if (pending.msg && pending.msg != msg) return EBUSY;
+		if (!pending.msg) {
+			alignas(16) uint8_t request[64];
+			if (len > sizeof(request) - 8 || 8 + len > rm.tx_size) return EINVAL;
+			BaldurRmHeader h = {0x21, 1, ++seq, msg};
+			memcpy(request, &h, 8);
+			if (len) memcpy(request + 8, data, len);
+			used = more = error = size = 0;
+			size_t ignored = 0;
+			tx = ops.transfer(true, rm.tx, request, len + 8, &ignored);
+			if (tx) return EIO;
+			pending = h;
+		}
+		return receive(ops, rm);
+	}
+
+	uint32_t word() const
+	{
+		uint32_t v = 0;
+		if (used >= sizeof(v)) memcpy(&v, payload, sizeof(v));
+		return v;
+	}
+
+	bool findVcpu()
+	{
+		// 4-byte count, packed 44-byte entries, cap_id at +12.
+		resourceCount = word();
+		if (used < 4 || resourceCount > (used - 4) / 44) return false;
+		unsigned matches = 0;
+		for (uint32_t i = 0; i < resourceCount; ++i) {
+			const uint8_t *p = payload + 4 + 44 * i;
+			uint32_t label;
+			memcpy(&label, p + 8, 4);
+			if (p[0] != 4 || label != 0) continue;
+			memcpy(&vcpu, p + 12, 8);
+			++matches;
+		}
+		return matches == 1 && vcpu != UINT64_MAX;
+	}
+
+	int prepare(const BaldurRmOps &ops)
+	{
+		const size_t bytes = mode == 3 ? 0x4000 : kBaldurGuestBytes;
+		if (ram.owner) return 0;
+		int err = ops.allocate(&ram, bytes);
+		if (err) return err;
+		memset(ram.data, 0, bytes);
+		input = 0x59470000U | seq;
+		if (mode == 3) {
+			memcpy(ram.data, &input, sizeof(input));
+		} else {
+			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
+			memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
+			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
+		}
+		ops.sync(ram.data, bytes);
+		return 0;
+	}
+
+	void verify(const BaldurRmOps &ops)
+	{
+		// Do not touch the parcel between SHARE and acknowledged RECLAIM.
+		uint32_t box[3];
+		auto p = ram.data + (mode == 3 ? 0 : kBaldurGuestMailbox);
+		ops.sync(p, sizeof(box));
+		memcpy(box, p, sizeof(box));
+		el = box[1];
+		value = box[2];
+		verified = !firstError && box[0] == input && (mode != 5 ?
+		           el == 0 && value == 0 : started && runs && exited &&
+		           el == 4 && value == baldur_guest_expected(input));
+	}
+
+	Phase cleanup() const
+	{
+		if (running && !exited) return Stop;
+		if (resetNeeded) return Reset;
+		if (shared) return Reclaim;
+		return guest ? Release : Idle;
+	}
+
+	int advance(const BaldurRmOps &ops, const BaldurRmInfo &rm, const char **where)
+	{
+		uint32_t id = guest;
+		auto rpc = [&](uint32_t msg) { return call(ops, rm, msg, &id, sizeof(id)); };
+		int rc = 0;
+		switch (phase) {
+		case Query:
+			*where = "get-vmid";
+			rc = call(ops, rm, kBaldurRmGetVmid, nullptr, 0);
+			if (!rc) {
+				self = static_cast<uint16_t>(word());
+				if (self == 0xffff) return EIO;
+				phase = mode == 1 ? Idle : Allocate;
+			}
+			break;
+		case Allocate:
+			*where = "allocate";
+			id = 0;
+			rc = rpc(kBaldurRmAlloc);
+			if (!rc) {
+				auto allocated = static_cast<uint16_t>(word());
+				if (!allocated || allocated == 0xffff || allocated == self) return EIO;
+				guest = allocated;
+				phase = mode == 2 ? Release : Share;
+			}
+			break;
+		case Share: {
+			*where = "ram";
+			rc = prepare(ops);
+			if (rc) return rc;
+			*where = "share";
+			const uint32_t len = mode == 3 ? 0x4000 : kBaldurGuestBytes;
+			BaldurRmShare request;
+			if (!baldur_rm_share(&request, self, guest, ram.pa, len, mode >= 4)) return EINVAL;
+			rc = call(ops, rm, kBaldurRmShare, &request, kBaldurShareBytes);
+			if (!rc) {
+				handle = word();
+				shared = true;
+				sharedBytes = len;
+				phase = mode == 3 ? Reclaim : Configure;
+			}
+			break;
+		}
+		case Configure: {
+			*where = "configure";
+			// Generic shared VM: all RAM in the config parcel upfront.
+			// No demand paging, firmware or protected-VM auth service.
+			BaldurRmImage image = {guest, 0, handle, 0, 0, kBaldurGuestDtb, kBaldurGuestDtBytes};
+			rc = call(ops, rm, kBaldurRmConfigure, &image, sizeof(image));
+			if (!rc) phase = Init;
+			break;
+		}
+		case Init:
+			*where = "vm-init";
+			rc = rpc(kBaldurRmInit);
+			if (!tx) resetNeeded = true; // RM requires RESET after INIT_FAILED too
+			if (!rc) phase = Resources;
+			break;
+		case Resources:
+			*where = "resources";
+			rc = rpc(kBaldurRmResources);
+			if (!rc) {
+				if (!findVcpu()) return ENODEV;
+				phase = mode == 5 ? Start : Reset;
+			}
+			break;
+		case Start:
+			*where = "vm-start";
+			rc = rpc(kBaldurRmStart);
+			if (!rc) { started = 1; running = true; phase = Run; }
+			break;
+		case Run:
+			*where = "vcpu";
+			for (; runs < 64;) {
+				++runs;
+				runRc = ops.run(vcpu, &runState);
+				if (runRc) return EIO;
+				if (runState == 0x100 || runState == 2) { phase = WaitExit; return 0; }
+				if (runState != 0 && runState != 1 && runState != 3 && runState != 8) return EIO;
+				if (runState) ops.pause();
+			}
+			return ETIMEDOUT;
+		case WaitExit:
+		case WaitStop:
+			*where = "wait-exit";
+			rc = receive(ops, rm);
+			if (!rc) { running = false; phase = Reset; }
+			break;
+		case Stop: {
+			*where = "vm-stop";
+			uint32_t stop[] = {id | (1U << 16), 3U};
+			rc = call(ops, rm, kBaldurRmStop, stop, sizeof(stop));
+			if (!rc || (!pending.msg && exited)) { phase = WaitStop; return 0; }
+			break;
+		}
+		case Reset:
+			*where = "vm-reset";
+			rc = rpc(kBaldurRmReset);
+			if (!rc) phase = WaitReset;
+			break;
+		case WaitReset:
+			*where = "wait-reset";
+			rc = receive(ops, rm);
+			if (resetFailed) return EIO;
+			if (!rc) { resetNeeded = false; phase = Reclaim; }
+			break;
+		case Reclaim: {
+			*where = "reclaim";
+			const uint32_t req[] = {handle, 0};
+			rc = call(ops, rm, kBaldurRmReclaim, req, sizeof(req));
+			if (!rc) {
+				shared = false;
+				reclaimed = 1;
+				verify(ops);
+				phase = Release;
+				if (!verified && !firstError) { *where = "mailbox"; return EIO; }
+			}
+			break;
+		}
+		case Release:
+			*where = "release";
+			rc = rpc(kBaldurRmRelease);
+			if (!rc) { released = 1; phase = Idle; }
+			break;
+		default: return EINVAL;
+		}
+		return rc;
+	}
+
+	int execute(const BaldurRmOps &ops, const BaldurRmInfo &rm, int requested,
+	            char *buf, size_t cap)
+	{
+		if (requested < 1 || requested > 5 || !buf || !cap) return EINVAL;
+		if (phase != Idle && requested != mode) return EBUSY;
+		if (phase == Idle) {
+			uint16_t saved = seq;
+			memset(this, 0, sizeof(*this));
+			seq = saved;
+			mode = requested;
+			phase = Query;
+		}
+		int rc = 0;
+		const char *step = "endpoint";
+		while (phase != Idle) {
+			const auto from = phase;
+			rc = advance(ops, rm, &step);
+			if (!rc) continue;
+			// Unanswered calls and cleanup errors retain the VM and pages.
+			// Retry the same mode to finish this exact operation.
+			if (pending.msg || (from >= Stop && phase == from)) break;
+			if (!firstError) {
+				failedStep = step;
+				firstError = rc;
+				firstRmError = error;
+			}
+			phase = cleanup();
+		}
+		if (phase == Idle) {
+			if (ram.owner) {
+				ops.free(&ram);
+				ram = {};
+			}
+			rc = firstError;
+			step = failedStep ? failedStep : "ok";
+			if (firstError) error = firstRmError;
+			vcpu = 0;
+			handle = 0;
+		}
+		snprintf(buf, cap, "mode=%d step=%s rc=%d self=%u guest=%u released=%u held=%u seq=%u pending=%x "
+		         "tx_rc=%d rx_rc=%d rm_error=%x bytes=%u other=%u polls=%u shared=%u reclaimed=%u "
+		         "pinned=%u resources=%u started=%u runs=%u run_rc=%d state=%x notices=%u status=%u "
+		         "exited=%u exit_type=%u reset=%u input=%x current_el=%x output=%x verified=%u",
+		         mode, step, rc, self, guest, released, released ? 0U : guest, seq, pending.msg,
+		         tx, rx, error, size, other, polls, sharedBytes, reclaimed, ram.owner ? 1U : 0U,
+		         resourceCount, started, runs, runRc, runState, notifications, vmStatus,
+		         exited ? 1U : 0U, exitType, resetDone ? 1U : 0U, input, el, value, verified);
+		return rc;
+	}
+};
+#endif

@@ -376,7 +376,21 @@ static void initFlightRecorderOnce() {
 		}
 		logFlightChunks(gLastFlightSummary);
 	} else if ((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) {
-		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=corrupt magic=0x%08x ver=%u", mag, ver);
+		/* Distinguish divergent replicas from a common warm-reset overwrite.
+		 * Never interpret unverified bytes as panic text or telemetry. */
+		uint32_t differing = 0;
+		const auto &a = gFlightPrevCopies[0], &b = gFlightPrevCopies[1], &c = gFlightPrevCopies[2];
+		for (unsigned i = 0; i < offsetof(BaldurFlightRec, reserved); ++i) {
+			uint8_t x = reinterpret_cast<const uint8_t *>(&a)[i];
+			if (x != reinterpret_cast<const uint8_t *>(&b)[i] ||
+			    x != reinterpret_cast<const uint8_t *>(&c)[i]) differing |= 1U << (i / 4);
+		}
+		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
+		    "prev=corrupt magic=0x%08x ver=%u diff=%x seq=%u/%u/%u saved=%08x/%08x/%08x "
+		    "computed=%08x plen=%u ifpc=%08x",
+		    mag, ver, differing, a.seq, b.seq, c.seq, a.checksum, b.checksum, c.checksum,
+		    prev.panic_len <= kFlightPanicCap ? flightChecksumParts(prev, prev.panic_text, prev.panic_len) : 0U,
+		    prev.panic_len, ifpc);
 	} else {
 		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x", mag);
 	}
@@ -1485,7 +1499,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
     "Current EL and SMCCC vendor hypervisor identity");
 
 static IOLock *gBaldurRmLock = nullptr;
-static char gBaldurRmStatus[320] = "step=idle";
+static char gBaldurRmStatus[512] = "step=idle";
 
 static int
 rm_status_read SYSCTL_HANDLER_ARGS
@@ -1507,7 +1521,7 @@ rm_probe_ctl SYSCTL_HANDLER_ARGS
 	int mode = 0;
 	int err = sysctl_handle_int(oidp, &mode, 0, req);
 	if (err || !req->newptr) return err;
-	if (mode != 1 && mode != 2) return EINVAL;
+	if (mode < 1 || mode > 5) return EINVAL;
 	IOLock *l = getAtomicLock(&gBaldurRmLock);
 	if (!l) return ENOMEM;
 	IOLockLock(l);
@@ -1521,7 +1535,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_status,
     NULL, 0, rm_status_read, "A", "Last Gunyah RM request status");
 SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 query current VMID, 2 allocate and release a dynamic VMID");
+    NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 current ID, 2 dynamic ID, 3 share RAM, 4 init VM, 5 run fixed guest");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

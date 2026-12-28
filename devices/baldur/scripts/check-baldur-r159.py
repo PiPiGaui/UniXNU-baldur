@@ -222,6 +222,14 @@ static void test_iris_r167_buffers(void) {
     assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 3840U, 2176U, 8U, true, &p));
     assert(p.line_bytes == 3657728U && p.comv_bytes == 22978560U &&
            p.partial_bytes == 16818176U && p.dpb_count == 11U);
+    assert(baldur_iris_list(&p, &l) && l.count == 5U);
+    struct baldur_iris_int_list next = l;
+    assert(baldur_iris_keep_mask(&l, &next, 8, 8, true) == 31U);
+    assert(baldur_iris_keep_mask(&l, &next, 8, 8, false) == 1U);
+    assert(baldur_iris_keep_mask(&l, &next, 8, 11, true) == 27U);
+    next.d[1].bytes += 4096U;
+    next.d[3].port = BALDUR_HFI_PORT_NONE;
+    assert(baldur_iris_keep_mask(&l, &next, 8, 8, true) == 21U);
 
     assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 128U, 128U, 4U, false, &p));
     assert(p.comv_bytes == 24576U && p.partial_bytes == 106496U);
