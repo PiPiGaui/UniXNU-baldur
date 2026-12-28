@@ -2114,9 +2114,14 @@ int main(void) {
 
     uint32_t live[BALDUR_A840_PWRUP_TOTAL_BYTES / 4];
     memcpy(live, w, sizeof(live));
+    const struct baldur_a840_profile profile = baldur_a840_sample_profile(live);
+    assert(profile.sp == (0xA0000000u ^ 0xae03u) && profile.sp2 == (0xA0000000u ^ 0xae09u));
+    assert(profile.rb_br == (0xA0000000u ^ 0x11000u ^ 0x8e04u));
+    assert(profile.rb_bv == (0xA0000000u ^ 0x12000u ^ 0x8e04u));
     struct baldur_a840_reg_delta diff = baldur_a840_ifpc_diff(w, live);
     assert(!diff.layout && !diff.reg && !diff.values[0] && !diff.values[1] && !diff.values[2]);
     live[3] = 0xffffffff;
+    assert(baldur_a840_sample_profile(live).rb_bv == profile.rb_bv);
     live[4 + 2*71] ^= 8;
     live[4 + 2*(71+48)] ^= 0x1000;
     live[5] ^= 4;

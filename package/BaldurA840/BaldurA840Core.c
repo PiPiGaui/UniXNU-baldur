@@ -5180,6 +5180,8 @@ struct gpu_pipe_reg {
 	uint32_t off, val, pipes;
 };
 
+/* TB323FU Gen8.2. Keep RB debug in both BR and BV. The SP
+ * overrides below are part of the IFPC-only restore list. */
 static const struct gpu_pipe_reg a840_nonctxt[] = {
 	{ 0x00814, 0x00000101, 0x1 },
 	{ 0x08702, 0x00000800, 0x6 },
@@ -5194,10 +5196,12 @@ static const struct gpu_pipe_reg a840_nonctxt[] = {
 	{ 0x08e01, 0x00000020, 0x6 },
 	{ 0x08e07, 0x00000068, 0x2 },
 	{ 0x08e06, 0x00002200, 0x2 },
+	{ 0x08e04, 0x00020000, 0x6 },
 	{ 0x08e09, 0x12000000, 0x2 },
 	{ 0x08f01, 0x00000007, 0x2 },
 	{ 0x08f02, 0x00004000, 0x2 },
 	{ 0x00440, 0x00000001, 0x1 },
+	{ 0x00500, 0x00000001, 0x1 },
 	{ 0x005ec, 0x00000001, 0x1 },
 	{ 0x0007d, 0x70809060, 0x1 },
 	{ 0x0007e, 0x30000000, 0x1 },
@@ -5206,11 +5210,10 @@ static const struct gpu_pipe_reg a840_nonctxt[] = {
 	{ 0x0002f, 0x0fffffff, 0x1 },
 	{ 0x00008, 0x22122212, 0x1 },
 	{ 0x0009d, 0x00000040, 0x1 },
-	{ 0x0ae03, 0x05000000, 0x1 },
+	{ 0x0ae03, 0x04000000, 0x1 },
 	{ 0x0ae05, 0x00000008, 0x1 },
-	{ 0x0ae09, 0x00c21800, 0x1 },
+	{ 0x0ae09, 0x00c20800, 0x1 },
 	{ 0x0ae0a, 0x00300000, 0x1 },
-	{ 0x0ae0b, 0x00000002, 0x1 },
 	{ 0x0ae0f, 0x0000003f, 0x1 },
 	{ 0x0ae6c, 0x00004000, 0x1 },
 	{ 0x0ae73, 0x00020000, 0x1 },
@@ -5300,7 +5303,6 @@ gpu_level15(void)
 	gw64(0xf06, trap);
 	gw64(0xf04, trap);
 	gw(0x460, 1);
-	gw(0x500, 1);
 	gw(0x8d0, 1);
 
 	gw_pipe(PIPE_BV, 0x8700, 0x60);
@@ -6956,10 +6958,13 @@ gpu_ifpc_check_pwrup(void)
 		    1u << i, (uint8_t *)sample, sizeof(sample), &written);
 		if (rc || written != sizeof(sample)) return EIO;
 		const struct baldur_a840_reg_delta d = baldur_a840_ifpc_diff(saved, sample);
+		const struct baldur_a840_profile profile = baldur_a840_sample_profile(sample);
 		const uint32_t irq = gr(RBBM_INT_0_STATUS), ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
 		printf("[IFPC] restore slice=%u mask=%x hdr=%08x layout=%u delta=%u/%u/%u "
-		    "first=%x/%x saved=%08x live=%08x irq=%x ao=%x\n", i, slices, saved[3], d.layout,
-		    d.values[0], d.values[1], d.values[2], d.aperture, d.reg, d.saved, d.live, irq, ao);
+		    "first=%x/%x saved=%08x live=%08x irq=%x ao=%x sp_rb=%08x/%08x/%08x/%08x\n",
+		    i, slices, saved[3], d.layout,
+		    d.values[0], d.values[1], d.values[2], d.aperture, d.reg, d.saved, d.live, irq, ao,
+		    profile.sp, profile.sp2, profile.rb_br, profile.rb_bv);
 		if (d.layout || irq || (ao & 0x29u) || gmu_check_fatal("restore-table", NULL, NULL, NULL))
 			return EIO;
 	}
@@ -7363,6 +7368,19 @@ gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, gpu_ifpc_stats_read, "A", "Adreno 840 GMU IFPC state, GX power status and fenced-write counters");
 
+/* The CX miscellaneous counter and the GMU AO counter are separate
+ * clocks. Sample both between CPU counter reads. Do not seed either
+ * counter or change AHB timeout policy while diagnosing sleep. */
+static uint64_t
+gpu_cx_counter(void)
+{
+	const uint32_t hi = gmu_rd(0x27881u);
+	uint32_t lo = gmu_rd(0x27880u);
+	const uint32_t end = gmu_rd(0x27881u);
+	if (hi != end) lo = gmu_rd(0x27880u);
+	return ((uint64_t)end << 32) | lo;
+}
+
 static int
 gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 {
@@ -7390,6 +7408,16 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	const uint32_t gbif_cx = gr(GBIF_CX_CONFIG);
 	const uint32_t cx_vote = gpu_rd(gpu_cc, GPUCC_CX_GDSCR);
 	const uint32_t cx_hw = gpu_rd(gpu_cc, GPUCC_CX_GDS_HW);
+	const uint64_t cpu_before = gpu_clock_ticks();
+	const uint64_t cx_ticks = gpu_cx_counter();
+	const uint64_t ao_ticks = baldur_a840_timestamp();
+	const uint64_t busy_ticks = gpu_busy_ticks();
+	const uint64_t cpu_after = gpu_clock_ticks();
+	const uint32_t enable = gmu_rd(GMU_POWER_COUNTER_ENABLE_A8);
+	const uint32_t select0 = gmu_rd(GMU_POWER_COUNTER_SELECT_XO0);
+	const uint32_t select1 = gmu_rd(BALDUR_A840_GMU_PWR_CTR_SEL_XOCLK_1);
+	uint32_t ahb[5];
+	for (unsigned i = 0; i < 5; ++i) ahb[i] = gmu_rd(0x27810u + i);
 	const uint32_t misc_pwr = gmu_rd(0x27883u);
 	const uint32_t gmu_pwr = gmu_rd(GMU_PWR_CLK_STATUS);
 	const uint32_t halt = gr(GBIF_HALT), halt_ack = gr(GBIF_HALT_ACK);
@@ -7472,7 +7500,8 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "dcvs_checked=%u hfi_perf=%u/%u/%u/%u hfi_bw=%u/%u/%u/%u "
 	    "ifpc_ack=%u/%u/%u/%u minbw=%x/%u/%u/%u/%u fw_features=%08x idle_word=%08x vote=%u/%u/%x "
 	    "slots=%x t1=%x/%x/%x/%x/%x t3=%x/%x/%x/%x/%x "
-	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x",
+	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x "
+	    "cx_sample=%llu/%llu/%llu/%llu/%llu xo_cfg=%x/%x/%x ahb_ctrl=%x/%x/%x/%x/%x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after, p_end,
@@ -7503,7 +7532,10 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    slot[0][0], slot[0][1], slot[0][2], slot[0][3], slot[0][4],
 	    slot[1][0], slot[1][1], slot[1][2], slot[1][3], slot[1][4],
 	    slot[2][0], slot[2][1], slot[2][2], slot[2][3], slot[2][4],
-	    slot[3][0], slot[3][1], slot[3][2], slot[3][3], slot[3][4]);
+	    slot[3][0], slot[3][1], slot[3][2], slot[3][3], slot[3][4],
+	    (unsigned long long)cpu_before, (unsigned long long)cx_ticks, (unsigned long long)ao_ticks,
+	    (unsigned long long)busy_ticks, (unsigned long long)cpu_after, enable, select0, select1,
+	    ahb[0], ahb[1], ahb[2], ahb[3], ahb[4]);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
