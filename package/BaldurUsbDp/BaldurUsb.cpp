@@ -68,6 +68,21 @@ volatile uint32_t native_usb_stats[54];
 
 static volatile uint32_t gUsbPhyTransition = 0U;
 
+/* The primary interrupt already kicks the secondary scan on every
+ * MFINDEX wrap (2.048 s) and on a port change. Back off the *fallback*
+ * timer only when both powered ports are in RxDetect, with no change,
+ * reset, or outstanding secondary event. Never suppress an interrupt. */
+static uint32_t usbEmptyPollUs(uint32_t cmd, uint32_t p1, uint32_t p2, bool primary,
+                               uint32_t pending, bool asleep)
+{
+	constexpr uint32_t mask = 0x80fe03ffU; // WPR, change bits, PP, PLS, PR, OCA, PED, CCS
+	constexpr uint32_t rxDetect = 0x2a0U;
+	if (primary && !pending && (cmd & 0x405U) == 0x405U &&
+	    (p1 & mask) == rxDetect && (p2 & mask) == rxDetect)
+		return asleep ? 3000000U : 500000U;
+	return asleep ? 1000000U : 100000U;
+}
+
 /* AppleUSBXHCI in 26C5035r checks HCSPARAMS1.MaxIntrs >= 3 in start().
  * DWC3 exposes those event rings but Kaanapali wires only interrupter 0
  * to SPI 133. As on Iceland, expose 1 (I/O) and 2 (isochronous) as edge
@@ -234,7 +249,10 @@ class BaldurUsbNub : public IOService {
 			const bool asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U;
 			const bool deepSleep = asleep && !pending && idleNs >= 1000000000ULL;
 			const bool quietSleep = asleep && !pending && idleNs >= 250000000ULL;
-			const uint32_t nextUs = (!running || !portConn) ? (asleep ? 1000000U : 100000U)
+			const bool primary = running && n->irMode_ == 2U && (enabled & 1U) &&
+			    armcpu_spi_attach && armcpu_spi_mask && native_usb_stats[51] == kIOReturnSuccess;
+			const uint32_t nextUs = (!running || !portConn)
+			    ? usbEmptyPollUs(cmd, p1, p2, primary, pending, asleep)
 			    : (hot ? 500U : (deepSleep ? 150000U : (quietSleep ? 25000U : 1000U)));
 			n->rearmUs(nextUs, reinterpret_cast<uintptr_t>(stamp));
 		} else {

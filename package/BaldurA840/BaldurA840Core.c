@@ -6516,6 +6516,36 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_disp_standby_mode, CTLTYPE_INT | CTLFLAG_RW | 
 
 extern int baldur_ifpc_mark(uint32_t) __attribute__((weak_import));
 
+/* Both locks held, all commands retired, GX unfenced and PERF still held.
+ * Use the host aperture only. The GMU has its own selector at 0x81d.
+ * Never poke the firmware counters or try to release a busy condition. */
+static int
+gpu_ifpc_check_idle(void)
+{
+	const uint32_t version = gmu_rd(GMU_CORE_FW_VERSION);
+	if (version != BALDUR_A840_GMU_IDLE_FW) {
+		printf("[IFPC] unsupported idle layout fw=%08x\n", version);
+		return ENOTSUP;
+	}
+	struct baldur_a840_idle_sample s = {0};
+	for (unsigned i = 0; i < 3; ++i)
+		s.pipe[i] = gr_pipe(i + 1u, BALDUR_A840_CP_PIPE_STATUS);
+	gw(CP_APERTURE_CNTL_HOST, 0);
+	s.cp2gmu = gr(BALDUR_A840_CP_CP2GMU_STATUS);
+	s.context = gr(BALDUR_A840_CP_CONTEXT_SWITCH);
+	s.keep = gmu_rd(BALDUR_A840_GMU_KEEPALIVE);
+	s.preempt = gmu_rd(BALDUR_A840_GMU_PREEMPT_KEEPALIVE);
+	for (unsigned i = 0; i < 10; ++i)
+		s.pairs[i] = gmu_rd(BALDUR_A840_GMU_IDLE_PAIR_BASE + i);
+	const uint32_t mask = baldur_a840_idle_blockers(&s);
+	printf("[IFPC] fw=%08x blocked=%03x pipes=%x/%x/%x cp=%x ctx=%x keep=%x/%x "
+	    "pairs=%x:%x,%x:%x,%x:%x,%x:%x,%x:%x\n", version, mask,
+	    s.pipe[0], s.pipe[1], s.pipe[2], s.cp2gmu, s.context, s.keep, s.preempt,
+	    s.pairs[0], s.pairs[1], s.pairs[2], s.pairs[3], s.pairs[4],
+	    s.pairs[5], s.pairs[6], s.pairs[7], s.pairs[8], s.pairs[9]);
+	return mask ? EBUSY : 0;
+}
+
 /* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
  * 3 = GPU_SET control, 4 = release. */
 static int
@@ -6544,6 +6574,10 @@ gpu_ifpc_once(int val)
 		pending = gr(RBBM_INT_0_STATUS);
 	}
 	if (pending) return EBUSY;
+	const int idle = gpu_ifpc_check_idle();
+	if (idle) return idle;
+	if (gr(RBBM_INT_0_STATUS) || (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)))
+		return EBUSY;
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;

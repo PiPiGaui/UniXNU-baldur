@@ -1825,6 +1825,21 @@ int main(void) {
     assert(BALDUR_A840_DYN_TRIPLET_COUNT == 110u);
     assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 2392u);
     assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x2000u);
+    assert(BALDUR_A840_GMU_IDLE_PAIR_BASE == 0x1c400u + (0x10007f98u - 0x10004000u) / 4u);
+    struct baldur_a840_idle_sample sample = {0};
+    sample.pipe[2] = 0x007fffffu;
+    sample.cp2gmu = 6;
+    sample.pairs[8] = sample.pairs[9] = 22;
+    assert(baldur_a840_idle_blockers(&sample) == 0);
+    sample.pipe[0] = 1u << 31;
+    sample.pipe[2] |= 1u << 23;
+    sample.cp2gmu |= 8;
+    sample.context = sample.keep = sample.preempt = 1;
+    sample.pairs[9]++;
+    assert(baldur_a840_idle_blockers(&sample) == 0x87du);
+    sample.cp2gmu = 1;
+    sample.pairs[0]++;
+    assert(baldur_a840_idle_blockers(&sample) == 0x8fdu);
 
     const uint16_t pri[] = {0, 0x40, 0x80}, sec[] = {0, 0x32, 0x40, 0, 0};
     const unsigned ns = baldur_a840_arc_count(sec, 5);
