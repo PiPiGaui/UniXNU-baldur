@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177i](records/2026-12-28-r177i.md) 内屏零散更新不再反复延长 GPU 和内存加速。接电、解锁静止桌面复测，DDR 最高频驻留从 99.1172% 降至 0.1992%。移动窗口每秒交换 165.006 次，四段前台视频交付 1,444/1,444 帧。四轮休眠都恢复，一轮入睡前等待 30 秒。离电功耗未测。
+**最近一次真机验证**　[R177j](records/2026-12-28-r177j.md) 把板级停机移到内核休眠通知阶段，移除多余应答。常规与快速连续休眠共八轮，均恢复八核和内屏。快速复测命中一次 30.005 秒延迟，确认系统在等待已退出的 netbiosd。注销处理仍待修复。
+
+**R177i 记录**　[R177i](records/2026-12-28-r177i.md) 内屏零散更新不再反复延长 GPU 和内存加速。接电、解锁静止桌面复测，DDR 最高频驻留从 99.1172% 降至 0.1992%。移动窗口每秒交换 165.006 次，四段前台视频交付 1,444/1,444 帧。四轮休眠都恢复，一轮入睡前等待 30 秒。离电功耗未测。
 
 **R177h2 记录**　[R177h2](records/2026-12-28-r177h2.md) 修复息屏 AV1 首帧丢失和混合负载下的大缓冲分配失败。十次视频会话交付 2,664/2,664 帧，三轮视频、Metal、Linux 并发交付 1,080/1,080 帧。三轮 SS3 中，处理器子系统的休眠驻留占内核采样时间的 99.2653%。整机深睡和离电续航仍待验证。
 
@@ -676,7 +678,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177i](records/2026-12-28-r177i.md) Isolated internal display updates no longer renew long GPU and memory boosts. In a plugged-in idle desktop retest, DDR residency at the highest frequency fell from 99.1172% to 0.1992%. A moving window sustained 165.006 panel swaps per second. Four foreground videos delivered 1,444 of 1,444 frames. All four sleep cycles resumed, with one 30-second delay before sleep. Battery power remains unmeasured.
+**Last device test**　[R177j](records/2026-12-28-r177j.md) Moved board quiescence to the kernel sleep notification and removed redundant replies. Eight sleep cycles resumed with all cores and the panel online. A rapid repeat exposed a 30.005-second wait for a netbiosd process that had already exited. Pending requests for removed clients still need cleanup.
+
+**R177i baseline**　[R177i](records/2026-12-28-r177i.md) Isolated internal display updates no longer renew long GPU and memory boosts. In a plugged-in idle desktop retest, DDR residency at the highest frequency fell from 99.1172% to 0.1992%. A moving window sustained 165.006 panel swaps per second. Four foreground videos delivered 1,444 of 1,444 frames. All four sleep cycles resumed, with one 30-second delay before sleep. Battery power remains unmeasured.
 
 **R177h2 baseline**　[R177h2](records/2026-12-28-r177h2.md) Fixed AV1 first-frame loss with the panel off and large-buffer allocation failures under concurrent load. Ten seek sessions delivered 2,664 of 2,664 frames. Three concurrent AV1, Metal and Linux runs delivered 1,080 of 1,080 frames. APSS sleep accounted for 99.2653% of the sampled kernel intervals across three SS3 trials. Full system collapse and battery savings remain unverified.
 

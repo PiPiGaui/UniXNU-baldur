@@ -2,8 +2,8 @@
 /*
  * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
  * Native macOS System Sleep Phase 1 Coordinator (`platform-sleep=1`):
- *   - Registers IOPMrootDomain sleep/wake interest to quiesce/restore Display
- *     (LP DCS + DISP_CC clock gate), Adreno 840 GPU (IFPC OOB release), and CPUFreq.
+ *   - Quiesces the panel, GPU load vote, CPUFreq and ADSP at the kernel
+ *     sleep boundary. The GPU's steady PERF hold is independent of this vote.
  *   - Registers ArmCpu platform-sleep board callbacks + lock-free wake poll (500 ms by default)
  *     on PMK8850 PON_HLOS (0x013 reg 0x10 bit 7) and TLMM GPIO 65 (Hall lid sensor),
  *     without enabling forbidden TLMM summary GIC INTID 240.
@@ -78,6 +78,9 @@ static int             gPollMs = 0;
 static volatile uint32_t gSystemSleeping = 0U;
 static volatile uint32_t gWillSleepCount = 0U;
 static volatile uint32_t gDidWakeCount = 0U;
+static BaldurSleepCycle gPmCycle = {};
+static uint64_t gPmStart, gPrepareTick, gRestoreTick, gPmEnd;
+static uint32_t gPmCanceled;
 static uint64_t        gCntFrqHz = 19200000ULL;
 
 inline uint32_t mmioRd32(volatile uint8_t *base, uint32_t off)
@@ -174,9 +177,11 @@ static void sampleRsc(SleepRsc &r)
 static void preparePeerMap();
 static void resolveSleepPeers();
 static void sampleSleepPeers(bool entering);
+static inline uint64_t sleepSampleTick();
 
 void baldurSleepBoardPrepare(void)
 {
+	__atomic_store_n(&gPrepareTick, sleepSampleTick(), __ATOMIC_RELEASE);
 	sampleSleepPeers(true);
 	sampleRsc(gRsc.pre);
 	gWakeHw.lastWakeSrc = 0;
@@ -198,6 +203,7 @@ void baldurSleepBoardRestore(void)
 {
 	sampleSleepPeers(false);
 	sampleRsc(gRsc.post);
+	__atomic_store_n(&gRestoreTick, sleepSampleTick(), __ATOMIC_RELEASE);
 }
 
 int baldurSleepPollWake(void)
@@ -255,34 +261,42 @@ static void notifyAdsp(bool awake)
 IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
                                  IOService *provider, void *messageArgument, vm_size_t argSize)
 {
-	(void)target; (void)refCon; (void)provider; (void)argSize;
+	(void)target; (void)refCon; (void)provider; (void)messageArgument; (void)argSize;
+	/* Synchronous kernel interest. IOServicePM initializes returnValue to
+	 * zero and marks the reply complete on return. The argument points to
+	 * a notification structure, not an asynchronous powerRef. */
 	switch (messageType) {
-	case kIOMessageCanSystemSleep:
-		acknowledgeSleepWakeNotification(messageArgument);
-		return kIOReturnSuccess;
 	case kIOMessageSystemWillSleep:
+		if (!gPmCycle.transition(true)) break;
 		__atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
+		__atomic_store_n(&gPmStart, sleepSampleTick(), __ATOMIC_RELAXED);
+		__atomic_store_n(&gPrepareTick, 0ULL, __ATOMIC_RELAXED);
+		__atomic_store_n(&gRestoreTick, 0ULL, __ATOMIC_RELAXED);
+		__atomic_store_n(&gPmEnd, 0ULL, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&gWillSleepCount, 1U, __ATOMIC_RELAXED);
 		resolveSleepPeers();
 		notifyAdsp(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(true);
 		baldur_cpufreq_wake_now();
-		acknowledgeSleepWakeNotification(messageArgument);
-		return kIOReturnSuccess;
+		break;
+	case kIOMessageSystemWillNotSleep:
 	case kIOMessageSystemHasPoweredOn:
-		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELEASE);
+		if (!gPmCycle.transition(false)) break;
+		__atomic_store_n(&gPmEnd, sleepSampleTick(), __ATOMIC_RELEASE);
+		if (messageType == kIOMessageSystemWillNotSleep)
+			__atomic_fetch_add(&gPmCanceled, 1U, __ATOMIC_RELAXED);
 		__atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
 		notifyAdsp(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(false);
 		baldur_cpufreq_wake_now();
-		acknowledgeSleepWakeNotification(messageArgument);
-		return kIOReturnSuccess;
+		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELEASE);
+		break;
 	default:
-		acknowledgeSleepWakeNotification(messageArgument);
-		return kIOReturnSuccess;
+		break;
 	}
+	return kIOReturnSuccess;
 }
 
 void prepareWakePollHardware(void)
@@ -336,7 +350,10 @@ void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
 	preparePeerMap();
 	prepareRsc();
 	if (!gSleepNotifier) {
-		gSleepNotifier = registerSleepWakeInterest(&baldurSleepWakeInterest, nullptr, nullptr);
+		/* Legacy app notifications also fire at the start of DarkWake.
+		 * Wait for kernel clients so pending users of audio and graphics
+		 * can finish before we quiesce the hardware. */
+		gSleepNotifier = registerPrioritySleepWakeInterest(&baldurSleepWakeInterest, nullptr, nullptr);
 	}
 	if (armcpu_sleep_is_enabled && armcpu_sleep_is_enabled() != 0) {
 		if (armcpu_sleep_register) (void)armcpu_sleep_register(&gBaldurSleepBoard);
@@ -921,7 +938,8 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	    "enabled=%d notifier=%u will=%u woke=%u phase=%u entries=%u reason=%u last_intid=%u "
 	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d osi=%d "
 	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d tref=%u src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u "
-	    "ss3_ret=%u short=%u last_us=%u adsp_sleep=%d/%x/%u adsp_wake=%d/%x/%u",
+	    "ss3_ret=%u short=%u last_us=%u adsp_sleep=%d/%x/%u adsp_wake=%d/%x/%u "
+	    "pm_priority=1 pm_us=%llu/%llu pm_cancel=%u",
 	    en, gSleepNotifier ? 1U : 0U,
 	    __atomic_load_n(&gWillSleepCount, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDidWakeCount, __ATOMIC_RELAXED),
@@ -938,7 +956,12 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	    __atomic_load_n(&gAdspSuspend.sent, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gAdspResume.rc, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gAdspResume.value, __ATOMIC_RELAXED),
-	    __atomic_load_n(&gAdspResume.sent, __ATOMIC_RELAXED));
+	    __atomic_load_n(&gAdspResume.sent, __ATOMIC_RELAXED),
+	    (unsigned long long)baldur_sleep_stage_us(__atomic_load_n(&gPmStart, __ATOMIC_ACQUIRE),
+	        __atomic_load_n(&gPrepareTick, __ATOMIC_ACQUIRE), gCntFrqHz),
+	    (unsigned long long)baldur_sleep_stage_us(__atomic_load_n(&gRestoreTick, __ATOMIC_ACQUIRE),
+	        __atomic_load_n(&gPmEnd, __ATOMIC_ACQUIRE), gCntFrqHz),
+	    __atomic_load_n(&gPmCanceled, __ATOMIC_RELAXED));
 	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
 }
