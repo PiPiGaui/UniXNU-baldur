@@ -79,6 +79,10 @@ With `--paged`, the monitor enables stage 1 translation, instruction cache and d
 
 The driver takes the RX interrupt number from the Gunyah information area and requests an edge-triggered route. Only the caller reads queue messages. A sequence check closes the gap between an empty receive and blocking. A 1 ms timeout keeps the timed retry path available. The optional `--poll` flag selects the old fixed 1 ms wait per empty receive for that request, with either guest memory mode. It does not detach an already registered interrupt. The diagnostic reports `rx_intid` (zero for polling), route, delivered edges, blocking attempts, changes before blocking and timeout counts.
 
+When the screen is off, a synchronous program run requests a CPU frequency floor while the kernel is inside the VM operation. Both clusters can run the proxy vCPU. The adaptive governor uses one third of the highest OPP index, rounded up, subject to its battery and thermal limits. The request ends on return, including a failed or incomplete call. Use `--no-floor` to compare against the original policy. The screen-on path leaves the governor alone. The `vm_floor` field reports a request. Read `hw.baldur_cpufreq_diag` for the active flag and actual frequency readbacks.
+
+`hw.baldur_rm_status` reports elapsed microseconds by operation. `id_us` includes discovery of the local ID and allocation of the guest ID. `prep_us` includes memory allocation, zeroing, copying and synchronization. `share_us` excludes that preparation. Configuration and initialization have separate fields. `start_us` includes the resource query. `run_us` covers the vCPU calls and any waits between them. Exit and reset include their respective notifications. Reclaim includes result verification and release includes freeing the pages. A retry adds only time in the kernel to the existing counters. CLI host time also covers time outside these phases.
+
 For a second example, compile `guest-filter.c` using the same commands in place of `guest-hello.c`. It processes a grayscale image with 128 pixels per row and up to 128 rows.
 
 ### Running an ELF with initialized data and BSS

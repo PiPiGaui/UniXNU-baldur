@@ -20,11 +20,13 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 
 #include "../BaldurHardware.h"
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "../BaldurDpuDisplay/BaldurDpuProto.h"
 #include "BaldurCamClock.h"
+#include "BaldurCamFrame.h"
 #include "BaldurCamRaw.h"
 #include "BaldurCamera.h"
 #include "BaldurGc08a8.h"
@@ -234,13 +236,13 @@ static char gCamPhase0Report[768] = "";
 static char gCamPhase1Status[1152] = "phase1=idle";
 static IOLock *gCamPhase1Lock = nullptr;
 
-IOLock *getCamPhase1Lock(void)
+IOLock *getCamLock(IOLock **slot)
 {
-	IOLock *l = __atomic_load_n(&gCamPhase1Lock, __ATOMIC_ACQUIRE);
+	IOLock *l = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 	if (l) return l;
 	IOLock *cand = IOLockAlloc();
 	if (!cand) return nullptr;
-	if (!__atomic_compare_exchange_n(&gCamPhase1Lock, &l, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+	if (!__atomic_compare_exchange_n(slot, &l, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		IOLockFree(cand);
 		return l;
 	}
@@ -590,7 +592,18 @@ static void rawPhyStart(FrontReceiver &r)
 	for (unsigned off = 0x102c; off <= 0x1054; off += 4) rxWrite(p, off, 0);
 }
 
+struct CamQueue {
+	static constexpr uint32_t depth = 4;
+	IOLock *lock;
+	BaldurCamFrame *slots;
+	uint32_t session, published, read;
+};
+
+static IOLock *gFrameLock;
+static CamQueue *gFrames; // Protected by gFrameLock, owned by the synchronous writer.
+
 struct RawReport {
+	CamQueue *queue;
 	int attachRc;
 	uint32_t bank, slot, fault, global, top, done, rx, rdi, cci, stop, sampled, guard, levels;
 	uint16_t bars[8];
@@ -666,8 +679,22 @@ static bool rawCheckRows(uint8_t *va, RawReport &s, bool requeue)
 	return true;
 }
 
-static constexpr uint32_t kPreviewW = 640, kPreviewH = 480;
+static constexpr uint32_t kPreviewW = BALDUR_CAM_WIDTH, kPreviewH = BALDUR_CAM_HEIGHT;
 static constexpr size_t kPreviewBytes = kPreviewW * kPreviewH * 2U;
+static_assert(BALDUR_CAM_FRAMES == BALDUR_RAW_BURST &&
+              kPreviewBytes == sizeof(BaldurCamFrame::yuy2), "frame ABI");
+
+static void publishFrame(CamQueue &q, const uint8_t *packed, uint64_t done)
+{
+	IOLockLock(q.lock);
+	BaldurCamFrame &f = q.slots[q.published % CamQueue::depth];
+	f.id = { q.session, q.published + 1 };
+	f.doneTicks = done;
+	memcpy(f.yuy2, packed, kPreviewBytes);
+	++q.published;
+	IOLockWakeup(q.lock, &gFrames, false);
+	IOLockUnlock(q.lock);
+}
 
 /* BUF_DONE transfers this slot to the CPU. Finish reading it before
  * refreshing row markers or submitting its IOVA to the write master.
@@ -739,12 +766,14 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 		const bool refill = i + 2 < BALDUR_RAW_BURST;
 		if (!rawCheckRows(c.image[i & 1].va, s, refill)) return false;
 		++s.frames;
-		if (i + 1 == BALDUR_RAW_BURST) break;
 		if (refill) {
 			rxWrite(r.vfe, 0xd04, BALDUR_RAW_IOVA(i & 1U) >> 8);
 			rxWrite(r.csid, 0x118, 0x100);
 			rxWrite(r.csid, 0x11c, 1);
 		}
+		// Publish the converted copy only after verifying freshness and
+		// returning the DMA slot. Never stall CAMSS for a late consumer.
+		if (s.queue && preview) publishFrame(*s.queue, preview + (i ? kPreviewBytes : 0), now);
 	}
 	uint64_t elapsed;
 	absolutetime_to_nanoseconds(last - first, &elapsed);
@@ -1030,7 +1059,7 @@ extern "C" size_t
 baldur_cam_format_status(char *dst, size_t cap)
 {
 	if (!dst || cap == 0U) return 0U;
-	IOLock *l = getCamPhase1Lock();
+	IOLock *l = getCamLock(&gCamPhase1Lock);
 	if (!l) return strlcpy(dst, "phase1=unavailable", cap);
 	IOLockLock(l);
 	size_t n = strlcpy(dst, gCamPhase1Status, cap);
@@ -1038,12 +1067,11 @@ baldur_cam_format_status(char *dst, size_t cap)
 	return n;
 }
 
-extern "C" int
-baldur_cam_trigger_probe(int mode)
+static int runCamProbe(int mode, CamQueue *queue)
 {
 	if (mode < 1 || mode > 12) return EINVAL;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
-	IOLock *l = getCamPhase1Lock();
+	IOLock *l = getCamLock(&gCamPhase1Lock);
 	if (!l) return ENOMEM;
 	IOLockLock(l);
 
@@ -1066,6 +1094,7 @@ baldur_cam_trigger_probe(int mode)
 	baldur_cam_rx_clocks rxClk = {};
 	bool rxOn = false, resetOk = false, rawOk = false;
 	RawReport raw = {};
+	raw.queue = queue;
 	uint32_t pllBack = 0;
 	uint32_t pllMode = 0, pllOp = 0, pllL = 0, pllAlpha = 0, pllUser = 0;
 	uint32_t saved115 = 0U, saved116 = 0U;
@@ -1251,6 +1280,93 @@ teardown:
 	IOLockUnlock(l);
 	return ok ? 0 : EIO;
 }
+
+extern "C" int
+baldur_cam_trigger_probe(int mode)
+{
+	return runCamProbe(mode, nullptr);
+}
+
+static int produceFrames(IOLock *l, uint32_t session)
+{
+	const size_t bytes = CamQueue::depth * sizeof(BaldurCamFrame);
+	auto *slots = static_cast<BaldurCamFrame *>(IOMallocData(bytes));
+	if (!slots) return ENOMEM;
+	CamQueue q = {l, slots, session, 0, 0};
+	IOLockLock(l);
+	if (gFrames) {
+		IOLockUnlock(l);
+		IOFreeData(slots, bytes);
+		return EBUSY;
+	}
+	gFrames = &q;
+	IOLockUnlock(l);
+	int err = runCamProbe(12, &q);
+	// Hardware teardown and DMA unmap precede this bounded drain.
+	uint64_t limit;
+	clock_interval_to_deadline(500, NSEC_PER_MSEC, &limit);
+	IOLockLock(l);
+	while (!err && q.read < BALDUR_CAM_FRAMES) {
+		if (IOLockSleepDeadline(l, &gFrames, limit, THREAD_UNINT) == THREAD_TIMED_OUT &&
+		    q.read < BALDUR_CAM_FRAMES) err = ETIMEDOUT;
+	}
+	gFrames = nullptr;
+	IOLockWakeup(l, &gFrames, false);
+	IOLockUnlock(l);
+	IOFreeData(slots, bytes);
+	return err;
+}
+
+static int nextFrame(IOLock *l, BaldurCamRequest id, BaldurCamFrame *out)
+{
+	uint64_t limit;
+	clock_interval_to_deadline(2000, NSEC_PER_MSEC, &limit);
+	IOLockLock(l);
+	int err = 0;
+	for (;;) {
+		CamQueue *q = gFrames;
+		if (!q || q->session != id.session) { err = ENOENT; break; }
+		if (id.index != q->read + 1) { err = EINVAL; break; }
+		if (q->published >= id.index) {
+			const auto &f = q->slots[(id.index - 1) % CamQueue::depth];
+			if (f.id.index != id.index) { err = EOVERFLOW; break; }
+			memcpy(out, &f, sizeof(f));
+			q->read = id.index;
+			if (q->read == BALDUR_CAM_FRAMES) IOLockWakeup(l, &gFrames, false);
+			break;
+		}
+		int rc = IOLockSleepDeadline(l, &gFrames, limit, THREAD_INTERRUPTIBLE);
+		if (rc == THREAD_TIMED_OUT || rc == THREAD_INTERRUPTED) {
+			err = rc == THREAD_TIMED_OUT ? ETIMEDOUT : EINTR;
+			break;
+		}
+	}
+	IOLockUnlock(l);
+	return err;
+}
+
+static int cam_frame_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	BaldurCamRequest id;
+	if (!req->newptr) return req->oldptr ? EINVAL : SYSCTL_OUT(req, nullptr, sizeof(BaldurCamFrame));
+	if (req->newlen != sizeof(id)) return EINVAL;
+	int err = SYSCTL_IN(req, &id, sizeof(id));
+	if (err) return err;
+	if (!id.session || id.index > BALDUR_CAM_FRAMES) return EINVAL;
+	IOLock *l = getCamLock(&gFrameLock);
+	if (!l) return ENOMEM;
+	if (!id.index) return req->oldptr ? EINVAL : produceFrames(l, id.session);
+	if (!req->oldptr || req->oldlen < sizeof(BaldurCamFrame)) return EINVAL;
+	auto *frame = static_cast<BaldurCamFrame *>(IOMallocData(sizeof(BaldurCamFrame)));
+	if (!frame) return ENOMEM;
+	err = nextFrame(l, id, frame);
+	if (!err) err = SYSCTL_OUT(req, frame, sizeof(*frame));
+	IOFreeData(frame, sizeof(*frame));
+	return err;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_yuy2, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cam_frame_ctl, "S,BaldurCamFrame", "GC08A8 internal colour bars, 640x480 YUY2 burst");
 
 extern "C" void
 baldur_cam_get_info(struct BaldurCameraInfo *out)

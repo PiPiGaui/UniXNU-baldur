@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176g](records/2026-12-27-r176g.md) A840 在内屏息屏空闲后撤销带宽请求，10 次唤醒均恢复。Gunyah 实跑带可写数据与 BSS 的静态 ELF，50 次图像处理逐字节通过。GX 仍保持供电。
+**最近一次真机验证**　[R176h](records/2026-12-27-r176h.md) 前摄传感器彩条已进入 Core Media，16 次打开共 512 帧通过。息屏来宾 50 对往返中位耗时从 17.749 ms 降到 7.065 ms，45 对更快。尚未接入系统相机。
+
+**R176g 记录**　[R176g](records/2026-12-27-r176g.md) A840 在内屏息屏空闲后撤销带宽请求，10 次唤醒均恢复。Gunyah 实跑带可写数据与 BSS 的静态 ELF，50 次图像处理逐字节通过。GX 仍保持供电。
 
 **R176f 记录**　[R176f](records/2026-12-27-r176f.md) Gunyah 资源管理器收包改用中断。相同分页程序 50 对测试中，主机往返中位耗时从 13.012 ms 降到 2.372 ms，49 对更快，100 份输出全部相符。A840 保持供电。
 
@@ -618,7 +620,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176g](records/2026-12-27-r176g.md) The A840 released its idle bandwidth vote with the screen off and restored it on all ten wakes. A static ELF with writable data and BSS returned byte-exact results in 50 Gunyah runs. GX remains powered.
+**Last device test**　[R176h](records/2026-12-27-r176h.md) Core Media received 512 front sensor test frames across 16 opens. Median screen-off VM round trips fell from 17.749 ms to 7.065 ms across 50 pairs, with 45 wins. System camera registration is pending.
+
+**R176g baseline**　[R176g](records/2026-12-27-r176g.md) The A840 released its idle bandwidth vote with the screen off and restored it on all ten wakes. A static ELF with writable data and BSS returned byte-exact results in 50 Gunyah runs. GX remains powered.
 
 **R176f baseline**　[R176f](records/2026-12-27-r176f.md) Interrupt-driven Gunyah RM receive reduced median host round trips from 13.012 ms to 2.372 ms for the same paged program. It won 49 of 50 pairs and all outputs matched. A840 power remains held.
 

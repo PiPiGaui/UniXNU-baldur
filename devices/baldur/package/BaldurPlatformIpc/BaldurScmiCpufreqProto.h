@@ -146,6 +146,7 @@ int wuji_limits_capture(const struct wuji_scmi_transport *tr,
 #define WUJI_THERM_LIMITED            0x2U
 #define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_CPU_CAMERA_CONVERT       (1U << 15) /* streaming Bayer to YUY2 */
+#define WUJI_CPU_VM                   (1U << 16) /* synchronous guest and RM */
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
 #define WUJI_THERM_HOLD_COOL          (1U << 9)
 #define WUJI_THERM_DISP_ACTIVE        (1U << 10)

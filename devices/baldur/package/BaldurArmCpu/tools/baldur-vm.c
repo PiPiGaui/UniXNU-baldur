@@ -76,10 +76,11 @@ int main(int argc, char **argv)
 	for (; arg < argc; ++arg) {
 		if (!strcmp(argv[arg], "--paged")) flags |= BALDUR_VM_PAGED;
 		else if (!strcmp(argv[arg], "--poll")) flags |= BALDUR_VM_POLL;
+		else if (!strcmp(argv[arg], "--no-floor")) flags |= BALDUR_VM_NO_FLOOR;
 		else break;
 	}
 	if (arg + 1 != argc) {
-		fprintf(stderr, "Usage: %s [--paged] [--poll] guest.bin|guest.elf <input >output\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--paged] [--poll] [--no-floor] guest.bin|guest.elf <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;

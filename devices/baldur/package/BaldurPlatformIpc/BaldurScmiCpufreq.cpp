@@ -98,6 +98,7 @@ struct BaldurCpuFreqState {
 
 static BaldurCpuFreqState gCf = {};
 static uint32_t gCameraConvert;
+static uint32_t gVmActive;
 
 /* Both governors read one atomic policy word. Only govCallback owns gCf.gov's
  * thermal fields, so reconfiguring the thresholds does not reset hysteresis. */
@@ -372,6 +373,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	uint32_t gpuSub  = baldur_a840_issued ? baldur_a840_issued() : 0U;
 	uint32_t tflags  = 0U;
 	if (__atomic_load_n(&gCameraConvert, __ATOMIC_ACQUIRE)) tflags |= WUJI_CPU_CAMERA_CONVERT;
+	if (__atomic_load_n(&gVmActive, __ATOMIC_ACQUIRE)) tflags |= WUJI_CPU_VM;
 
 	static const uint32_t kTsensCnt[2] = { WUJI_TSENS1_COUNT, WUJI_TSENS3_COUNT };
 	int32_t hot[2] = { WUJI_TSENS_INVALID_DC, WUJI_TSENS_INVALID_DC };
@@ -829,6 +831,15 @@ baldur_cpufreq_camera_convert(bool active)
 }
 
 extern "C" void
+baldur_cpufreq_vm(bool active)
+{
+	// The RM lock serializes all callers. Do not extend the touch or
+	// display hold. The governor can see both active clients at once.
+	__atomic_store_n(&gVmActive, active ? 1U : 0U, __ATOMIC_RELEASE);
+	baldur_cpufreq_wake_now();
+}
+
+extern "C" void
 baldur_cpufreq_set_mode(uint32_t mode)
 {
 	if (mode > 3U) mode = 2U;
@@ -899,8 +910,9 @@ baldur_cpufreq_format_diag(char *buf, size_t cap)
 
 	const uint64_t live = __atomic_load_n(&gCpuFreqMHz, __ATOMIC_ACQUIRE);
 
-	DIAG_APPEND("ready=1 proto=0x%x mode=%u camera_convert=%u",
-	            gCf.protoVer, baldur_cpufreq_get_mode(), __atomic_load_n(&gCameraConvert, __ATOMIC_ACQUIRE));
+	DIAG_APPEND("ready=1 proto=0x%x mode=%u camera_convert=%u vm_active=%u",
+	            gCf.protoVer, baldur_cpufreq_get_mode(), __atomic_load_n(&gCameraConvert, __ATOMIC_ACQUIRE),
+	            __atomic_load_n(&gVmActive, __ATOMIC_ACQUIRE));
 
 	for (unsigned d = 0U; d < gCf.numDomains; d++) {
 		const struct wuji_scmi_domain &a = gCf.domains[d];

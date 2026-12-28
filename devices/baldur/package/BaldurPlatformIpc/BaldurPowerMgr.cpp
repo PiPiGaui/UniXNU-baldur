@@ -1568,7 +1568,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
     "Current EL and SMCCC vendor hypervisor identity");
 
 static IOLock *gBaldurRmLock = nullptr;
-static char gBaldurRmStatus[640] = "step=idle";
+static char gBaldurRmStatus[960] = "step=idle";
 
 static int
 rm_status_read SYSCTL_HANDLER_ARGS
@@ -1636,7 +1636,7 @@ vm_run_ctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_run,
     CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, vm_run_ctl, "S,BaldurVmReply", "Run a flat AArch64 workload in a Gunyah guest");
+    NULL, 0, vm_run_ctl, "S,BaldurVmReply", "Run an AArch64 workload in a Gunyah guest");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

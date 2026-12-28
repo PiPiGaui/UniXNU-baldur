@@ -868,9 +868,12 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		/* One 3264x2448 RAW10 slot is due back every 33 ms. At OPP0
 		 * the conversion alone takes 31 ms. Allow migration across
 		 * clusters, with battery and thermal limits still applied below. */
-		if (mode >= 2U && (thermal_flags & WUJI_CPU_CAMERA_CONVERT)) {
-			const uint32_t camera = (top + 2U) / 3U;
-			if (want < camera) want = camera;
+		/* A synchronous Gunyah call also needs CPU time for RM and the
+		 * proxy vCPU. Keep the normal policy when the display is on. */
+		if (mode >= 2U && ((thermal_flags & WUJI_CPU_CAMERA_CONVERT) ||
+		    (screen_off && (thermal_flags & WUJI_CPU_VM)))) {
+			const uint32_t floor = (top + 2U) / 3U;
+			if (want < floor) want = floor;
 		}
 
 		/* Hard cap on battery small cluster when not unlocked (applies even on screen-off

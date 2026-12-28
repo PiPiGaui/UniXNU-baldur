@@ -852,7 +852,8 @@ static void unpin(BaldurGuestRam *) {
 }
 static void check() {
     const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
-                             [](bool receive) {if (receive) ++rxWaits;}};
+                             [](bool receive) {if (receive) ++rxWaits;},
+                             []() -> uint64_t {static uint64_t us; return ++us;}};
     char status[512];
     auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
     assert(!test(1) && !allocations);
@@ -891,7 +892,11 @@ static void check() {
     memcpy(job.in.input, "input",5);
     auto app = [&]() {return probe.execute(ops,queues,8,status,sizeof(status),&job);};
     assert(!app() && probe.verified && job.out.outputBytes == 6 && !memcmp(job.out.output,"result",6));
-    job.in.flags = 8;
+    assert(probe.prepareUs == 1 && probe.phaseUs[BaldurRmProbe::Share] == 3 &&
+           probe.phaseUs[BaldurRmProbe::Run] == 1 && probe.phaseUs[BaldurRmProbe::Release] == 2);
+    job.in.flags = BALDUR_VM_NO_FLOOR;
+    assert(!app() && probe.verified && !job.sctlr);
+    job.in.flags = 16;
     assert(app() == EINVAL && allocations == releases);
     job.in.flags = BALDUR_VM_SEGMENTS;
     assert(app() == EINVAL && allocations == releases);
