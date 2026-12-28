@@ -6934,6 +6934,7 @@ gpu_sleep_bw0_ctl SYSCTL_HANDLER_ARGS
 	if (err || !req->newptr) return err;
 	if (val != 0 && val != 1) return EINVAL;
 	__atomic_store_n(&gpu_sleep_bw0, (uint32_t)val, __ATOMIC_RELEASE);
+	gpu_dcvs_wake(GPU_KICK_POWER);
 	return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_sleep_bw0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -7172,6 +7173,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint64_t ifpc_quiet_ns = 0, ifpc_last_resume_ns = 0;
 	uint32_t screenoff_clamp = 1u;
 	(void)PE_parse_boot_argn("baldur-a840-dcvs-screenoff", &screenoff_clamp, sizeof(screenoff_clamp));
+	/* Opt in only on the sleep trial. Keep PERF held. The normal vote
+	 * path restores bandwidth on any work, display wake or external DP. */
+	uint32_t sleep_bw = 0;
+	if (PE_parse_boot_argn("baldur-a840-sleep-bw0", &sleep_bw, sizeof(sleep_bw)))
+		__atomic_store_n(&gpu_sleep_bw0, sleep_bw == 1u, __ATOMIC_RELEASE);
 	/* Cap asleep (non-clamshell) GPU load to OPP10 (578 MHz / BW3) by default to
 	 * eliminate OPP1<->OPP18 current surges and asleep thermal runaway; 0 disables cap. */
 	uint32_t screenoff_max = MIN(10u, top);
@@ -7442,7 +7448,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const bool ifpc_live = (__atomic_load_n(&gpu_ifpc_boot, __ATOMIC_ACQUIRE) != 0u &&
 		    gpu_ifpc_pwrup_ready &&
 		    (__atomic_load_n(&gpu_oob_holds, __ATOMIC_ACQUIRE) & (GPU_OOB_HOLD_BOOT | GPU_OOB_HOLD_USER)) == 0u);
-		if (screen_off && !active && want == 1u && tick_ms >= 500u &&
+		if (screen_off && !active && !submitted && issued_now == retired_now &&
+		    want == 1u && tick_ms >= 500u &&
 		    !ifpc_live && __atomic_load_n(&gpu_sleep_bw0, __ATOMIC_ACQUIRE) != 0u) {
 			bw = 0u;
 			screen_off_idle_bw0 = true;

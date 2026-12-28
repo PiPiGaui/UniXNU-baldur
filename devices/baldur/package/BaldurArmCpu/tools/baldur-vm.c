@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Run a trusted flat guest workload. stdin and stdout are binary. */
+/* Run a trusted AArch64 workload. stdin and stdout are binary. */
 #include "../BaldurVm.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,57 @@ static uint32_t read_all(FILE *file, uint8_t *p, size_t capacity)
 	return (uint32_t)n;
 }
 
+/* Darwin does not ship <elf.h>. Only the little-endian ELF64 profile
+ * produced by guest-paged.ld is supported. No section table is needed. */
+struct elf_header {
+	uint8_t id[16];
+	uint16_t type, machine;
+	uint32_t version;
+	uint64_t entry, phoff, shoff;
+	uint32_t flags;
+	uint16_t size, entsize, count, shentsize, shnum, shstr;
+};
+struct elf_segment {
+	uint32_t type, flags;
+	uint64_t offset, va, pa, file, memory, align;
+};
+_Static_assert(sizeof(struct elf_header) == 64 && sizeof(struct elf_segment) == 56,
+               "ELF64 layout");
+
+static int read_image(FILE *file, struct BaldurVmRequest *req)
+{
+	uint8_t magic[4];
+	if (fread(magic, 1, 4, file) != 4 || fseek(file, 0, SEEK_SET)) return 0;
+	if (memcmp(magic, "\177ELF", 4)) {
+		if (!memcmp(magic, "\xcf\xfa\xed\xfe", 4)) return 0;
+		req->imageBytes = read_all(file, req->image, sizeof(req->image));
+		return req->imageBytes >= 4;
+	}
+	struct elf_header h;
+	struct elf_segment ph[2];
+	if (fread(&h, sizeof(h), 1, file) != 1 || memcmp(h.id + 4, "\2\1\1", 3) ||
+	    h.type != 2 || h.machine != 183 || h.version != 1 || h.entry != BALDUR_VM_ENTRY ||
+	    h.size != sizeof(h) || h.entsize != sizeof(*ph) || h.count != 2 ||
+	    h.phoff < sizeof(h) || h.phoff > LONG_MAX ||
+	    fseek(file, (long)h.phoff, SEEK_SET) || fread(ph, sizeof(*ph), 2, file) != 2) return 0;
+	for (unsigned i = 0; i < 2; ++i) {
+		const struct elf_segment *p = ph + i;
+		const uint32_t off = i ? BALDUR_VM_RX_BYTES : 0;
+		const uint32_t cap = i ? BALDUR_VM_RW_BYTES : BALDUR_VM_RX_BYTES;
+		if (p->type != 1 || p->flags != (i ? 6U : 5U) ||
+		    p->va != BALDUR_VM_ENTRY + off || p->pa != p->va ||
+		    !p->memory || p->memory > cap || p->file > p->memory ||
+		    (!i && p->file < 4) || p->file > BALDUR_VM_IMAGE - off ||
+		    p->offset > LONG_MAX || fseek(file, (long)p->offset, SEEK_SET) ||
+		    fread(req->image + off, 1, (size_t)p->file, file) != p->file) return 0;
+		// The request and the guest parcel both start zeroed, including
+		// the gap between segments and BSS beyond the file-backed data.
+		if (p->file) req->imageBytes = off + (uint32_t)p->file;
+	}
+	req->flags |= BALDUR_VM_PAGED | BALDUR_VM_SEGMENTS;
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t flags = 0;
@@ -27,7 +79,7 @@ int main(int argc, char **argv)
 		else break;
 	}
 	if (arg + 1 != argc) {
-		fprintf(stderr, "Usage: %s [--paged] [--poll] guest.bin <input >output\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--paged] [--poll] guest.bin|guest.elf <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;
@@ -37,11 +89,10 @@ int main(int argc, char **argv)
 	if (!image) { perror(path); return 2; }
 	request.version = BALDUR_VM_ABI;
 	request.flags = flags;
-	request.imageBytes = read_all(image, request.image, sizeof(request.image));
+	const int valid = read_image(image, &request);
 	fclose(image);
-	if (request.imageBytes < 4 || !memcmp(request.image, "\177ELF", 4) ||
-	    !memcmp(request.image, "\xcf\xfa\xed\xfe", 4)) {
-		fprintf(stderr, "Expected a flat AArch64 image\n");
+	if (!valid) {
+		fprintf(stderr, "Expected a flat AArch64 image or a static ELF linked with guest-paged.ld\n");
 		return 2;
 	}
 	request.inputBytes = read_all(stdin, request.input, sizeof(request.input));

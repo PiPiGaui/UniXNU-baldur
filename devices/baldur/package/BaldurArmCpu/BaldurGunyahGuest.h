@@ -560,7 +560,9 @@ struct BaldurVmJob {
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {
-	return in.version == BALDUR_VM_ABI && !(in.flags & ~(BALDUR_VM_PAGED | BALDUR_VM_POLL)) &&
+	const uint32_t known = BALDUR_VM_PAGED | BALDUR_VM_POLL | BALDUR_VM_SEGMENTS;
+	if ((in.flags & BALDUR_VM_SEGMENTS) && !(in.flags & BALDUR_VM_PAGED)) return false;
+	return in.version == BALDUR_VM_ABI && !(in.flags & ~known) &&
 	       in.imageBytes >= 4U &&
 	       in.imageBytes <= BALDUR_VM_IMAGE && in.inputBytes <= BALDUR_VM_IO;
 }
@@ -575,7 +577,11 @@ static_assert(kAppText + BALDUR_VM_IMAGE <= kAppTables &&
               kAppTables + 0x3000 <= kAppClean &&
               kAppClean + BALDUR_VM_IO <= 0xe0000, "guest table layout");
 
-static inline void baldur_vm_pages(uint8_t *data)
+static_assert(kBaldurGuestBase + kAppText == BALDUR_VM_ENTRY &&
+              kAppText + BALDUR_VM_RX_BYTES + BALDUR_VM_RW_BYTES == kAppTables &&
+              BALDUR_VM_RX_BYTES < BALDUR_VM_IMAGE, "segmented guest layout");
+
+static inline void baldur_vm_pages(uint8_t *data, bool segments)
 {
 	constexpr uint64_t pxn = 1ULL << 53, uxn = 1ULL << 54;
 	constexpr uint64_t kernelData = pxn | uxn, userData = kernelData | 0x40;
@@ -598,7 +604,15 @@ static inline void baldur_vm_pages(uint8_t *data)
 	map(0x7000, 0x7000, 4096, userText);
 	map(kAppInput, kAppInput, BALDUR_VM_IO, userData | 0x80);
 	map(kAppOutput, kAppOutput, BALDUR_VM_IO, userData);
-	map(kAppText, kAppText, BALDUR_VM_IMAGE, userText);
+	if (segments) {
+		// The userspace loader prepares a flat image. Only this fixed
+		// boundary is accepted, never guest-supplied page descriptors.
+		const uint32_t writable = kAppText + BALDUR_VM_RX_BYTES;
+		map(kAppText, kAppText, BALDUR_VM_RX_BYTES, userText);
+		map(writable, writable, BALDUR_VM_RW_BYTES, userData);
+	} else {
+		map(kAppText, kAppText, BALDUR_VM_IMAGE, userText);
+	}
 	// Kernel-only alias for the final clean to PoC, independent of PAN.
 	map(kAppClean, kAppOutput, BALDUR_VM_IO, kernelData);
 	map(0xe0000, 0xe0000, 0x10000, userData);
@@ -618,7 +632,7 @@ static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
 	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
 	const uint32_t paged = in.flags & BALDUR_VM_PAGED;
 	memcpy(data + kBaldurGuestMailbox + 48, &paged, sizeof(paged));
-	if (paged) baldur_vm_pages(data);
+	if (paged) baldur_vm_pages(data, (in.flags & BALDUR_VM_SEGMENTS) != 0);
 }
 
 static inline bool baldur_vm_result(BaldurVmJob &job, const uint32_t *box, uint32_t input)
