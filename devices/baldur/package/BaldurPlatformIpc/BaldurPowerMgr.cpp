@@ -25,6 +25,7 @@
 #include "BaldurGccArbiter.h"
 #include "BaldurGeniI2c.h"
 #include "BaldurPlatformIpc.h"
+#include "../BaldurArmCpu/BaldurVm.h"
 #include "BaldurQcomRpmh.h"
 #include "BaldurQcomSmem.h"
 #include "BaldurUfsFat.h"
@@ -1604,6 +1605,38 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_status,
 SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 current ID, 2 dynamic ID, 3 share RAM, 4 init VM, 5 run fixed guest, 6 EL0 task and virtual timer, 7 virtual IRQ");
+
+// One write plus a result in the same system call. The existing RM mutex
+// serializes diagnostics and jobs. Copy in and out without holding it.
+static int
+vm_run_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	if (!req->newptr) {
+		if (req->oldptr) return EINVAL;
+		return SYSCTL_OUT(req, nullptr, sizeof(BaldurVmReply));
+	}
+	if (!req->oldptr || req->oldlen < sizeof(BaldurVmReply) ||
+	    req->newlen != sizeof(BaldurVmRequest)) return EINVAL;
+	IOLock *l = getAtomicLock(&gBaldurRmLock);
+	if (!l) return ENOMEM;
+	auto *request = static_cast<BaldurVmRequest *>(IOMallocZeroData(sizeof(BaldurVmRequest)));
+	if (!request) return ENOMEM;
+	auto *reply = static_cast<BaldurVmReply *>(IOMallocZeroData(sizeof(BaldurVmReply)));
+	int err = reply ? SYSCTL_IN(req, request, sizeof(*request)) : ENOMEM;
+	if (!err) {
+		IOLockLock(l);
+		err = baldur_vm_run(request, reply, gBaldurRmStatus, sizeof(gBaldurRmStatus));
+		IOLockUnlock(l);
+		if (!err) err = SYSCTL_OUT(req, reply, sizeof(*reply));
+	}
+	if (reply) IOFreeData(reply, sizeof(*reply));
+	IOFreeData(request, sizeof(*request));
+	return err;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_run,
+    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, vm_run_ctl, "S,BaldurVmReply", "Run a flat AArch64 workload in a Gunyah guest");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

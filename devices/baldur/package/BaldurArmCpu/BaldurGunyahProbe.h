@@ -6,7 +6,7 @@
 #include "BaldurGunyahGuest.h"
 
 /* The host binds allocation and the three documented Gunyah operations.
- * No raw mapping, hypercall, VMID or payload is accepted from a caller. */
+ * No raw mapping, hypercall or VMID is accepted from a caller. */
 struct BaldurGuestRam {
 	void *owner;
 	uint8_t *data;
@@ -43,6 +43,7 @@ struct BaldurRmProbe {
 	uint32_t runs, runState, exitType, vmStatus, el, value, verified;
 	BaldurGuestResult task;
 	BaldurGuestInterrupt irq;
+	BaldurVmJob *app;
 	int runRc, tx, rx;
 	uint32_t error, size, other, polls, notifications;
 	BaldurRmHeader pending;
@@ -175,7 +176,8 @@ struct BaldurRmProbe {
 			memcpy(ram.data, &input, sizeof(input));
 		} else {
 			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
-			if (mode >= 6) baldur_guest_task(ram.data, input, mode == 7);
+			if (mode == 8) baldur_vm_prepare(ram.data, app->in);
+			else if (mode >= 6) baldur_guest_task(ram.data, input, mode == 7);
 			else memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
 			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
 		}
@@ -197,6 +199,13 @@ struct BaldurRmProbe {
 			ops.sync(ram.data + kGuestOutput, kGuestWords * sizeof(uint32_t));
 			result = task.check(ram.data, box, input);
 		} else if (mode == 7) result = irq.check(box, input);
+		else if (mode == 8) {
+			result = !firstError && baldur_vm_result(*app, box, input);
+			if (result && app->out.outputBytes) {
+				ops.sync(ram.data + kAppOutput, app->out.outputBytes);
+				memcpy(app->out.output, ram.data + kAppOutput, app->out.outputBytes);
+			}
+		}
 		verified = !firstError && box[0] == input && (mode < 5 ?
 		           el == 0 && value == 0 : started && runs && exited &&
 		           el == 4 && result);
@@ -283,7 +292,7 @@ struct BaldurRmProbe {
 			break;
 		case Run:
 			*where = "vcpu";
-			for (; runs < 64;) {
+			for (; runs < (mode == 8 ? 1024U : 64U);) {
 				++runs;
 				runRc = ops.run(vcpu, &runState);
 				if (runRc) return EIO;
@@ -340,15 +349,18 @@ struct BaldurRmProbe {
 	}
 
 	int execute(const BaldurRmOps &ops, const BaldurRmInfo &rm, int requested,
-	            char *buf, size_t cap)
+	            char *buf, size_t cap, BaldurVmJob *job = nullptr)
 	{
-		if (requested < 1 || requested > 7 || !buf || !cap) return EINVAL;
-		if (phase != Idle && requested != mode) return EBUSY;
+		if (requested < 1 || requested > 8 || !buf || !cap ||
+		    (requested == 8) != (job != nullptr) || (job && !baldur_vm_valid(job->in))) return EINVAL;
+		if (phase != Idle && (requested != mode || app != job)) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
 			memset(this, 0, sizeof(*this));
 			seq = saved;
 			mode = requested;
+			app = job;
+			if (app) memset(&app->out, 0, sizeof(app->out));
 			phase = Query;
 		}
 		int rc = 0;
@@ -394,6 +406,12 @@ struct BaldurRmProbe {
 			snprintf(buf + written, cap - written,
 			         " hz=%u ctl=%x ticks=%u iar=%u irqs=%u origin=%x gicd=%x enable=%x",
 			         irq.hz, irq.ctl, irq.ticks, irq.iar, irq.count, irq.origin, irq.gicd, irq.enable);
+		if (mode == 8 && written > 0 && static_cast<size_t>(written) < cap)
+			snprintf(buf + written, cap - written,
+			         " hz=%u ticks=%u reason=%u detail=%x origin=%x image_bytes=%u input_bytes=%u output_bytes=%u",
+			         app->out.hz, app->out.ticks, app->out.reason, app->out.detail, app->out.origin,
+			         app->in.imageBytes, app->in.inputBytes, app->out.outputBytes);
+		if (phase == Idle) app = nullptr;
 		return rc;
 	}
 };

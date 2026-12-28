@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176c1](records/2026-12-27-r176c1.md) 前摄 3264×2448 RAW10 转 640×480 YUY2 已能逐帧完成，熄屏与亮屏均通过。传感器内置彩条累计 768 帧，组内输出速率 30.245 帧/秒。A840 持电时通过主机侧计数器刷新。
+**最近一次真机验证**　[R176d](records/2026-12-27-r176d.md) Y700 已能从命令行提交独立 AArch64 来宾程序。原厂 Gunyah 虚拟机内完成中文回传和 128×128 灰度图处理各 50 次，结果逐字节相符。XNU 仍在 EL1，未接通苹果 Hypervisor.framework。
+
+**R176c1 记录**　[R176c1](records/2026-12-27-r176c1.md) 前摄 3264×2448 RAW10 转 640×480 YUY2 已能逐帧完成，熄屏与亮屏均通过。传感器内置彩条累计 768 帧，组内输出速率 30.245 帧/秒。A840 持电时通过主机侧计数器刷新。
 
 **R176b 记录**　[R176b](records/2026-12-27-r176b.md) Gunyah 的 EL1 来宾在 SS3 前后共 100 次正确收到虚拟定时器中断并返回。前摄红绿蓝和彩条 12 组共 384 帧验证了 RGGB，取流 30.261 帧/秒，每组转换一帧。已确认 A840 固件会检查隔离和计数器刷新条件，GX 仍保持供电。
 
@@ -610,7 +612,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176c1](records/2026-12-27-r176c1.md) The front camera converted every 3264×2448 RAW10 frame to 640×480 YUY2. Sensor test bars passed with the screen on and off, with 768 frames at 30.245 output frames/s within bursts. The A840 completed a host counter flush with power held.
+**Last device test**　[R176d](records/2026-12-27-r176d.md) The Y700 now runs separate AArch64 programs in a Gunyah VM from a macOS command line. Fifty UTF-8 responses and fifty 128×128 grayscale filter outputs passed byte comparisons across SS3. XNU runs at EL1. Hypervisor.framework remains unavailable.
+
+**R176c1 baseline**　[R176c1](records/2026-12-27-r176c1.md) The front camera converted every 3264×2448 RAW10 frame to 640×480 YUY2. Sensor test bars passed with the screen on and off, with 768 frames at 30.245 output frames/s within bursts. The A840 completed a host counter flush with power held.
 
 **R176b baseline**　[R176b](records/2026-12-27-r176b.md) A fixed Gunyah EL1 guest took and returned from a virtual timer interrupt in 100 runs across SS3. Front sensor tests confirmed RGGB in 384 RAW10 frames at 30.261 frames/s with one conversion per burst. The A840 firmware state matched the fence and counter flush paths. GX stays powered.
 
