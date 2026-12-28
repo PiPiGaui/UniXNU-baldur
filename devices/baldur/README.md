@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176h](records/2026-12-27-r176h.md) 前摄传感器彩条已进入 Core Media，16 次打开共 512 帧通过。息屏来宾 50 对往返中位耗时从 17.749 ms 降到 7.065 ms，45 对更快。尚未接入系统相机。
+**最近一次真机验证**　[R176i](records/2026-12-27-r176i.md) 前摄彩条单次取流已到 900 帧，7 组 2507 帧合计 30.262 帧/秒。阻塞恢复、SS3、Metal 与 12 次来宾任务通过。A840 完整断电和系统相机仍待验证。
+
+**R176h 记录**　[R176h](records/2026-12-27-r176h.md) 前摄传感器彩条已进入 Core Media，16 次打开共 512 帧通过。息屏来宾 50 对往返中位耗时从 17.749 ms 降到 7.065 ms，45 对更快。尚未接入系统相机。
 
 **R176g 记录**　[R176g](records/2026-12-27-r176g.md) A840 在内屏息屏空闲后撤销带宽请求，10 次唤醒均恢复。Gunyah 实跑带可写数据与 BSS 的静态 ELF，50 次图像处理逐字节通过。GX 仍保持供电。
 
@@ -620,7 +622,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176h](records/2026-12-27-r176h.md) Core Media received 512 front sensor test frames across 16 opens. Median screen-off VM round trips fell from 17.749 ms to 7.065 ms across 50 pairs, with 45 wins. System camera registration is pending.
+**Last device test**　[R176i](records/2026-12-27-r176i.md) The front sensor test pattern reached 900 frames per session, with 2,507 frames at 30.262 fps overall. Queue overrun recovery, SS3, Metal and 12 guest runs passed. Full GX power collapse and system camera integration remain open.
+
+**R176h baseline**　[R176h](records/2026-12-27-r176h.md) Core Media received 512 front sensor test frames across 16 opens. Median screen-off VM round trips fell from 17.749 ms to 7.065 ms across 50 pairs, with 45 wins. System camera registration is pending.
 
 **R176g baseline**　[R176g](records/2026-12-27-r176g.md) The A840 released its idle bandwidth vote with the screen off and restored it on all ten wakes. A static ELF with writable data and BSS returned byte-exact results in 50 Gunyah runs. GX remains powered.
 

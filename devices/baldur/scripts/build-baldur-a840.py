@@ -9,6 +9,7 @@ from framework/drivers/Adreno740 and runtime NGPUADD2 firmware loading via Baldu
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,27 @@ from baldur_archive_util import (
     pack_archive_and_invalidate,
     resolve_context,
 )
+
+
+def check_mmio(obj: Path) -> None:
+    """W01 for the barrier-delimited gpu_rd and gpu_wr accessors only."""
+    asm = subprocess.check_output(["xcrun", "llvm-objdump", "-d", str(obj)], text=True)
+    lines = [line.strip() for line in asm.splitlines()]
+    reads = writes = 0
+    for i, ins in enumerate(lines):
+        if re.search(r"\bdmb\s+oshld$", ins):
+            if not i or not re.search(r"\bldr\s+w(?:\d+|zr),\s*\[x\d+\]$", lines[i - 1]):
+                raise SystemExit(f"W01: expected a single MMIO load before {ins}")
+            reads += 1
+        if re.search(r"\bdmb\s+oshst$", ins):
+            if (i + 2 >= len(lines)
+                    or not re.search(r"\bstr\s+w(?:\d+|zr),\s*\[x\d+\]$", lines[i + 1])
+                    or not re.search(r"\bdsb\s+osh$", lines[i + 2])):
+                raise SystemExit(f"W01: expected a single MMIO store and DSB after {ins}")
+            writes += 1
+    if not reads or not writes:
+        raise SystemExit(f"W01: missing register accessors in {obj}")
+    print(f"W01 {obj.name}: {reads} MMIO loads and {writes} stores")
 
 
 def main() -> None:
@@ -83,6 +105,8 @@ def main() -> None:
         if res.returncode:
             raise SystemExit(f"{path.name} compile failed:\n{res.stdout[-6000:]}")
         target.check_object(obj.read_bytes(), path.name)
+        if path.name == "BaldurA840Core.c":
+            check_mmio(obj)
         if path.name == "BaldurA840Accel.cpp":
             late = obj.with_suffix(".late.o")
             defer_constructor(obj, late, "__GLOBAL__sub_I_BaldurA840Accel.cpp")

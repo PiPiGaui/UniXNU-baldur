@@ -12,13 +12,14 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-struct producer { uint32_t session; int error; };
+struct producer { uint32_t session, count; int error; };
 
 static void *capture(void *arg)
 {
 	struct producer *p = arg;
-	struct BaldurCamRequest id = { p->session, 0 };
-	if (sysctlbyname(BALDUR_CAM_FRAME_CTL, NULL, NULL, &id, sizeof(id))) p->error = errno;
+	struct BaldurCamStart start = {{ p->session, 0 }, p->count};
+	const size_t n = p->count == BALDUR_CAM_FRAMES ? sizeof(start.id) : sizeof(start);
+	if (sysctlbyname(BALDUR_CAM_FRAME_CTL, NULL, NULL, &start, n)) p->error = errno;
 	return NULL;
 }
 
@@ -92,13 +93,22 @@ static int consume(CMSampleBufferRef buf, const struct BaldurCamFrame *f, int64_
 
 int main(int argc, char **argv)
 {
-	const int stream = argc == 2 && !strcmp(argv[1], "--stdout");
-	if ((argc != 1 && !stream) || (stream && isatty(STDOUT_FILENO))) {
-		fprintf(stderr, "Usage: %s [--stdout > bars.yuy2]\n", argv[0]);
+	unsigned long count = BALDUR_CAM_FRAMES;
+	int stream = 0;
+	for (int i = 1; i < argc; ++i) {
+		if (!strcmp(argv[i], "--stdout")) stream = 1;
+		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+			char *end;
+			count = strtoul(argv[++i], &end, 10);
+			if (*end || count < 2 || count > BALDUR_CAM_MAX_FRAMES) { count = 0; break; }
+		} else { count = 0; break; }
+	}
+	if (!count || (stream && isatty(STDOUT_FILENO))) {
+		fprintf(stderr, "Usage: %s [--frames 2..%u] [--stdout > bars.yuy2]\n", argv[0], BALDUR_CAM_MAX_FRAMES);
 		return 2;
 	}
 	static struct BaldurCamFrame frame;
-	struct producer producer = {arc4random() | 1U, 0};
+	struct producer producer = {arc4random() | 1U, (uint32_t)count, 0};
 	mach_timebase_info_data_t timebase;
 	if (mach_timebase_info(&timebase) || !timebase.denom) return 1;
 	pthread_t writer;
@@ -106,7 +116,7 @@ int main(int argc, char **argv)
 	uint64_t first = 0, last = 0, span = 0;
 	int err = 0;
 	unsigned i;
-	for (i = 1; i <= BALDUR_CAM_FRAMES; ++i) {
+	for (i = 1; i <= producer.count; ++i) {
 		err = receive(&frame, (struct BaldurCamRequest){producer.session, i});
 		if (err) break;
 		if (frame.doneTicks <= last) { err = EIO; break; }

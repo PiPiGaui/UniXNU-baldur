@@ -596,7 +596,8 @@ struct CamQueue {
 	static constexpr uint32_t depth = 4;
 	IOLock *lock;
 	BaldurCamFrame *slots;
-	uint32_t session, published, read;
+	uint32_t session, count, published, read;
+	bool overrun;
 };
 
 static IOLock *gFrameLock;
@@ -684,9 +685,17 @@ static constexpr size_t kPreviewBytes = kPreviewW * kPreviewH * 2U;
 static_assert(BALDUR_CAM_FRAMES == BALDUR_RAW_BURST &&
               kPreviewBytes == sizeof(BaldurCamFrame::yuy2), "frame ABI");
 
-static void publishFrame(CamQueue &q, const uint8_t *packed, uint64_t done)
+static bool publishFrame(CamQueue &q, const uint8_t *packed, uint64_t done)
 {
 	IOLockLock(q.lock);
+	if (q.published - q.read >= CamQueue::depth) {
+		// The reader stopped or fell behind. End this burst via the
+		// normal drain and SMMU detach instead of overwriting a slot.
+		q.overrun = true;
+		IOLockWakeup(q.lock, &gFrames, false);
+		IOLockUnlock(q.lock);
+		return false;
+	}
 	BaldurCamFrame &f = q.slots[q.published % CamQueue::depth];
 	f.id = { q.session, q.published + 1 };
 	f.doneTicks = done;
@@ -694,6 +703,7 @@ static void publishFrame(CamQueue &q, const uint8_t *packed, uint64_t done)
 	++q.published;
 	IOLockWakeup(q.lock, &gFrames, false);
 	IOLockUnlock(q.lock);
+	return true;
 }
 
 /* BUF_DONE transfers this slot to the CPU. Finish reading it before
@@ -724,8 +734,9 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
                      uint8_t *preview)
 {
 	uint64_t first = 0, last = 0, firstOutput = 0;
+	const unsigned count = s.queue ? s.queue->count : BALDUR_RAW_BURST;
 	// The two initial addresses have been queued. RDI0 consumes in FIFO order.
-	for (unsigned i = 0; i < BALDUR_RAW_BURST; ++i) {
+	for (unsigned i = 0; i < count; ++i) {
 		*step = "burst-done";
 		uint64_t limit;
 		nanoseconds_to_absolutetime(250000000ULL, &limit);
@@ -750,7 +761,7 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 		last = now;
 		// Ack before processing. The other slot may complete while the CPU
 		// is converting this frame. Do not clear its completion on refill.
-		if (i + 1 < BALDUR_RAW_BURST) {
+		if (i + 1 < count) {
 			const uint32_t top = rxRead(r.csid, 0x180), rdi = rxRead(r.csid, 0x224);
 			if (top == UINT32_MAX || rdi == UINT32_MAX) return false;
 			rxWrite(r.csid, 0x188, top);
@@ -763,7 +774,7 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 			if (!rawConvertBars(c.image[i & 1].va, preview, s, firstOutput)) return false;
 		}
 		*step = "burst-rows";
-		const bool refill = i + 2 < BALDUR_RAW_BURST;
+		const bool refill = i + 2 < count;
 		if (!rawCheckRows(c.image[i & 1].va, s, refill)) return false;
 		++s.frames;
 		if (refill) {
@@ -773,12 +784,15 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 		}
 		// Publish the converted copy only after verifying freshness and
 		// returning the DMA slot. Never stall CAMSS for a late consumer.
-		if (s.queue && preview) publishFrame(*s.queue, preview + (i ? kPreviewBytes : 0), now);
+		if (s.queue && preview && !publishFrame(*s.queue, preview + (i ? kPreviewBytes : 0), now)) {
+			*step = "reader-overrun";
+			return false;
+		}
 	}
 	uint64_t elapsed;
 	absolutetime_to_nanoseconds(last - first, &elapsed);
 	s.spanUs = static_cast<uint32_t>(elapsed / 1000ULL);
-	return s.spanUs && s.frames == BALDUR_RAW_BURST;
+	return s.spanUs && s.frames == count;
 }
 
 /* YUY2 has independent luma values per pixel and averages each pair
@@ -862,7 +876,7 @@ static bool rawPreview(RawContext &ctx, RawReport &s, uint8_t *preview)
 		}
 	}
 	if (!preview) IOFreeData(yuy, cap);
-	return rc == 0 && (!preview || (s.converted == BALDUR_RAW_BURST && s.outputUs && !s.changes));
+	return rc == 0 && (!preview || (s.converted == s.frames && s.outputUs && !s.changes));
 }
 
 static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
@@ -1277,8 +1291,9 @@ teardown:
 	if (IOService *res = IOService::getResourceService()) {
 		res->setProperty("BaldurCamPhase1", gCamPhase1Status);
 	}
+	const bool overrun = queue && queue->overrun && !raw.held && !strcmp(step, "reader-overrun");
 	IOLockUnlock(l);
-	return ok ? 0 : EIO;
+	return ok ? 0 : (overrun ? EOVERFLOW : EIO);
 }
 
 extern "C" int
@@ -1287,12 +1302,12 @@ baldur_cam_trigger_probe(int mode)
 	return runCamProbe(mode, nullptr);
 }
 
-static int produceFrames(IOLock *l, uint32_t session)
+static int produceFrames(IOLock *l, uint32_t session, uint32_t count)
 {
 	const size_t bytes = CamQueue::depth * sizeof(BaldurCamFrame);
 	auto *slots = static_cast<BaldurCamFrame *>(IOMallocData(bytes));
 	if (!slots) return ENOMEM;
-	CamQueue q = {l, slots, session, 0, 0};
+	CamQueue q = {l, slots, session, count, 0, 0, false};
 	IOLockLock(l);
 	if (gFrames) {
 		IOLockUnlock(l);
@@ -1306,9 +1321,9 @@ static int produceFrames(IOLock *l, uint32_t session)
 	uint64_t limit;
 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &limit);
 	IOLockLock(l);
-	while (!err && q.read < BALDUR_CAM_FRAMES) {
+	while (!err && q.read < q.count) {
 		if (IOLockSleepDeadline(l, &gFrames, limit, THREAD_UNINT) == THREAD_TIMED_OUT &&
-		    q.read < BALDUR_CAM_FRAMES) err = ETIMEDOUT;
+		    q.read < q.count) err = ETIMEDOUT;
 	}
 	gFrames = nullptr;
 	IOLockWakeup(l, &gFrames, false);
@@ -1326,13 +1341,14 @@ static int nextFrame(IOLock *l, BaldurCamRequest id, BaldurCamFrame *out)
 	for (;;) {
 		CamQueue *q = gFrames;
 		if (!q || q->session != id.session) { err = ENOENT; break; }
-		if (id.index != q->read + 1) { err = EINVAL; break; }
+		if (q->overrun) { err = EOVERFLOW; break; }
+		if (id.index != q->read + 1 || id.index > q->count) { err = EINVAL; break; }
 		if (q->published >= id.index) {
 			const auto &f = q->slots[(id.index - 1) % CamQueue::depth];
 			if (f.id.index != id.index) { err = EOVERFLOW; break; }
 			memcpy(out, &f, sizeof(f));
 			q->read = id.index;
-			if (q->read == BALDUR_CAM_FRAMES) IOLockWakeup(l, &gFrames, false);
+			if (q->read == q->count) IOLockWakeup(l, &gFrames, false);
 			break;
 		}
 		int rc = IOLockSleepDeadline(l, &gFrames, limit, THREAD_INTERRUPTIBLE);
@@ -1348,15 +1364,18 @@ static int nextFrame(IOLock *l, BaldurCamRequest id, BaldurCamFrame *out)
 static int cam_frame_ctl SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	BaldurCamRequest id;
+	BaldurCamStart start = {{0, 0}, BALDUR_CAM_FRAMES};
+	const auto &id = start.id;
 	if (!req->newptr) return req->oldptr ? EINVAL : SYSCTL_OUT(req, nullptr, sizeof(BaldurCamFrame));
-	if (req->newlen != sizeof(id)) return EINVAL;
-	int err = SYSCTL_IN(req, &id, sizeof(id));
+	if (req->newlen != sizeof(id) && req->newlen != sizeof(start)) return EINVAL;
+	int err = SYSCTL_IN(req, &start, req->newlen);
 	if (err) return err;
-	if (!id.session || id.index > BALDUR_CAM_FRAMES) return EINVAL;
+	if (!id.session || id.index > BALDUR_CAM_MAX_FRAMES ||
+	    (id.index && req->newlen != sizeof(id)) ||
+	    start.count < 2 || start.count > BALDUR_CAM_MAX_FRAMES) return EINVAL;
 	IOLock *l = getCamLock(&gFrameLock);
 	if (!l) return ENOMEM;
-	if (!id.index) return req->oldptr ? EINVAL : produceFrames(l, id.session);
+	if (!id.index) return req->oldptr ? EINVAL : produceFrames(l, id.session, start.count);
 	if (!req->oldptr || req->oldlen < sizeof(BaldurCamFrame)) return EINVAL;
 	auto *frame = static_cast<BaldurCamFrame *>(IOMallocData(sizeof(BaldurCamFrame)));
 	if (!frame) return ENOMEM;
