@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176l (records/2026-12-27-r176l.md) 沿用 R176k 和 R176k1，未改变启动或视频开关。baldur-av1-probe 强制硬解，按格式查询结果复用或重建会话。",
   "R176k1 (records/2026-12-27-r176k1.md) hw.baldur_gpu_ifpc=7 仅在息屏空闲且持有 PERF 时对照恢复表。hw.baldur_ifpc_trace 分别展示前次与当前窗口。日用仍为 0。",
   "R176j (records/2026-12-27-r176j.md) baldur-vm --rtos 选择带 BRT1 标记的可信 EL1 来宾系统，与普通 EL0 和 --paged 分开。默认程序入口和内核启动参数不变。",
   "R176i (records/2026-12-27-r176i.md) 试验内核启用 baldur-a840-gmu-init=1，保留 IFPC 持电默认值。前摄新增可选 --frames 2..900，原接口仍为 32 帧。",
@@ -334,6 +335,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176l (records/2026-12-27-r176l.md) 两次 AV1 验收后内屏均为 165 Hz 档，采样 163.667 和 163.884 Hz，ur=0/0。",
   "R176k1 (records/2026-12-27-r176k1.md) 内屏模式 3，接电 SS3 后 165 Hz 档采样 163.796 Hz，ur=0/0。未测光学闪屏。",
   "R176j (records/2026-12-27-r176j.md) SS3 后内屏模式 3、165 Hz 档、采样 163.872 Hz、ur=0/0。光学未测。",
   "R176i (records/2026-12-27-r176i.md) 唤醒后内屏模式 3、165 Hz 档，采样 163.666 Hz，clean=2、post=8/8、bad=0、ur=0/0。光学闪屏未测。",
@@ -964,7 +966,12 @@ evidence = [
 id = "video"
 status = "implemented"
 components = []
-paths = ["package/BaldurVideo/**", "scripts/build-baldur-video.py", "package/BaldurPlatformIpc/BaldurUfsSuperExt4.*"]
+paths = [
+  "package/BaldurVideo/**",
+  "scripts/build-baldur-video.py",
+  "package/BaldurPlatformIpc/BaldurUfsSuperExt4.*",
+  "scripts/baldur-av1-probe.m",
+]
 inputs = [
   "SM8850P (Kaanapali) Qualcomm Iris VPU 4.0 (0x0AA00000, VIDEO_CC 0x0AAF0000, GIC SPI 174 / INTID 206, Apps-SMMU SIDs 0x1940/0x1943/0x1944/0x1A20, PAS ID 9, video_mem carveout 0x9A600000..0x9AE00000, stock vendor_a:/firmware/vpu40_2v.mbn).",
 ]
@@ -973,8 +980,10 @@ configuration = [
 ]
 procedure = [
   "Verify boot-time kern.vt_paravirt=2 and sysctl hw.baldur_video_status / IOResources.BaldurVideoStatus, run video-probe across H.264/HEVC-8/HEVC-10 streams, and confirm concurrent hw.baldur_video_probe=2 returns EBUSY while active and READY+DEC_EXACT while idle.",
+  "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R176l (records/2026-12-27-r176l.md) Y700 两轮 AV1 8/10 位共 2400 帧，4K 关键帧前后跳转均复用会话，12 次 1080p 和 4K 互切均重建。逐帧 PTS、Y 和 UV CRC 正确。带校验的 360 帧跳转均超过 12 秒，实际播放节奏未测。",
   "R175z1 (records/2026-12-27-r175z1.md) 4K AV1 在 PSC 后复用 96288768 B 规格一致的工作缓冲。8 位、10 位均通过 360 和 1800 帧强制硬解，1080p 对照各 60 帧，合计 4440/4440，零丢帧和错误。",
   "R175u (records/2026-12-27-r175u.md) Iris hardware decode passed 9 x 60 frames of 1080p AV1, VP9, HEVC and AVC, followed by 60 more 10-bit AV1 frames after sleep. No drops or errors. No AV1 quirks or video driver changes.",
   "R173 hardens BaldurIrisPhase0.cpp SMMU/MMIO accessors (rd32/wr32) to explicit non-writeback ARM64 inline asm ldr/str (W01 gate, zero writeback instructions in BaldurIrisPhase0.o) and extends shared BaldurUfsSuperExt4.c to read-only LUN 4 dsp_a/b ext4 partitions for CDSP shell loading, verified by check-baldur-r158.py ASan/UBSan and deployed live on TB323FU R173k. See records/2026-12-27-r173.md.",
@@ -985,13 +994,13 @@ findings = [
   "R158 achieves first live SM8850P Qualcomm Iris VPU 4.0 Phase-0 bring-up on TB323FU (UUID F5F75B8B, VM16K): strictly read-only BaldurUfsSuperExt4.c loaded vendor_a:/firmware/vpu40_2v.mbn (2474696 B) from LUN 0 super in 4 ms; in 128 ms total, BaldurIrisPhase0 allocated free Apps-SMMU cb=76 (coexisting conflict-free with DPU13 external SMMU cb=75), voted mmcx.lvl/mxc.lvl/MM1, configured Taycan-EKO-T PLL0..3 + 5 GDSCs + inverted MVS0_FREERUN_MEM, authenticated PAS ID 9 + 2x MP_VIDEO_VAR (scm=0/0x0), booted VPU 4.0 (efuse=0x80000800, ctrl=0x1, GIC INTID 206 irq=3 wd=0), and completed mainline HFI Gen2 SYS_INIT + IMAGE_VERSION handshake (init=1, fail=0, syserr=0, msgs=2, gfsr=0x0, note=READY, fw='14:vfw-4.0:rel0042-6703dfc79be4cfaa4375766596b3b1f2606b970f PROD :vl-hvoggu-gridsdcb'). Passed ASan/UBSan in scripts/check-baldur-r158.py. See records/2026-12-25-r158.md.",
 ]
 completion = [
-  "Phase-0 bring-up, Phase-1 bit-exact H.264 decode, and Phase-2 macOS 27.3 VideoToolbox zero-copy multi-session hardware decode (240/240 frames across H.264, HEVC 8-bit NV12, and HEVC 10-bit P010, 0 errors/drops) are device-verified on TB323FU; Safari/Bilibili browser soak, default boot enablement, and VP9/AV1 hardware sessions remain.",
+  "Boot-time Iris and VideoToolbox are enabled. R164 verified H.264 and HEVC. R167 covered VP9. R175z1 verified sustained 4K AV1 decoding and R176l checked keyframe seeks and resolution switches with session recreation.",
 ]
 limits = [
-  "H.264, HEVC 8-bit NV12, and HEVC 10-bit P010 VideoToolbox hardware decode are device-verified via opt-in hw.baldur_video_probe=2 + kern.vt_paravirt=1; browser playback soak, boot-time auto-enable, and VP9/AV1 sessions remain to be verified.",
+  "H.264, HEVC, VP9 and AV1 have hardware decode results on the Y700. R176l covers AV1 keyframe seeks and session recreation across resolution changes. In-session reconfiguration, non-keyframe seeking and real player pacing remain unverified.",
 ]
 next_action = [
-  "Verify Safari/Bilibili real browser VideoToolbox hardware playback, add VP9/AV1 hardware decode verification, and promote opt-out boot-time Iris VPU + VtParavirt bring-up.",
+  "Measure browser playback, non-keyframe seeks, in-flight cancellation and a wider range of content. Separate presentation and decoding from full-frame readback.",
 ]
 evidence = [
   { kind = "source", reference = "package/BaldurVideo/BaldurIrisPhase0.cpp", result = "SM8850P Iris VPU 4.0 Phase-0 bring-up, SMMU Stage-1, PAS ID 9, GIC SPI 174, and clean teardown." },
@@ -1153,6 +1162,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176l (records/2026-12-27-r176l.md) 以独立 libdav1d 解码结果核对每个 IOSurface 有效行。M4 1200 帧全部通过，修改首帧 UV 参考值后正确报错。",
   "R176k1 (records/2026-12-27-r176k1.md) 首版正常重启后恢复 6/9 个阶段，修订版 9/9 时间戳一致，旧互补对均无效。心跳头仍可能显示错误的 cold，不能单独据此识别复位原因。",
   "R176j (records/2026-12-27-r176j.md) 实测 IAR1 后运行优先级偶读 0xff，入口增加 dsb sy 与 isb 后保留断言通过。区分 EL1 异常和完成，报告中断、唤醒和工作块数。",
   "R176i (records/2026-12-27-r176i.md) hw.baldur_gpu_ifpc_diag 增加冷启动序列、GBIF 实时应答、RSC 忙状态和 TCS 位图。前摄队列溢出通过 reader-overrun 单独报告。",
