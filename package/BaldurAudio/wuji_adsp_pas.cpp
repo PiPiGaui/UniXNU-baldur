@@ -103,6 +103,7 @@ struct AdspRuntime {
 	QcomSmem          smem;
 	QcomSmemPartition part;
 	QcomSmp2p         p2p;
+	int               sleepEntry;
 	int               stopEntry;
 	QcomQmp           qmp;
 	QcomGlink         glink;
@@ -172,6 +173,7 @@ ensureRuntime(void)
 		}
 		bzero(rt, sizeof(*rt));
 		rt->scmLock   = scmLck;
+		rt->sleepEntry = -1;
 		rt->stopEntry = -1;
 		rt->diag.slave_bits = -1;
 		gLock = lck;
@@ -896,6 +898,7 @@ pumpSends(AdspRuntime *rt)
 void
 serviceSmp2p(AdspRuntime *rt)
 {
+	if (!rt->p2p.out) return;
 	if (!rt->p2p.in) {
 		volatile uint8_t *in = findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_IN, nullptr);
 		if (!in) return;
@@ -1253,6 +1256,20 @@ coldBootAdsp(AdspRuntime *rt)
 	/* If ADSP is already READY (e.g. warmed by earlier stage), attach directly to GLINK! */
 	if (rt->diag.slave_bits > 0 && ((uint32_t)rt->diag.slave_bits & WUJI_ADSP_SMP2P_READY)) {
 		if (!attachIpccIrq(rt)) return false;
+		/* A live peer may already own the other end of the link. Reuse
+		 * the existing AP item only if its header and named entry match. */
+		uint32_t bytes = 0;
+		volatile uint8_t *ptr = findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, &bytes);
+		QcomSmp2p view = {};
+		view.in = reinterpret_cast<volatile uint32_t *>(ptr);
+		if (bytes >= QCOM_SMP2P_ITEM_BYTES &&
+		    !qcom_smp2p_check_in(view.in, WUJI_ADSP_REMOTE_PID, QCOM_SMEM_HOST_APPS)) {
+			rt->p2p.out = view.in;
+			rt->p2p.local_pid = QCOM_SMEM_HOST_APPS;
+			rt->p2p.remote_pid = WUJI_ADSP_REMOTE_PID;
+			rt->sleepEntry = qcom_smp2p_find_in(&view, "sleepstate");
+			if (wuji_adsp_sleepstate(&rt->p2p, rt->sleepEntry, 1) > 0) kickSmp2p(rt);
+		}
 		setStage(rt, WUJI_ADSP_STATE_READY);
 		return true;
 	}
@@ -1296,8 +1313,9 @@ coldBootAdsp(AdspRuntime *rt)
 
 	/* Step 2: Allocate & initialize outbound SMP2P item 429 */
 	rc = allocSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, QCOM_SMP2P_ITEM_BYTES);
-	volatile uint8_t *p2pOut = (rc == 0) ? findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, nullptr) : nullptr;
-	if (rc != 0 || !p2pOut) {
+	uint32_t p2pBytes = 0;
+	volatile uint8_t *p2pOut = (rc == 0) ? findSmemItem(rt, WUJI_ADSP_ITEM_SMP2P_OUT, &p2pBytes) : nullptr;
+	if (rc != 0 || !p2pOut || p2pBytes < QCOM_SMP2P_ITEM_BYTES) {
 		setFail(rt, WUJI_ADSP_STATE_SMP2P, (rc != 0) ? rc : -ENOENT);
 		IOFreeData(adspImg, sizeof(*adspImg));
 		IOFreeData(dtbImg, sizeof(*dtbImg));
@@ -1307,7 +1325,9 @@ coldBootAdsp(AdspRuntime *rt)
 	qcom_smp2p_init_out(&rt->p2p, reinterpret_cast<volatile uint32_t *>(p2pOut),
 	                    QCOM_SMEM_HOST_APPS, WUJI_ADSP_REMOTE_PID);
 	rt->stopEntry = qcom_smp2p_add_entry(&rt->p2p, "master-kernel");
-	(void)qcom_smp2p_add_entry(&rt->p2p, "sleepstate");
+	rt->sleepEntry = qcom_smp2p_add_entry(&rt->p2p, "sleepstate");
+	/* Initial AP-awake value goes out with the existing boot doorbell. */
+	(void)wuji_adsp_sleepstate(&rt->p2p, rt->sleepEntry, 1);
 	rt->diag.smem_items |= (1U << 1);
 	setStage(rt, WUJI_ADSP_STATE_SMP2P);
 
@@ -1584,6 +1604,23 @@ extern "C" bool
 wuji_adsp_is_ready(void)
 {
 	return wuji_adsp_state() >= (int32_t)WUJI_ADSP_STATE_GLINK;
+}
+
+/* Normal IOPM context, never the IRQ-masked wait loop. The GLINK
+ * acquire observes the initialized outbound item and permanent runtime.
+ * Only the serialized PM callbacks modify this named outbound word. */
+extern "C" int
+baldur_adsp_sleep_notify(bool awake, uint32_t *observed)
+{
+	if (!wuji_adsp_is_ready()) return -ENODEV;
+	AdspRuntime *rt = gRt;
+	if (!rt->policy.boot_pas || rt->policy.read_only) return -ENODEV;
+	const int changed = wuji_adsp_sleepstate(&rt->p2p, rt->sleepEntry, awake);
+	if (changed < 0) return -ENOENT;
+	*observed = qcom_smp2p_out_value(&rt->p2p, rt->sleepEntry);
+	if (!changed) return 0;
+	const int rc = baldur_ipcc_send(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);
+	return rc ? rc : 1;
 }
 
 extern "C" int

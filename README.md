@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177f](records/2026-12-28-r177f.md) A840 已向 GMU 发送最低带宽策略。混合负载 55 次采样均确认 IFPC 和最低带宽功能位，四轮定时唤醒后仍保留。GX 完整断电和整机深睡尚未验证。
+**最近一次真机验证**　[R177g](records/2026-12-28-r177g.md) 接入 ADSP 休眠和恢复通知。四轮定时唤醒中，八次共享内存更新与本地发送均通过。唤醒后双声道静音样本播放成功。整机深睡和离电续航仍待验证。
+
+**R177f 记录**　[R177f](records/2026-12-28-r177f.md) A840 已向 GMU 发送最低带宽策略。混合负载 55 次采样均确认 IFPC 和最低带宽功能位，四轮定时唤醒后仍保留。GX 完整断电和整机深睡尚未验证。
 
 **R177e 记录**　[R177e](records/2026-12-28-r177e.md) 四轮定时唤醒后八核和内屏均恢复。三轮 SS3 共返回 54 次，APPS 的四组休眠和唤醒命令在各采样点均未使能。整机深睡仍待验证。
 
@@ -670,7 +672,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177f](records/2026-12-28-r177f.md) GMU accepted the A840 minimum bandwidth setting. Both IFPC and MINBW bits were visible in 55 mixed-load samples and after four timed wakes. Full GX and system power collapse remain unverified.
+**Last device test**　[R177g](records/2026-12-28-r177g.md) The ADSP sleep and resume path is wired up. All eight shared-memory updates and local sends passed across four timed wakes. Stereo silence played after resume. Full system collapse and battery life are still unverified.
+
+**R177f baseline**　[R177f](records/2026-12-28-r177f.md) GMU accepted the A840 minimum bandwidth setting. Both IFPC and MINBW bits were visible in 55 mixed-load samples and after four timed wakes. Full GX and system power collapse remain unverified.
 
 **R177e baseline**　[R177e](records/2026-12-28-r177e.md) All eight cores and the internal display resumed in four timed tests. Three SS3 trials recorded 54 returns. No sleep or wake commands were enabled in the four sampled APPS groups. System-wide collapse remains unconfirmed.
 

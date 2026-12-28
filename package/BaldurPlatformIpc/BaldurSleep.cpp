@@ -45,6 +45,7 @@ int armcpu_sleep_wake_after_control(int set, uint32_t seconds) __attribute__((we
 int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 int armcpu_sleep_is_enabled(void) __attribute__((weak_import));
 
+int baldur_adsp_sleep_notify(bool awake, uint32_t *observed) __attribute__((weak_import));
 void baldur_dpu_sleep_quiesce(bool entering) __attribute__((weak_import));
 void baldur_a840_sleep_quiesce(bool entering) __attribute__((weak_import));
 }
@@ -226,6 +227,25 @@ static const struct armcpu_sleep_board gBaldurSleepBoard = {
 	.tick_s         = 0U,
 };
 
+/* A successful doorbell is not a remote acknowledgement. Record the
+ * actual SMEM word and the local send result separately for each edge. */
+struct AdspEdge {
+	int rc;
+	uint32_t value, sent;
+};
+static AdspEdge gAdspSuspend, gAdspResume;
+
+static void notifyAdsp(bool awake)
+{
+	AdspEdge &edge = awake ? gAdspResume : gAdspSuspend;
+	uint32_t value = 0;
+	const int rc = baldur_adsp_sleep_notify ?
+	    baldur_adsp_sleep_notify(awake, &value) : -ENODEV;
+	__atomic_store_n(&edge.value, value, __ATOMIC_RELAXED);
+	if (rc == 1) __atomic_fetch_add(&edge.sent, 1U, __ATOMIC_RELAXED);
+	__atomic_store_n(&edge.rc, rc, __ATOMIC_RELEASE);
+}
+
 IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
                                  IOService *provider, void *messageArgument, vm_size_t argSize)
 {
@@ -237,6 +257,7 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 	case kIOMessageSystemWillSleep:
 		__atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&gWillSleepCount, 1U, __ATOMIC_RELAXED);
+		notifyAdsp(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(true);
 		baldur_cpufreq_wake_now();
@@ -245,6 +266,7 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 	case kIOMessageSystemHasPoweredOn:
 		__atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELAXED);
+		notifyAdsp(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(false);
 		baldur_cpufreq_wake_now();
@@ -746,12 +768,12 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	const int32_t osiRc = (&armcpu_psci_osi_rc != nullptr) ? armcpu_psci_osi_rc : -1000;
 	const uint64_t asleepMs = gCntFrqHz ? (st.asleep_ticks * 1000ULL) / gCntFrqHz : 0ULL;
 	const int wakeAfter = armcpu_sleep_wake_after_control ? armcpu_sleep_wake_after_control(0, 0U) : 0;
-	char buf[512];
+	char buf[640];
 	int n = snprintf(buf, sizeof(buf),
 	    "enabled=%d notifier=%u will=%u woke=%u phase=%u entries=%u reason=%u last_intid=%u "
 	    "asleep_ms=%llu ticks=%u spur=%u masked=%u unarmed=%u off_fail=%u off_rc=%d osi=%d "
 	    "psci=0x%x(att=%u pd=%u in=%u err=%u rc=%d tref=%u src=%u) wake_after=%d pon_apid=%d hall=%u wake_src=%u "
-	    "ss3_ret=%u short=%u last_us=%u",
+	    "ss3_ret=%u short=%u last_us=%u adsp_sleep=%d/%x/%u adsp_wake=%d/%x/%u",
 	    en, gSleepNotifier ? 1U : 0U,
 	    __atomic_load_n(&gWillSleepCount, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDidWakeCount, __ATOMIC_RELAXED),
@@ -762,7 +784,13 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	    deep[ArmcpuDeepInline], deep[ArmcpuDeepErrors], (int32_t)deep[ArmcpuDeepLastRc],
 	    deep[ArmcpuDeepTickRefused], deep[ArmcpuDeepLastSource],
 	    wakeAfter, gWakeHw.ponApid, gWakeHw.hallPinVa ? 1U : 0U, gWakeHw.lastWakeSrc,
-	    deep[ArmcpuDeepRetained], deep[ArmcpuDeepShort], deep[ArmcpuDeepLastUs]);
+	    deep[ArmcpuDeepRetained], deep[ArmcpuDeepShort], deep[ArmcpuDeepLastUs],
+	    __atomic_load_n(&gAdspSuspend.rc, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gAdspSuspend.value, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gAdspSuspend.sent, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gAdspResume.rc, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gAdspResume.value, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gAdspResume.sent, __ATOMIC_RELAXED));
 	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
 }
