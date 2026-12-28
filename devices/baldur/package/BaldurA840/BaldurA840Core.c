@@ -1087,6 +1087,8 @@ gpu_level5(void)
 #define HFI_F2H_MSG_ERROR         100u
 #define HFI_H2F_MSG_TABLE         15u
 #define HFI_TABLE_GPU_PERF        1u
+#define HFI_H2F_MSG_BW_TABLE      3u
+#define HFI_H2F_MSG_GX_BW_PERF_VOTE 30u
 
 static const struct { uint32_t hz, level; } gpu_opps[] = {
 	{ 160000000, 0x32 }, { 191000000, 0x33 }, { 222000000, 0x34 }, { 282000000, 0x36 },
@@ -1101,6 +1103,11 @@ static const struct { uint32_t hz, level; } gpu_opps[] = {
 #define NGMU (1 + sizeof(gmu_opps) / sizeof(gmu_opps[0]))
 
 static uint32_t hfi_seq;
+struct gpu_hfi_table_check {
+	uint32_t words, ack, drained, diff;
+};
+static struct gpu_hfi_table_check perf_check, bw_check;
+static uint32_t hfi_last_level, hfi_last_bw;
 static uint32_t gpu_gmu_fatal;
 static uint64_t gpu_stat_tlb_quarantined;
 
@@ -1176,6 +1183,7 @@ hfi_send_locked(uint32_t id, uint32_t *msg, uint32_t dwords)
 
 	hfi_inval(cq, 48);
 	uint32_t w = cq[11], r = cq[10];
+	const uint32_t first = w;
 	uint32_t space = (r - w - 1) & (HFI_QUEUE_DWORDS - 1);
 	if (space < dwords) {
 		printf("[BALDUR-A840]: HFI command queue full (r %u w %u)\n", r, w);
@@ -1274,6 +1282,23 @@ hfi_send_locked(uint32_t id, uint32_t *msg, uint32_t dwords)
 			if (rseq == seq) {
 				matched = true;
 				match_ok = (resp[2] == 0 && (size < 4u || resp[3] == 0));
+				/* Capture the consumed boot payload before the next producer
+				 * can reuse the ring. It is independent of the CM3 data cache. */
+				const bool ack = match_ok && baldur_a840_table_ack(msg[0], hdr, resp[1]);
+				if (id == HFI_H2F_MSG_TABLE || id == HFI_H2F_MSG_BW_TABLE) {
+					struct gpu_hfi_table_check *check =
+					    id == HFI_H2F_MSG_TABLE ? &perf_check : &bw_check;
+					hfi_inval(cq, 48);
+					hfi_inval(cdata, 0x1000);
+					check->words = dwords;
+					check->ack = ack;
+					check->drained = cq[10] == w && cq[11] == w;
+					check->diff = baldur_a840_hfi_diff(cdata, HFI_QUEUE_DWORDS,
+					    first, msg, dwords);
+				} else if (id == HFI_H2F_MSG_GX_BW_PERF_VOTE && ack && dwords == 4u) {
+					hfi_last_level = msg[2];
+					hfi_last_bw = msg[3];
+				}
 			}
 		}
 		if (bad_size) {
@@ -1295,6 +1320,10 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 	return ok;
 }
 
+/* Retain the exact HFI payload for comparison with the GMU's expanded
+ * internal table. Only the boot-time sender writes this allocation. */
+static uint32_t gpu_perf_msg[7 + 3 * NGPU + 2 * NGMU];
+
 static bool
 gpu_level6(void)
 {
@@ -1307,9 +1336,9 @@ gpu_level6(void)
 	if (!ngfx || !nmx || !ncx || !nsec) {
 		return false;
 	}
-	static uint32_t msg[7 + 3 * NGPU + 2 * NGMU];
+	uint32_t *msg = gpu_perf_msg;
 	uint32_t *g = msg + 5, *c;
-	bzero(msg, sizeof(msg));
+	bzero(msg, sizeof(gpu_perf_msg));
 	msg[1] = 0;
 	msg[2] = HFI_TABLE_GPU_PERF;
 	msg[3] = NGPU;
@@ -1324,7 +1353,7 @@ gpu_level6(void)
 			arc_gx_adjusted |= 1u << i;
 		if (i) {
 			const unsigned j = baldur_a840_arc_secondary(level, mx, nmx);
-			dep = (0x3fffu << 14) | (j << 8) | 0xff;
+			dep = baldur_a840_gx_dependency(j);
 		}
 		g[3 * i] = gxv;
 		g[3 * i + 1] = dep;
@@ -1345,11 +1374,11 @@ gpu_level6(void)
 		c[3 + 2 * i] = i ? gmu_opps[i - 1].hz / 1000 : 0;
 	}
 	printf("[BALDUR-A840]: perf table %u dwords: gx[1] %08x %08x %u, gx[%u] %08x %08x %u, cx[1] %08x %u, cx[%u] %08x %u\n",
-	    (unsigned)(sizeof(msg) / 4), g[3], g[4], g[5], (unsigned)NGPU - 1, g[3 * (NGPU - 1)],
+	    (unsigned)(sizeof(gpu_perf_msg) / 4), g[3], g[4], g[5], (unsigned)NGPU - 1, g[3 * (NGPU - 1)],
 	    g[3 * (NGPU - 1) + 1], g[3 * (NGPU - 1) + 2], c[4], c[5], (unsigned)NGMU - 1, c[2 + 2 * (NGMU - 1)],
 	    c[3 + 2 * (NGMU - 1)]);
 	gpu_step("HFI: perf table (MSG_TABLE)");
-	bool ok = hfi_send(HFI_H2F_MSG_TABLE, msg, (uint32_t)(sizeof(msg) / 4));
+	bool ok = hfi_send(HFI_H2F_MSG_TABLE, msg, (uint32_t)(sizeof(gpu_perf_msg) / 4));
 	printf("[BALDUR-A840]: HFI perf table %s\n", ok ? "ACKED" : "NOT ACKED");
 	const uint32_t *log = (const uint32_t *)gmu_bufs[2].va;
 	flush_dcache64((addr64_t)gmu_bufs[2].pa, 64, TRUE);
@@ -1360,7 +1389,6 @@ gpu_level6(void)
 
 /* ---- level 7: bandwidth table, CORE_FW_START, START ------------------------------------ */
 
-#define HFI_H2F_MSG_BW_TABLE      3u
 #define HFI_H2F_MSG_START         10u
 #define HFI_H2F_MSG_CORE_FW_START 14u
 #define BCM_CMD(commit, valid, x, y) \
@@ -1476,7 +1504,6 @@ gpu_level7(void)
 
 /* ---- level 8: GX on & A840 GMU IFPC OOB/Keepalive arbitration -------------------------- */
 
-#define HFI_H2F_MSG_GX_BW_PERF_VOTE 30u
 #define GMU_PWR_CLK_STATUS        BALDUR_A840_GMU_PWR_CLK_STATUS
 #define RBBM_STATUS_A8XX          0x012u
 
@@ -6585,21 +6612,58 @@ struct gpu_ifpc_path {
 	uint32_t entries, complete, pipes, slices, first, last, final_reg;
 };
 
+/* Only the three writable extents described by this firmware image.
+ * No MMIO, unallocated holes or addresses from other GMU mappings. */
+static const volatile uint32_t *
+gpu_ifpc_words(const struct gmu_buf *buf, uint32_t address, uint32_t bytes)
+{
+	static const uint32_t limits[] = { 138028u, 125600u, 169936u };
+	const uint32_t region = address >> 20, off = address & 0xfffffu;
+	if (!region || region > 3u || (address & 3u) || !buf->va || !buf->pa ||
+	    bytes > limits[region - 1u] || off > limits[region - 1u] - bytes ||
+	    address < buf->iova || (uint64_t)address + bytes - buf->iova > buf->bytes)
+		return NULL;
+	const uint64_t delta = address - buf->iova;
+	flush_dcache64((addr64_t)buf->pa + delta, bytes, TRUE);
+	return (const volatile uint32_t *)(buf->va + delta);
+}
+
+/* PERF is held and the HFI sender is serialized by gpu_oob_lock.
+ * 0x50030021 uses DTCM+0x100 for the table base. Counts precede
+ * 12-byte GX rows. CX starts at +0x188 and uses 8-byte rows. */
+static unsigned
+gpu_ifpc_dcvs(struct baldur_a840_dcvs_diff *result)
+{
+	if (gmu_rd(GMU_CORE_FW_VERSION) != BALDUR_A840_GMU_IDLE_FW) return 0;
+	const uint32_t base = gmu_rd(GMU_CM3_DTCM_START + 0x100u / 4u);
+	uint32_t words[BALDUR_A840_DCVS_CX + 2 * NGMU];
+	_Static_assert(NGPU <= 32 && NGMU <= 16, "expanded GMU table");
+	unsigned source = 0;
+	if (!(base & 3u) && base >= GMU_DTCM_BASE &&
+	    base - GMU_DTCM_BASE <= 0x4000u - sizeof(words)) {
+		const uint32_t reg = GMU_CM3_DTCM_START + (base - GMU_DTCM_BASE) / 4u;
+		for (unsigned i = 0; i < sizeof(words) / 4u; ++i) words[i] = gmu_rd(reg + i);
+		source = 1;
+	} else {
+		const volatile uint32_t *p = gpu_ifpc_words(&gmu_bufs[0], base, sizeof(words));
+		if (!p) return 0;
+		for (unsigned i = 0; i < sizeof(words) / 4u; ++i) words[i] = p[i];
+		source = 2;
+	}
+	const uint32_t *gx = gpu_perf_msg + 5;
+	*result = baldur_a840_check_dcvs(words, gx, NGPU, gx + 3 * NGPU + 2, NGMU);
+	return source;
+}
+
 /* The GMU saves 16-byte entries terminated by a zero register address.
  * Inspect the table shape only, never the values. Bound the entire
  * snapshot to one of this version's three writable data extents. */
 static void
 gpu_ifpc_saved_shape(struct gpu_ifpc_path *s, const struct gmu_buf *buf, uint32_t list)
 {
-	static const uint32_t limits[] = { 138028u, 125600u, 169936u };
-	const uint32_t region = list >> 20, off = list & 0xfffffu;
 	const unsigned bytes = 64u * 16u;
-	if (!region || region > 3u || (list & 3u) ||
-	    off + bytes > limits[region - 1u] || list < buf->iova ||
-	    (uint64_t)list + bytes - buf->iova > buf->bytes) return;
-	const uint64_t delta = list - buf->iova;
-	flush_dcache64((addr64_t)buf->pa + delta, bytes, TRUE);
-	const volatile uint32_t *record = (const volatile uint32_t *)(buf->va + delta);
+	const volatile uint32_t *record = gpu_ifpc_words(buf, list, bytes);
+	if (!record) return;
 	for (unsigned i = 0; i < bytes / 16u; ++i, record += 4) {
 		const uint32_t reg = record[0];
 		if (!reg) { s->complete = 1; break; }
@@ -6988,6 +7052,33 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		else if (status & 1u) ready |= 1u << i;
 	}
 	const struct gpu_ifpc_path path = gpu_ifpc_snapshot_path();
+	struct baldur_a840_dcvs_diff dcvs = {0};
+	const unsigned source = gpu_ifpc_dcvs(&dcvs);
+	const bool checked = source && dcvs.gx == NGPU && dcvs.cx == NGMU;
+	const struct gpu_hfi_table_check perf = perf_check, bw = bw_check;
+	const uint32_t level = hfi_last_level, bus = hfi_last_bw;
+	const uint32_t expected = level && level < NGPU ? gpu_perf_msg[5 + 3 * level] & 255u : 0;
+	/* GMU 0x50030021 RsccSetVoltageVoteData, TCS1/3/5/9. Only read
+	 * command address/data slots. No TCS writes and no trigger reads.
+	 * Retained command data is not a measurement of rail voltage. */
+	static const unsigned channels[] = {1, 3, 5, 9};
+	uint32_t slot[4][5] = {0}, sampled = 0;
+	if (!busy && !invalid && gmu_rd(GMU_CORE_FW_VERSION) == BALDUR_A840_GMU_IDLE_FW) {
+		for (unsigned i = 0; i < 4; ++i) {
+			if (!(ready & (1u << channels[i]))) continue;
+			const uint32_t off = GPU_RSCC_BASE + 0xd3cu + 0x2a0u * channels[i];
+			slot[i][0] = gpu_rd(gpu_gmu, off - 4u);
+			for (unsigned j = 0; j < 4; ++j)
+				slot[i][j + 1] = gpu_rd(gpu_gmu, off + j * 0x18u);
+			sampled |= 1u << i;
+		}
+	}
+	const uint32_t gmu_cfg = gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4u);
+	const uint32_t hub_cfg = gpu_rd(gpu_cc, GPUCC_HUB_RCG + 4u);
+	const uint32_t pll_mode = gpu_rd(gpu_cc, GPUCC_PLL0);
+	const uint32_t pll_op = gpu_rd(gpu_cc, GPUCC_PLL0 + 4u);
+	const uint32_t pll_l = gpu_rd(gpu_cc, GPUCC_PLL0 + 0x10u);
+	const uint32_t pll_alpha = gpu_rd(gpu_cc, GPUCC_PLL0 + 0x14u);
 	lck_mtx_unlock(&gpu_oob_lock);
 	const uint32_t ao_intr  = gpu_gmu ? gmu_rd(GMU_AO_HOST_INTR_STATUS) : 0u;
 	const uint32_t g2h      = gpu_gmu ? gmu_rd(GMU_GMU2HOST_INTR_INFO) : 0u;
@@ -7007,7 +7098,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		const uint32_t *lp = (const uint32_t *)gmu_bufs[2].va;
 		for (unsigned i = 0; i < 8u; ++i) gl[i] = lp[i];
 	}
-	char text[1280];
+	char text[1792];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
@@ -7020,7 +7111,12 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "cc_vote=%02x/%02x/%02x cc_off=%02x/%02x/%02x cx=%08x/%08x "
 	    "ao_cgc=%08x/%08x/%08x gbif_cx=%08x "
 	    "cc9008=%08x/%08x/%08x cc90bc=%08x/%08x/%08x "
-	    "cc93a4=%08x/%08x/%08x cc8060=%08x/%08x/%08x cc90cc=%08x/%08x/%08x",
+	    "cc93a4=%08x/%08x/%08x cc8060=%08x/%08x/%08x cc90cc=%08x/%08x/%08x "
+	    "dcvs=%u/%u/%u dcvs_diff=%u/%u/%u/%u/%u dep_edge=%08x/%08x "
+	    "rcg_cfg=%08x/%08x gmu_pll=%08x/%08x/%08x/%08x "
+	    "dcvs_checked=%u hfi_perf=%u/%u/%u/%u hfi_bw=%u/%u/%u/%u vote=%u/%u/%x "
+	    "slots=%x t1=%x/%x/%x/%x/%x t3=%x/%x/%x/%x/%x "
+	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
@@ -7038,7 +7134,16 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    gpu_clk_before.raw[6], gpu_clk_after.raw[6], live_clk.raw[6],
 	    gpu_clk_before.raw[8], gpu_clk_after.raw[8], live_clk.raw[8],
 	    gpu_clk_before.raw[9], gpu_clk_after.raw[9], live_clk.raw[9],
-	    gpu_clk_before.raw[10], gpu_clk_after.raw[10], live_clk.raw[10]);
+	    gpu_clk_before.raw[10], gpu_clk_after.raw[10], live_clk.raw[10],
+	    source, dcvs.gx, dcvs.cx, dcvs.gx_vote, dcvs.dependency, dcvs.gx_freq,
+	    dcvs.cx_vote, dcvs.cx_freq, gpu_perf_msg[9], gpu_perf_msg[6 + 3 * (NGPU - 1)],
+	    gmu_cfg, hub_cfg, pll_mode, pll_op, pll_l, pll_alpha, (unsigned)checked,
+	    perf.words, perf.ack, perf.drained, perf.diff, bw.words, bw.ack, bw.drained, bw.diff,
+	    level, bus, expected, sampled,
+	    slot[0][0], slot[0][1], slot[0][2], slot[0][3], slot[0][4],
+	    slot[1][0], slot[1][1], slot[1][2], slot[1][3], slot[1][4],
+	    slot[2][0], slot[2][1], slot[2][2], slot[2][3], slot[2][4],
+	    slot[3][0], slot[3][1], slot[3][2], slot[3][3], slot[3][4]);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
