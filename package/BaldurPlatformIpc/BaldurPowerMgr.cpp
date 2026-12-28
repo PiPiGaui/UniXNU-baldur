@@ -1704,7 +1704,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
     "Current EL and SMCCC vendor hypervisor identity");
 
 static IOLock *gBaldurRmLock = nullptr;
-static char gBaldurRmStatus[960] = "step=idle";
+static char gBaldurRmStatus[1152] = "step=idle";
 
 static int
 rm_status_read SYSCTL_HANDLER_ARGS
@@ -1743,25 +1743,29 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
     NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 current ID, 2 dynamic ID, 3 share RAM, 4 init VM, 5 run fixed guest, 6 EL0 task and virtual timer, 7 virtual IRQ");
 
 static int
-vm_pool_ctl SYSCTL_HANDLER_ARGS
+vm_option_ctl SYSCTL_HANDLER_ARGS
 {
-	(void)arg1; (void)arg2;
+	(void)arg1;
+	auto option = arg2 ? baldur_vm_wake_irq : baldur_vm_pool;
 	IOLock *l = getAtomicLock(&gBaldurRmLock);
 	if (!l) return ENOMEM;
 	IOLockLock(l);
-	int mode = baldur_vm_pool(-1);
+	int mode = option(-1);
 	IOLockUnlock(l);
 	int err = sysctl_handle_int(oidp, &mode, 0, req);
 	if (err || !req->newptr) return err;
 	if (mode < 0 || mode > 1) return EINVAL;
 	IOLockLock(l);
-	baldur_vm_pool(mode);
+	option(mode);
 	IOLockUnlock(l);
 	return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_pool,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, vm_pool_ctl, "I", "Cache one reclaimed Linux guest (0 releases and disables)");
+    NULL, 0, vm_option_ctl, "I", "Cache one reclaimed Linux guest (0 releases and disables)");
+SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_wake_irq,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 1, vm_option_ctl, "I", "Use RM proxy wake interrupts for Linux vCPUs (0 polls)");
 
 // One write plus a result in the same system call. The existing RM mutex
 // serializes diagnostics and jobs. Copy in and out without holding it.
