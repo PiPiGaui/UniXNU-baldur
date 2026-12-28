@@ -1027,6 +1027,61 @@ gmu_vrb_status(void)
 	return r;
 }
 
+static uint64_t
+gpu_cx_counter(void)
+{
+	const uint32_t hi = gmu_rd(BALDUR_A840_CX_COUNTER_HI);
+	uint32_t lo = gmu_rd(BALDUR_A840_CX_COUNTER_LO);
+	const uint32_t end = gmu_rd(BALDUR_A840_CX_COUNTER_HI);
+	if (hi != end) lo = gmu_rd(BALDUR_A840_CX_COUNTER_LO);
+	return ((uint64_t)end << 32) | lo;
+}
+
+static uint64_t gpu_clock_ticks(void);
+static uint32_t gpu_cx_policy, gpu_ahb_verified, gpu_cx_adjust;
+static uint64_t gpu_cx_initial, gpu_cx_seed, gpu_cx_snapshot;
+
+/* Boot-only setup while CM3 is held in reset. Do not re-seed a live
+ * counter after a shallow sleep, or change timers used by macOS. */
+static void
+gpu_cx_prepare(void)
+{
+	uint32_t policy = gmu_boot_policy == 1u ? 3u : 0u;
+	(void)PE_parse_boot_argn("baldur-a840-cx-init", &policy, sizeof(policy));
+	if (!policy || policy > 3u || !gpu_cc) return;
+	gpu_cx_policy = policy;
+	const uint32_t hub = gpu_rd(gpu_cc, GPUCC_HUB_RCG + 4u);
+	if ((policy & 1u) && (hub & 0x71fu) == 0x603u && !(gpu_rd(gpu_cc, GPUCC_HUB_RCG) & 1u)) {
+		const uint32_t config = baldur_a840_ahb_config(150u, 3410u);
+		for (unsigned i = 0; i < BALDUR_A840_AHB_COUNT; ++i) {
+			const uint32_t reg = BALDUR_A840_AHB_FIRST + i;
+			gmu_wr(reg, config);
+			if (gmu_rd(reg) == config) gpu_ahb_verified |= 1u << i;
+		}
+	}
+
+	uint64_t hz;
+	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(hz));
+	gpu_cx_initial = gpu_cx_counter();
+	if (!(policy & 2u) || hz != 19200000u || gpu_cx_initial || gpu_cx_counter()) return;
+	const boolean_t old = ml_set_interrupts_enabled(FALSE);
+	uint64_t total = 0;
+	for (unsigned i = 0; i < 16; ++i) {
+		const uint64_t t0 = gpu_clock_ticks(), t1 = gpu_clock_ticks();
+		gmu_wr(BALDUR_A840_CX_COUNTER_LO, (uint32_t)t1);
+		gmu_wr(BALDUR_A840_CX_COUNTER_HI, (uint32_t)(t1 >> 32));
+		const uint64_t t2 = gpu_clock_ticks();
+		if (t2 - t1 > t1 - t0) total += (t2 - t1) - (t1 - t0);
+	}
+	gpu_cx_adjust = (uint32_t)((total + 8u) / 16u);
+	const uint64_t seed = gpu_clock_ticks() + gpu_cx_adjust;
+	gmu_wr(BALDUR_A840_CX_COUNTER_LO, (uint32_t)seed);
+	gmu_wr(BALDUR_A840_CX_COUNTER_HI, (uint32_t)(seed >> 32));
+	(void)ml_set_interrupts_enabled(old);
+	gpu_cx_seed = seed;
+	gpu_cx_snapshot = gpu_cx_counter();
+}
+
 static bool
 gpu_level5(void)
 {
@@ -1056,6 +1111,7 @@ gpu_level5(void)
 	/* Downstream Gen8 initializes the state mailbox before the FAL
 	 * votes while CM3 is still in reset. Only firmware owns it later. */
 	(void)PE_parse_boot_argn("baldur-a840-gmu-init", &gmu_boot_policy, sizeof(gmu_boot_policy));
+	gpu_cx_prepare();
 	rpmh_before = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
 	if (gmu_boot_policy == 1) gmu_wr(BALDUR_A840_GMU_RPMH_POWER_STATE, 0xf);
 	rpmh_init = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
@@ -7368,19 +7424,6 @@ gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, gpu_ifpc_stats_read, "A", "Adreno 840 GMU IFPC state, GX power status and fenced-write counters");
 
-/* The CX miscellaneous counter and the GMU AO counter are separate
- * clocks. Sample both between CPU counter reads. Do not seed either
- * counter or change AHB timeout policy while diagnosing sleep. */
-static uint64_t
-gpu_cx_counter(void)
-{
-	const uint32_t hi = gmu_rd(0x27881u);
-	uint32_t lo = gmu_rd(0x27880u);
-	const uint32_t end = gmu_rd(0x27881u);
-	if (hi != end) lo = gmu_rd(0x27880u);
-	return ((uint64_t)end << 32) | lo;
-}
-
 static int
 gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 {
@@ -7416,8 +7459,8 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	const uint32_t enable = gmu_rd(GMU_POWER_COUNTER_ENABLE_A8);
 	const uint32_t select0 = gmu_rd(GMU_POWER_COUNTER_SELECT_XO0);
 	const uint32_t select1 = gmu_rd(BALDUR_A840_GMU_PWR_CTR_SEL_XOCLK_1);
-	uint32_t ahb[5];
-	for (unsigned i = 0; i < 5; ++i) ahb[i] = gmu_rd(0x27810u + i);
+	uint32_t ahb[BALDUR_A840_AHB_COUNT];
+	for (unsigned i = 0; i < BALDUR_A840_AHB_COUNT; ++i) ahb[i] = gmu_rd(BALDUR_A840_AHB_FIRST + i);
 	const uint32_t misc_pwr = gmu_rd(0x27883u);
 	const uint32_t gmu_pwr = gmu_rd(GMU_PWR_CLK_STATUS);
 	const uint32_t halt = gr(GBIF_HALT), halt_ack = gr(GBIF_HALT_ACK);
@@ -7501,7 +7544,8 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "ifpc_ack=%u/%u/%u/%u minbw=%x/%u/%u/%u/%u fw_features=%08x idle_word=%08x vote=%u/%u/%x "
 	    "slots=%x t1=%x/%x/%x/%x/%x t3=%x/%x/%x/%x/%x "
 	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x "
-	    "cx_sample=%llu/%llu/%llu/%llu/%llu xo_cfg=%x/%x/%x ahb_ctrl=%x/%x/%x/%x/%x",
+	    "cx_sample=%llu/%llu/%llu/%llu/%llu xo_cfg=%x/%x/%x ahb_ctrl=%x/%x/%x/%x/%x "
+	    "cx_init=%u/%x/%u/%llu/%llu/%llu",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after, p_end,
@@ -7535,7 +7579,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    slot[3][0], slot[3][1], slot[3][2], slot[3][3], slot[3][4],
 	    (unsigned long long)cpu_before, (unsigned long long)cx_ticks, (unsigned long long)ao_ticks,
 	    (unsigned long long)busy_ticks, (unsigned long long)cpu_after, enable, select0, select1,
-	    ahb[0], ahb[1], ahb[2], ahb[3], ahb[4]);
+	    ahb[0], ahb[1], ahb[2], ahb[3], ahb[4],
+	    gpu_cx_policy, gpu_ahb_verified, gpu_cx_adjust, (unsigned long long)gpu_cx_initial,
+	    (unsigned long long)gpu_cx_seed, (unsigned long long)gpu_cx_snapshot);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

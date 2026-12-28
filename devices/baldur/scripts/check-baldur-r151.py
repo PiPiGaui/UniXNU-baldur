@@ -1945,6 +1945,12 @@ int main(void) {
     assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L == 0x1f840u);
     assert(BALDUR_A840_GMU_ALWAYS_ON_COUNTER_H == 0x1f841u);
     assert(BALDUR_A840_GMU_CGC_MODE_CNTL == 0x23b09u);
+    assert(baldur_a840_ahb_config(150u, 3410u) == 0x1b11u);
+    assert(baldur_a840_ahb_config(128u, 2048u) == 0x1b10u);
+    assert(baldur_a840_ahb_config(128u, 2049u) == 0x1b11u);
+    assert(baldur_a840_ahb_config(150u, 1100u) == 0u);
+    assert(baldur_a840_ahb_config(0u, 3410u) == 0u);
+    assert(baldur_a840_ahb_config(UINT32_MAX, UINT32_MAX) == 0u);
     assert(BALDUR_A840_GMU_CGC_DELAY_CNTL == 0x23b0au);
     assert(BALDUR_A840_GMU_CGC_HYST_CNTL == 0x23b0bu);
     assert(BALDUR_A840_GMU_AO_AHB_FENCE_CTRL == 0x23b10u);
