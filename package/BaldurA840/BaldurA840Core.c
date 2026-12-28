@@ -1158,7 +1158,8 @@ static uint32_t hfi_seq;
 struct gpu_hfi_table_check {
 	uint32_t words, ack, drained, diff;
 };
-static struct gpu_hfi_table_check perf_check, bw_check;
+static struct gpu_hfi_table_check perf_check, bw_check, ifpc_check, minbw_check;
+static uint32_t minbw_payload;
 static uint32_t hfi_last_level, hfi_last_bw, hfi_last_ack;
 static uint32_t gpu_gmu_fatal;
 static uint64_t gpu_stat_tlb_quarantined;
@@ -1337,9 +1338,15 @@ hfi_send_locked(uint32_t id, uint32_t *msg, uint32_t dwords)
 				/* Capture the consumed boot payload before the next producer
 				 * can reuse the ring. It is independent of the CM3 data cache. */
 				const bool ack = match_ok && baldur_a840_table_ack(msg[0], hdr, resp[1]);
-				if (id == HFI_H2F_MSG_TABLE || id == HFI_H2F_MSG_BW_TABLE) {
-					struct gpu_hfi_table_check *check =
-					    id == HFI_H2F_MSG_TABLE ? &perf_check : &bw_check;
+				const bool feature = id == BALDUR_A840_HFI_MSG_FEATURE_CTRL &&
+				    dwords == 4u && (msg[1] == BALDUR_A840_HFI_FEATURE_IFPC ||
+				    msg[1] == BALDUR_A840_HFI_FEATURE_MINBW);
+				if (id == HFI_H2F_MSG_TABLE || id == HFI_H2F_MSG_BW_TABLE || feature) {
+					struct gpu_hfi_table_check *check;
+					if (feature)
+						check = msg[1] == BALDUR_A840_HFI_FEATURE_IFPC ? &ifpc_check : &minbw_check;
+					else
+						check = id == HFI_H2F_MSG_TABLE ? &perf_check : &bw_check;
 					hfi_inval(cq, 48);
 					hfi_inval(cdata, 0x1000);
 					check->words = dwords;
@@ -1538,6 +1545,23 @@ gpu_level7(void)
 		printf("[BALDUR-A840]: HFI FEATURE_CTRL(IFPC hyst=0x%x) %s\n",
 		    BALDUR_A840_IFPC_LONG_HYST, fok ? "ACKED" : "NOT ACKED (continuing without IFPC)");
 		__atomic_store_n(&gpu_ifpc_boot, fok ? 1u : 0u, __ATOMIC_RELEASE);
+		/* Use the gen8.2.0 ordering: IFPC, then MINBW, then CORE_FW_START.
+		 * This feature only applies on idle entry. Do not change active
+		 * bandwidth votes or drop the GPU_SET hold here. */
+		uint32_t policy = gmu_boot_policy;
+		(void)PE_parse_boot_argn("baldur-a840-minbw", &policy, sizeof(policy));
+		const bool ready = gmu_vrb_status().ready && bw_check.ack &&
+		    bw_check.drained && !bw_check.diff && bw_check.words == 160u;
+		minbw_payload = baldur_a840_minbw_payload(policy, ready, fok &&
+		    ifpc_check.ack && ifpc_check.drained && !ifpc_check.diff, NBW);
+		if (minbw_payload) {
+			feat[1] = BALDUR_A840_HFI_FEATURE_MINBW;
+			feat[3] = minbw_payload;
+			bool accepted = hfi_send(BALDUR_A840_HFI_MSG_FEATURE_CTRL, feat, 4u);
+			printf("[BALDUR-A840]: HFI MINBW data=%x reply=%u ack=%u drained=%u diff=%u\n",
+			    minbw_payload, (unsigned)accepted, minbw_check.ack,
+			    minbw_check.drained, minbw_check.diff);
+		}
 	} else {
 		__atomic_store_n(&gpu_ifpc_boot, 0u, __ATOMIC_RELEASE);
 		printf("[BALDUR-A840]: IFPC disabled via boot-arg baldur-gpu-ifpc=0\n");
@@ -6661,6 +6685,7 @@ extern int baldur_ifpc_mark(uint32_t) __attribute__((weak_import));
  * below are metadata. Never dereference a device address from a descriptor
  * or touch the GMU aperture selector. */
 struct gpu_ifpc_path {
+	uint32_t features, idle_word;
 	uint32_t sampled, hyst, fence, fence_next, flush_next, saved_list, range;
 	uint32_t entries, complete, pipes, slices, first, last, final_reg;
 };
@@ -6743,6 +6768,13 @@ gpu_ifpc_snapshot_path(void)
 	flush_dcache64((addr64_t)buf->pa + co, 28, TRUE);
 	flush_dcache64((addr64_t)buf->pa + so, 4, TRUE);
 	const volatile uint32_t *p = (const volatile uint32_t *)(buf->va + co);
+	/* Firmware 0x50030021: FEATURE_CTRL updates the first feature
+	 * bitmap at 0x102dfc. Keep its readback independent of the ring ACK.
+	 * 0x11f8fc is also sampled by the idle timer routine (0x9b88). */
+	const volatile uint32_t *bits = gpu_ifpc_words(buf, 0x00102dfcu, 4);
+	const volatile uint32_t *idle = gpu_ifpc_words(buf, 0x0011f8fcu, 4);
+	if (bits) s.features = *bits;
+	if (idle) s.idle_word = *idle;
 	s.hyst = p[0];
 	s.fence = p[3];
 	const uint32_t list = p[5], final = p[6];
@@ -7376,7 +7408,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		const uint32_t *lp = (const uint32_t *)gmu_bufs[2].va;
 		for (unsigned i = 0; i < 8u; ++i) gl[i] = lp[i];
 	}
-	char text[1792];
+	char text[2048];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
@@ -7393,7 +7425,8 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "cc93a4=%08x/%08x/%08x cc8060=%08x/%08x/%08x cc90cc=%08x/%08x/%08x "
 	    "dcvs=%u/%u/%u dcvs_diff=%u/%u/%u/%u/%u dep_edge=%08x/%08x "
 	    "rcg_cfg=%08x/%08x gmu_pll=%08x/%08x/%08x/%08x "
-	    "dcvs_checked=%u hfi_perf=%u/%u/%u/%u hfi_bw=%u/%u/%u/%u vote=%u/%u/%x "
+	    "dcvs_checked=%u hfi_perf=%u/%u/%u/%u hfi_bw=%u/%u/%u/%u "
+	    "ifpc_ack=%u/%u/%u/%u minbw=%x/%u/%u/%u/%u fw_features=%08x idle_word=%08x vote=%u/%u/%x "
 	    "slots=%x t1=%x/%x/%x/%x/%x t3=%x/%x/%x/%x/%x "
 	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
@@ -7419,6 +7452,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    dcvs.cx_vote, dcvs.cx_freq, gpu_perf_msg[9], gpu_perf_msg[6 + 3 * (NGPU - 1)],
 	    gmu_cfg, hub_cfg, pll_mode, pll_op, pll_l, pll_alpha, (unsigned)checked,
 	    perf.words, perf.ack, perf.drained, perf.diff, bw.words, bw.ack, bw.drained, bw.diff,
+	    ifpc_check.words, ifpc_check.ack, ifpc_check.drained, ifpc_check.diff,
+	    minbw_payload, minbw_check.words, minbw_check.ack, minbw_check.drained, minbw_check.diff,
+	    path.features, path.idle_word,
 	    level, bus, expected, sampled,
 	    slot[0][0], slot[0][1], slot[0][2], slot[0][3], slot[0][4],
 	    slot[1][0], slot[1][1], slot[1][2], slot[1][3], slot[1][4],

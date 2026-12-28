@@ -1925,6 +1925,11 @@ int main(void) {
     assert(dcvs.dependency == 1 && dcvs.cx_freq == 1 && !dcvs.gx_vote && !dcvs.cx_vote && !dcvs.gx_freq);
     const uint32_t msg[] = {0x104a0f, 0, 1, 19, 3};
     uint32_t ring[] = {1, 19, 3, 0, 0, 0, 0x104a0f, 0};
+    assert(baldur_a840_minbw_payload(1, true, true, 12) == 0x00011e00u);
+    assert(!baldur_a840_minbw_payload(0, true, true, 12));
+    assert(!baldur_a840_minbw_payload(1, false, true, 12));
+    assert(!baldur_a840_minbw_payload(1, true, false, 12));
+    assert(!baldur_a840_minbw_payload(1, true, true, 1));
     assert(baldur_a840_table_ack(msg[0], 0x01030f, msg[0] | (1u << 19)));
     assert(!baldur_a840_table_ack(msg[0], 0x01020f, msg[0]));
     assert(!baldur_a840_table_ack(msg[0], 0x01030f, msg[0] ^ 1u));

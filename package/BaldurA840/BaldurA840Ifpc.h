@@ -275,6 +275,19 @@ baldur_a840_gx_wait_config(uint32_t gdscr, uint32_t cfg)
 #define BALDUR_A840_HFI_FEATURE_IFPC         9u
 #define BALDUR_A840_IFPC_LONG_HYST           0x1680u /* 5760 XO ticks = 300 us */
 
+#define BALDUR_A840_HFI_FEATURE_MINBW        20u
+#define BALDUR_A840_MINBW_INDEX              1u
+#define BALDUR_A840_MINBW_HYST               0x1e00u /* 400 us at 19.2 MHz */
+
+/* gen8.2.0 HFI FEATURE_CTRL uses the nonzero DDR row in bits 23:16
+ * and a separate hysteresis in the low 16 bits. It requires IFPC. */
+static inline uint32_t
+baldur_a840_minbw_payload(uint32_t policy, bool ready, bool ifpc, uint32_t rows)
+{
+	if (policy != 1 || !ready || !ifpc || rows <= BALDUR_A840_MINBW_INDEX) return 0;
+	return (BALDUR_A840_MINBW_INDEX << 16) | BALDUR_A840_MINBW_HYST;
+}
+
 #define BALDUR_A840_CP_APERTURE_CNTL_HOST    0x081cu
 
 /* pwrup_reglist counts & exact byte size (2392 B <= 8192 B dedicated pwrup BO). */
