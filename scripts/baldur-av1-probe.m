@@ -183,12 +183,196 @@ static bool run(const Clip *small, const Clip *large, OSType format, bool resize
     return passed == groups;
 }
 
+// Use AVPlayer's normal clock, seeking and cancellation. Check actual
+// video output timestamps. This does not measure display scan-out.
+static void pump(void)
+{
+    @autoreleasepool {
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+    }
+}
+
+static double now(void)
+{
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9;
+}
+
+static bool verifyOne(const Clip *clip, OSType format, CVPixelBufferRef buf, CMTime pts, int index)
+{
+    if (!buf || index < 0 || index >= clip->count) return false;
+    Results r = {.clip = clip, .format = format, .first = index};
+    gotImage(&r, (void *)(uintptr_t)1, noErr, 0, buf, pts, CMTimeMake(1, 30));
+    return r.decoded == 1 && !r.errors && !r.badPTS && !r.badY && !r.badUV;
+}
+
+// A direct mid-GOP AVPlayer seek may acknowledge the request but return
+// the next sync sample. Start at the preceding keyframe and play forward.
+// A completed seek alone never counts as a match.
+static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput *output, const Clip *clip, OSType format)
+{
+    const int targets[] = {17, 259, 61, 359, 123, 59, 197, 1, 311, 119, 241, 178};
+    const int total = sizeof(targets) / sizeof(*targets);
+    int good = 0, cancelled = 0;
+    // Allow both player and output to start before the first discontinuity.
+    [player playImmediatelyAtRate:1];
+    double wait = now();
+    while (now() - wait < 0.3) {
+        pump();
+        CMTime t = player.currentTime;
+        if ([output hasNewPixelBufferForItemTime:t]) {
+            CVPixelBufferRef b = [output copyPixelBufferForItemTime:t itemTimeForDisplay:NULL];
+            if (b) CFRelease(b);
+        }
+    }
+    [player pause];
+    for (int n = 0; n < total; ++n) {
+        int target = targets[n];
+        CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(clip->samples[target], false);
+        if (!a || !CFArrayGetCount(a) ||
+            CFDictionaryGetValue(CFArrayGetValueAtIndex(a, 0), kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue)
+            return false;
+        __block int previous = 0, complete = -1;
+        CMTime time = CMTimeMake(target, 30);
+        double begin = now();
+        if (n >= total / 2) {
+            previous = -1;
+            [player seekToTime:CMTimeMake((target + 137) % Frames, 30)
+             toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{ previous = ok; });
+            }];
+            [item cancelPendingSeeks];
+        }
+        CMTime key = CMTimeMake(target - target % GOP, 30);
+        [player seekToTime:key toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
+       completionHandler:^(BOOL ok) {
+            dispatch_async(dispatch_get_main_queue(), ^{ complete = ok; });
+        }];
+        while ((complete < 0 || previous < 0) && now() - begin < 5) pump();
+        if (complete != 1 || previous < 0) return false;
+        [player playImmediatelyAtRate:1];
+        CMTime actual = kCMTimeInvalid;
+        CVPixelBufferRef buf = NULL;
+        while (!buf && now() - begin < 5) {
+            CMTime cursor = player.currentTime;
+            if ([output hasNewPixelBufferForItemTime:cursor])
+                buf = [output copyPixelBufferForItemTime:cursor itemTimeForDisplay:&actual];
+            if (buf && (!CMTIME_IS_NUMERIC(actual) || CMTimeCompare(actual,time))) {
+                CFRelease(buf);
+                buf = NULL;
+            }
+            if (!buf) pump();
+        }
+        [player pause];
+        double elapsed = now() - begin;
+        printf("key=%d ", target - target % GOP);
+        if (n >= total / 2 && previous == 0) ++cancelled;
+        bool ok = verifyOne(clip, format, buf, actual, target);
+        if (buf) CFRelease(buf);
+        printf("target=%d prior=%d done=%d pts=%lld/%d ok=%d seconds=%.6f\n",
+               target, n < total / 2 ? -2 : previous, complete, (long long)actual.value,
+               actual.timescale, ok, elapsed);
+        if (!ok) break;
+        ++good;
+    }
+    printf("test=locate verified=%d/%d cancelled=%d/%d\n", good, total, cancelled, total / 2);
+    return good == total && cancelled == total / 2;
+}
+
+static bool play(AVPlayer *player, AVPlayerItemVideoOutput *output, const Clip *clip, OSType format)
+{
+    double begin = now(), first = 0, last = 0, gap = 0;
+    int count = 0, prev = -1, missing = 0, invalid = 0, gapAt = -1;
+    // Retain only a few frames. Read them after pausing to keep CRC work
+    // off the sampling path.
+    CVPixelBufferRef checks[3] = {};
+    CMTime times[3] = {};
+    int indexes[3] = {};
+    [player playImmediatelyAtRate:1.0];
+    while (now() - begin < 22 && prev < clip->count - 1) {
+        pump();
+        CMTime t = player.currentTime;
+        if (player.currentItem.status == AVPlayerItemStatusFailed) break;
+        if (![output hasNewPixelBufferForItemTime:t]) continue;
+        CMTime actual = kCMTimeInvalid;
+        CVPixelBufferRef buf = [output copyPixelBufferForItemTime:t itemTimeForDisplay:&actual];
+        if (!buf) continue;
+        double stamp = now();
+        int i = CMTIME_IS_NUMERIC(actual) ?
+            (int)CMTimeConvertScale(actual, 30, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value : -1;
+        if (i < 0 || i >= clip->count || CMTimeCompare(actual, CMTimeMake(i, 30)) || i <= prev ||
+            !CVPixelBufferGetIOSurface(buf) || CVPixelBufferGetPixelFormatType(buf) != format ||
+            CVPixelBufferGetWidth(buf) != (size_t)clip->width || CVPixelBufferGetHeight(buf) != (size_t)clip->height) {
+            ++invalid;
+            CFRelease(buf);
+            continue;
+        }
+        if (!count) first = stamp;
+        else if (stamp - last > gap) { gap = stamp - last; gapAt = i; }
+        last = stamp;
+        missing += i - prev - 1;
+        prev = i;
+        ++count;
+        int slot = i * 3 / clip->count;
+        if (!checks[slot]) {
+            checks[slot] = buf;
+            times[slot] = actual;
+            indexes[slot] = i;
+        } else CFRelease(buf);
+    }
+    [player pause];
+    int checked = 0;
+    for (int i = 0; i < 3; ++i) if (checks[i]) {
+        if (verifyOne(clip, format, checks[i], times[i], indexes[i])) ++checked;
+        CFRelease(checks[i]);
+    }
+    missing += clip->count - 1 - prev;
+    printf("test=play observed=%d missing=%d invalid=%d checked=%d first_s=%.6f span_s=%.6f fps=%.3f max_gap_ms=%.3f gap_at=%d\n",
+           count, missing, invalid, checked, count ? first - begin : -1, last - first,
+           count > 1 ? (count - 1) / (last - first) : 0, gap * 1000, gapAt);
+    return count == clip->count && !invalid && checked == 3;
+}
+
+static bool playerTest(const char *path, const Clip *clip, OSType format, bool playback)
+{
+    NSURL *url = [NSURL fileURLWithPath:@(path)];
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(format),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    }];
+    output.suppressesPlayerRendering = YES;
+    [item addOutput:output];
+    AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
+    player.muted = YES;
+    double start = now();
+    while (item.status == AVPlayerItemStatusUnknown && now() - start < 8) pump();
+    if (!playback && item.status == AVPlayerItemStatusReadyToPlay) {
+        __block int ready = -1;
+        [player prerollAtRate:1 completionHandler:^(BOOL done) {
+            dispatch_async(dispatch_get_main_queue(), ^{ ready = done; });
+        }];
+        while (ready < 0 && now() - start < 8) pump();
+        printf("preroll=%d\n",ready);
+        CVPixelBufferRef initial = [output copyPixelBufferForItemTime:kCMTimeZero itemTimeForDisplay:NULL];
+        if (initial) CFRelease(initial);
+    }
+    bool ok = item.status == AVPlayerItemStatusReadyToPlay &&
+              (playback ? play(player, output, clip, format) : locate(player, item, output, clip, format));
+    if (!ok) fprintf(stderr, "player=%ld error=%ld\n", (long)item.status, (long)item.error.code);
+    [player pause];
+    [item cancelPendingSeeks];
+    [item removeOutput:output];
+    [player replaceCurrentItemWithPlayerItem:nil];
+    return ok;
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
-        if (argc != 6 || (strcmp(argv[1], "seek") && strcmp(argv[1], "resize")) ||
+        if (argc != 6 || (strcmp(argv[1], "seek") && strcmp(argv[1], "resize") &&
+                          strcmp(argv[1], "locate") && strcmp(argv[1], "play")) ||
             (strcmp(argv[2], "8") && strcmp(argv[2], "10"))) {
-            fprintf(stderr, "usage: baldur-av1-probe seek|resize 8|10 1080p.mp4 4k.mp4 reference.crc\n");
+            fprintf(stderr, "usage: baldur-av1-probe seek|resize|locate|play 8|10 1080p.mp4 4k.mp4 reference.crc\n");
             return 2;
         }
         setbuf(stdout, NULL);
@@ -201,7 +385,9 @@ int main(int argc, const char *argv[])
         if (ok) {
             OSType format = !strcmp(argv[2], "8") ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :
                                                      kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-            ok = run(&small, &large, format, !strcmp(argv[1], "resize"));
+            if (!strcmp(argv[1], "locate") || !strcmp(argv[1], "play"))
+                ok = playerTest(argv[4], &large, format, !strcmp(argv[1], "play"));
+            else ok = run(&small, &large, format, !strcmp(argv[1], "resize"));
         } else fprintf(stderr, "invalid AV1 clip, timing, sync sample or reference\n");
         for (int i = 0; i < small.count; ++i) if (small.samples[i]) CFRelease(small.samples[i]);
         for (int i = 0; i < large.count; ++i) if (large.samples[i]) CFRelease(large.samples[i]);
