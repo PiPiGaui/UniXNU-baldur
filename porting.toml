@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176s (records/2026-12-27-r176s.md) 可选 baldur-av1-deps 已装到 /Library/UniXNU，单参数仅检查。未改系统默认处理方式，继续用 R176r 内核。",
   "R176r (records/2026-12-27-r176r.md) 解码顺序 AV1 完成请求允许帧自然返回 80 ms，保留参考帧至空闲一秒或显式关闭、资源回收。新增 av1fin 统计。",
   "R176q1 (records/2026-12-27-r176q1.md) 新增 hw.baldur_vm_pool，默认 1，写 0 释放并禁用。baldur-vm --linux-cmd 通过可选 BusyBox 镜像执行来宾任务。",
   "R176p1 (records/2026-12-27-r176p1.md) 新增 hw.baldur_vm_linux 与 baldur-vm --linux，单核共享来宾，从 0x80200000 进入 arm64 Image。保持既有任务接口。",
@@ -1020,6 +1021,7 @@ paths = [
   "scripts/build-baldur-video.py",
   "package/BaldurPlatformIpc/BaldurUfsSuperExt4.*",
   "scripts/baldur-av1-probe.m",
+  "scripts/baldur-av1-deps.c",
 ]
 inputs = [
   "SM8850P (Kaanapali) Qualcomm Iris VPU 4.0 (0x0AA00000, VIDEO_CC 0x0AAF0000, GIC SPI 174 / INTID 206, Apps-SMMU SIDs 0x1940/0x1943/0x1944/0x1A20, PAS ID 9, video_mem carveout 0x9A600000..0x9AE00000, stock vendor_a:/firmware/vpu40_2v.mbn).",
@@ -1032,6 +1034,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R176s (records/2026-12-27-r176s.md) 两条 4K 8/10 位 AV1 MP4 各修正 90 处 sdtp 多帧样本依赖标志，码流不变。修正副本直接定位 708/708、取消 354/354，原片仍失败。",
   "R176r (records/2026-12-27-r176r.md) 4K 8/10 位播放两轮 1440 帧，29.843–29.859 帧/秒。48 次从关键帧顺放到目标、24 次取消、另 1200 帧逐帧比对通过。直接定位第 17 帧仍失败。",
   "R176l (records/2026-12-27-r176l.md) Y700 两轮 AV1 8/10 位共 2400 帧，4K 关键帧前后跳转均复用会话，12 次 1080p 和 4K 互切均重建。逐帧 PTS、Y 和 UV CRC 正确。带校验的 360 帧跳转均超过 12 秒，实际播放节奏未测。",
   "R175z1 (records/2026-12-27-r175z1.md) 4K AV1 在 PSC 后复用 96288768 B 规格一致的工作缓冲。8 位、10 位均通过 360 和 1800 帧强制硬解，1080p 对照各 60 帧，合计 4440/4440，零丢帧和错误。",
@@ -1047,10 +1050,10 @@ completion = [
   "Boot-time Iris and VideoToolbox are enabled. R164 verified H.264 and HEVC. R167 covered VP9. R175z1 verified sustained 4K AV1 decoding and R176l checked keyframe seeks and resolution switches with session recreation.",
 ]
 limits = [
-  "H.264, HEVC, VP9 and AV1 have hardware decode results on the Y700. R176r covers AV1 playback to AVPlayerItemVideoOutput, explicit keyframe preroll and cancellation. Direct seeks failed at frame 17. Resolution changes require session recreation.",
+  "H.264, HEVC, VP9 and AV1 have hardware decode results on the Y700. Direct AV1 seeks in the two original MP4s still fail at frame 17. R176s corrects separate copies only. Resolution changes require session recreation.",
 ]
 next_action = [
-  "Trace frame selection and Y/UV data on direct seeks. Verify browser playback, display pacing and more content.",
+  "Check browser playback, display pacing, additional MP4 layouts and a wider range of content.",
 ]
 evidence = [
   { kind = "source", reference = "package/BaldurVideo/BaldurIrisPhase0.cpp", result = "SM8850P Iris VPU 4.0 Phase-0 bring-up, SMMU Stage-1, PAS ID 9, GIC SPI 174, and clean teardown." },
@@ -1130,6 +1133,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176s (records/2026-12-27-r176s.md) 新增用户态 AV1 MP4 依赖检查和副本修正工具，M4 及平板产物一致。工具 ASan/UBSan、12 套主机及 R173 CDSP 通过。内核未变，无刷写。",
   "R176r (records/2026-12-27-r176r.md) 12 套主机及 R173 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 刷前后各两次 96 MiB 回读通过。",
   "R176q1 (records/2026-12-27-r176q1.md) 可选构建静态 BusyBox 来宾。12 套主机及 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 刷前后各两次回读均通过。",
   "R176p1 (records/2026-12-27-r176p1.md) 首版和修订版分别验证 12 套主机及 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B。两次仅写 boot_b，刷前后各两次全量回读。",
@@ -1217,6 +1221,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176s (records/2026-12-27-r176s.md) 播放器探针增加 direct 与 all，逐个核对实际 PTS 及 Y、UV CRC。两种位深全部非关键帧耗时中位数 162.9275 和 166.6335 ms。",
   "R176r (records/2026-12-27-r176r.md) 新增 AVPlayer 输出时钟、定位、取消与双平面 CRC 检查。四轮播放最大间隔 89.703–96.290 ms，驱动 4392 帧进出相等，err=0。未测上屏帧率。",
   "R176q1 (records/2026-12-27-r176q1.md) 新增 reused、pool_bytes。实机 11280 B 命令输入，33824 B 逐字节一致。退出码及超长拒绝通过，M4 ASan/UBSan 回放通过。",
   "R176p1 (records/2026-12-27-r176p1.md) 通过 ramoops 回收来宾控制台。实机 34503 B 输入逐项匹配。1415 次接收等待中有 446 次触发 1 ms 重查，无整笔事务超时。",
