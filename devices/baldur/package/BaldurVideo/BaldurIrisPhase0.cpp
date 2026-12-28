@@ -75,6 +75,7 @@ extern volatile uint32_t vt_host_frames_in;
 extern volatile uint32_t vt_host_frames_out;
 extern volatile uint32_t vt_host_errors;
 extern volatile uint32_t vt_host_error_stage;
+extern volatile uint32_t vt_av1_finish, vt_av1_drain, vt_av1_continue;
 extern volatile int32_t  vt_host_error_value;
 extern volatile uint32_t iris_media_stats[14];
 }
@@ -1597,7 +1598,7 @@ baldur_video_format_status(char *dst, size_t cap)
 	const uint32_t liveSe  = v ? (v->hfi.sys_error ? 1U : 0U) : 0U;
 	const uint32_t liveFsr = (v && v->smmuArmed && v->cbVa) ? rd32(v->cbVa, 0x58U) : 0U;
 	int n = snprintf(dst, cap,
-	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/dcap%u(ok%u:f%u:h%u:v%u:a%u)/unk%u(0x%x)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/de='%s'",
+	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/dcap%u(ok%u:f%u:h%u:v%u:a%u)/unk%u(0x%x)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/av1fin%u:%u:%u/de='%s'",
 	                 gStatusSnap,
 	                 (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE),
 	                 (unsigned)vt_host_sessions,
@@ -1627,6 +1628,9 @@ baldur_video_format_status(char *dst, size_t cap)
 	                 (unsigned)liveMsg,
 	                 (unsigned)liveSe,
 	                 (unsigned)liveFsr,
+	                 (unsigned)__atomic_load_n(&vt_av1_finish, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_av1_drain, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_av1_continue, __ATOMIC_RELAXED),
 	                 (v && v->hfi.dbg_err_msg[0]) ? v->hfi.dbg_err_msg : "");
 	if (n < 0) return 0U;
 	return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1U;

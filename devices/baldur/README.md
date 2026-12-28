@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176q1](records/2026-12-27-r176q1.md) Y700 已可通过原厂 Gunyah 执行 Linux 命令，112 次 BusyBox 和 22 次原镜像全部通过。开启内存复用后，亮屏命令往返中位数从 45.021 降至 23.051 毫秒。物理 EL2 仍由 Gunyah 管理。
+**最近一次真机验证**　[R176r](records/2026-12-27-r176r.md) 4K AV1 播放器首帧后的最长间隔从约 1.25 秒降到 89.703–96.290 毫秒。四轮共 1440 帧，48 个顺放定位目标和 24 次取消均通过。直接跳到第 17 帧仍失败。
+
+**R176q1 记录**　[R176q1](records/2026-12-27-r176q1.md) Y700 已可通过原厂 Gunyah 执行 Linux 命令，112 次 BusyBox 和 22 次原镜像全部通过。开启内存复用后，亮屏命令往返中位数从 45.021 降至 23.051 毫秒。物理 EL2 仍由 Gunyah 管理。
 
 **R176p1 记录**　[R176p1](records/2026-12-27-r176p1.md) Y700 通过原厂 Gunyah 实跑 Linux 6.12.41，100 次启动、子进程校验、关机和内存回收均通过，主机往返中位数 34.829 毫秒。来宾单核 EL1，物理 EL2 仍属 Gunyah。
 
@@ -638,7 +640,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176q1](records/2026-12-27-r176q1.md) The Y700 ran 112 BusyBox commands and 22 Linux checksum jobs on stock Gunyah. Reusing guest buffers reduced the median round trip with the screen on from 45.021 to 23.051 ms. Gunyah retains physical EL2.
+**Last device test**　[R176r](records/2026-12-27-r176r.md) The longest gap after the first 4K AV1 frame fell from about 1.25 s to 89.703–96.290 ms. AVPlayer delivered all 1,440 frames. All 48 seeks with explicit keyframe preroll and 24 cancellations passed. Direct seeking to frame 17 still failed.
+
+**R176q1 baseline**　[R176q1](records/2026-12-27-r176q1.md) The Y700 ran 112 BusyBox commands and 22 Linux checksum jobs on stock Gunyah. Reusing guest buffers reduced the median round trip with the screen on from 45.021 to 23.051 ms. Gunyah retains physical EL2.
 
 **R176p1 baseline**　[R176p1](records/2026-12-27-r176p1.md) The Y700 booted Linux 6.12.41 under stock Gunyah. All 100 runs passed the child process checksum, shutdown and memory reclamation tests. Median host round trip was 34.829 ms. Linux runs at EL1 on one vCPU. Gunyah retains EL2.
 

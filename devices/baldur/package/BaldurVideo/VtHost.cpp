@@ -64,6 +64,8 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_live_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_dcop_miss;
+// AV1 decode-order finish requests, hardware drains and immediate continuations.
+volatile uint32_t vt_av1_finish, vt_av1_drain, vt_av1_continue;
 char vt_host_last_dcop[48];
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
@@ -152,6 +154,7 @@ constexpr unsigned MaxSyncReplies = 8;
 constexpr unsigned AsyncInFlight = 3;
 constexpr uint32_t AsyncDemtMs = 2000;
 constexpr uint32_t IdleCloseMs = 1000;   // workerMain: the lock screen's player opens a new session every 3 s or so
+constexpr uint32_t Av1DrainGraceMs = 80;  // allow a just-submitted frame to complete normally
 constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for this long drops what is left (answerFinish)
 // Device sessions held at once (makeRoom). The lock screen's player starts a session for every clip and lets the old ones go
 // only much later; each held a 4K decoder on the host (one of the reference decoder's eight) and, copying, 14 CAPTURE buffers of 26.7 MB in
@@ -436,6 +439,7 @@ struct Session {
     bool finishWanted = false, draining = false;
     uint64_t finishRequest = 0;
     uint64_t finishDeadline = 0;
+    uint64_t drainAfter = 0, closeAfter = 0;
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
     Event events[64];
     unsigned eventHead = 0, eventTail = 0;
@@ -1417,8 +1421,15 @@ int decoderCommand(Session *s, uint32_t command) {
 
 void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // A dfin can arrive before the first source-change event. STOP then
+    // fails with EINVAL because CAPTURE is not streaming. AVPlayer also
+    // finishes just its poster frame and continues from the same GOP.
+    const uint64_t now = mach_absolute_time();
+    const bool av1 = s->codec == cc("av01") && s->decodeOrder;
+    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail &&
+        s->captureStreaming && now >= s->drainAfter && now < s->finishDeadline) {
+        s->drainAfter = 0;
+        if (av1) __atomic_fetch_add(&vt_av1_drain, 1U, __ATOMIC_RELAXED);
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -1449,6 +1460,8 @@ void answerFinish(Session *s) {
     h.request = s->finishRequest;
     s->finishWanted = false;
     s->finished = true;
+    s->closeAfter = 0;
+    if (av1) clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &s->closeAfter);
     IOLockUnlock(s->lock);
     replyStatus(s->client, h, 0);
     IOLockLock(s->lock);
@@ -1543,12 +1556,21 @@ void workerMain(void *argument, wait_result_t) {
             // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
             // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
             // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
-                idle = true;
-                break;
-            }
             AbsoluteTime deadline;
             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
+            const uint64_t now = mach_absolute_time();
+            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
+                // Preserve AV1 references across a short dfin/next-frame gap.
+                // makeRoom and dinv still evict immediately.
+                if (now >= s->closeAfter) {
+                    idle = true;
+                    break;
+                }
+                if (s->closeAfter < deadline) deadline = s->closeAfter;
+            }
+            if (s->finishWanted && !s->draining && s->captureStreaming && s->pendingFrames &&
+                s->inputHead == s->inputTail && s->drainAfter && s->drainAfter < deadline)
+                deadline = s->drainAfter;
             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
                 uint64_t idleFor;
                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
@@ -2339,6 +2361,8 @@ int queueFrameAnswered(Session *s, const uint8_t *m, uint32_t n, uint64_t reques
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
+    if (s->finished && s->closeAfter && !s->idleClosed)
+        __atomic_fetch_add(&vt_av1_continue, 1U, __ATOMIC_RELAXED);
     s->finished = false;
     s->idleDrained = false;
     IOLockUnlock(s->lock);
@@ -2724,6 +2748,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             IOLockLock(s->lock);
             s->finishWanted = true;
             s->finishRequest = h.request;
+            s->drainAfter = 0;
+            if (s->codec == cc("av01") && s->decodeOrder) {
+                __atomic_fetch_add(&vt_av1_finish, 1U, __ATOMIC_RELAXED);
+                clock_interval_to_deadline(Av1DrainGraceMs, kMillisecondScale, &s->drainAfter);
+            }
             clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
             s->pendingAtDeadline = s->pendingFrames;
             IOLockUnlock(s->lock);
