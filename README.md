@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177d](records/2026-12-28-r177d.md) AV1 预加载改为解码队列就绪后计时。Y700 休眠前后冷启动 24/24，另测原片非关键帧定位 708/708 和取消 354/354，均无硬件排空。
+**最近一次真机验证**　[R177e](records/2026-12-28-r177e.md) 四轮定时唤醒后八核和内屏均恢复。三轮 SS3 共返回 54 次，APPS 的四组休眠和唤醒命令在各采样点均未使能。整机深睡仍待验证。
+
+**R177d 记录**　[R177d](records/2026-12-28-r177d.md) AV1 预加载改为解码队列就绪后计时。Y700 休眠前后冷启动 24/24，另测原片非关键帧定位 708/708 和取消 354/354，均无硬件排空。
 
 **R177c 记录**　[R177c](records/2026-12-28-r177c.md) 新增 Baldur AV1 播放器。Y700 直接读取两条 4K AV1 原片，亮屏全量定位 708/708、取消 354/354。另有四次预加载超时，已定位到硬件排空时段。
 
@@ -666,7 +668,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177d](records/2026-12-28-r177d.md) The AV1 decoder now starts its drain timer after queue setup. Y700 passed 24 cold starts across sleep cycles plus 708 non-keyframe seeks and 354 cancellations, with no hardware drains.
+**Last device test**　[R177e](records/2026-12-28-r177e.md) All eight cores and the internal display resumed in four timed tests. Three SS3 trials recorded 54 returns. No sleep or wake commands were enabled in the four sampled APPS groups. System-wide collapse remains unconfirmed.
+
+**R177d baseline**　[R177d](records/2026-12-28-r177d.md) The AV1 decoder now starts its drain timer after queue setup. Y700 passed 24 cold starts across sleep cycles plus 708 non-keyframe seeks and 354 cancellations, with no hardware drains.
 
 **R177c baseline**　[R177c](records/2026-12-28-r177c.md) Baldur AV1 now opens local 4K AV1 MP4 files without a separate copy. On Y700, all 708 non-keyframe seeks and 354 cancellations passed in the screen-on trial. Four separate preroll timeouts coincided with hardware drains.
 

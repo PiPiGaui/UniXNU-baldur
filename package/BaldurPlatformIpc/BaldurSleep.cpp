@@ -26,6 +26,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
+#include "BaldurQcomRpmh.h"
 #include "BaldurSleepStats.h"
 #include "BaldurHardware.h"
 #include "BaldurPlatformIpc.h"
@@ -50,9 +51,9 @@ void baldur_a840_sleep_quiesce(bool entering) __attribute__((weak_import));
 
 namespace {
 
-constexpr uint32_t kPonPpid       = 0x013U;
+constexpr uint32_t kPonPpid       = BALDUR_SPMI_PON_PPID;
 constexpr uint8_t  kPonIntRtSts   = 0x10U;
-constexpr uint8_t  kPonKeyMask    = 0x80U;
+constexpr uint8_t  kPonIntLatSts  = 0x18U;
 constexpr uint32_t kHallGpioPin   = 65U;
 
 struct SleepWakePollHw {
@@ -61,12 +62,14 @@ struct SleepWakePollHw {
 	int               ponApid;
 	IOMemoryMap      *hallMap;
 	volatile uint8_t *hallPinVa;
-	uint8_t           basePonRt;
+	BaldurPonPoll     key;
 	uint8_t           baseHallIn;
-	uint32_t          lastWakeSrc; /* 0=none/timer, 1=PON key, 2=Hall lid */
+	uint32_t          lastWakeSrc; /* 0=timer, 1=PON level, 2=Hall, 3=PON latch */
+	uint32_t          polls, failures;
+	uint8_t           initialRt, initialLat, lastRt, lastLat;
 };
 
-static SleepWakePollHw gWakeHw = { nullptr, nullptr, -1, nullptr, nullptr, 0U, 0U, 0U };
+static SleepWakePollHw gWakeHw = { .ponApid = -1 };
 static IONotifier     *gSleepNotifier = nullptr;
 static thread_call_t   gSleepRetryCall = nullptr;
 static uint32_t        gSleepStarted = 0U;
@@ -106,15 +109,80 @@ bool spmiObsRead8Raw(volatile uint8_t *ch, uint8_t reg, uint8_t *out)
 	return false;
 }
 
+/* Fixed-address, read-only sampling. The board callbacks run after other
+ * CPUs have stopped and before they resume. No allocation, trigger, ACK
+ * or read/modify/write of any TCS in either callback. */
+struct SleepTcs {
+	uint32_t status, wait, enable, addr, data;
+};
+struct SleepRsc {
+	uint32_t amc[3];
+	SleepTcs set[4];
+};
+static struct {
+	IOMemoryMap *map;
+	volatile uint8_t *base;
+	uint32_t id, cfg, commands;
+	QcomRscLayout layout;
+	SleepRsc pre, post;
+} gRsc;
+
+static void prepareRsc()
+{
+	IODeviceMemory *mem = IODeviceMemory::withRange(BALDUR_APPS_RSC_DRV2_PA, 0x4000U);
+	if (!mem) return;
+	gRsc.map = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+	mem->release();
+	if (!gRsc.map) return;
+	volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(gRsc.map->getVirtualAddress());
+	if (!base) return;
+	gRsc.id = mmioRd32(base, 0);
+	gRsc.cfg = mmioRd32(base, 0x0cU);
+	gRsc.commands = baldur_rsc_commands(gRsc.id, gRsc.cfg);
+	if (!gRsc.commands) return;
+	gRsc.layout = qcom_rsc_layout(gRsc.id);
+	__atomic_store_n(&gRsc.base, base, __ATOMIC_RELEASE);
+}
+
+static void sampleRsc(SleepRsc &r)
+{
+	volatile uint8_t *base = __atomic_load_n(&gRsc.base, __ATOMIC_ACQUIRE);
+	if (!base) return;
+	const QcomRscLayout &l = gRsc.layout;
+	/* No CONTROL_TCS on this channel. Observe the three active statuses
+	 * to distinguish an unfinished transfer from an empty sleep set. */
+	for (unsigned i = 0; i < 3; ++i)
+		r.amc[i] = mmioRd32(base, BALDUR_APPS_RSC_TCS_OFF + i * l.tcs_stride + l.status);
+	for (unsigned i = 0; i < 4; ++i) {
+		const uint32_t off = BALDUR_APPS_RSC_TCS_OFF + (3U + i) * l.tcs_stride;
+		SleepTcs &s = r.set[i];
+		s.status = mmioRd32(base, off + l.status);
+		s.wait = mmioRd32(base, off + l.wait_for_cmpl);
+		s.enable = mmioRd32(base, off + l.cmd_enable);
+		s.addr = s.data = 0;
+		/* Report only the first enabled command. Disabled slots may be stale. */
+		const uint32_t active = s.enable & ((1U << gRsc.commands) - 1U);
+		if (active) {
+			const uint32_t cmd = off + (uint32_t)__builtin_ctz(active) * l.cmd_stride;
+			s.addr = mmioRd32(base, cmd + l.cmd_addr);
+			s.data = mmioRd32(base, cmd + l.cmd_data);
+		}
+	}
+}
+
 void baldurSleepBoardPrepare(void)
 {
-	gWakeHw.lastWakeSrc = 0U;
-	uint8_t rt = 0U;
-	if (gWakeHw.ponChVa && spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt)) {
-		gWakeHw.basePonRt = rt;
-	} else {
-		gWakeHw.basePonRt = 0U;
-	}
+	sampleRsc(gRsc.pre);
+	gWakeHw.lastWakeSrc = 0;
+	gWakeHw.polls = gWakeHw.failures = 0;
+	uint8_t rt = 0, lat = 0;
+	const bool rtOk = spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt);
+	const bool latOk = spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntLatSts, &lat);
+	gWakeHw.initialRt = gWakeHw.lastRt = rt;
+	gWakeHw.initialLat = gWakeHw.lastLat = lat;
+	gWakeHw.key = {true, false};
+	(void)gWakeHw.key.sample(rtOk, rt, latOk, lat);
+	if (!rtOk || !latOk) ++gWakeHw.failures;
 	if (gWakeHw.hallPinVa) {
 		gWakeHw.baseHallIn = static_cast<uint8_t>(mmioRd32(gWakeHw.hallPinVa, 0x04U) & 1U);
 	}
@@ -122,21 +190,21 @@ void baldurSleepBoardPrepare(void)
 
 void baldurSleepBoardRestore(void)
 {
-	/* Nothing to restore in IRQ-masked context; IOPMrootDomain callback restores peripherals. */
+	sampleRsc(gRsc.post);
 }
 
 int baldurSleepPollWake(void)
 {
 	if (gWakeHw.ponChVa) {
-		uint8_t rt = 0U;
-		if (spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt)) {
-			if ((rt & kPonKeyMask) == 0U) {
-				gWakeHw.basePonRt &= static_cast<uint8_t>(~kPonKeyMask);
-			} else if ((gWakeHw.basePonRt & kPonKeyMask) == 0U) {
-				gWakeHw.lastWakeSrc = 1U;
-				return 1;
-			}
-		}
+		++gWakeHw.polls;
+		uint8_t rt = 0, lat = 0;
+		const bool rtOk = spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntRtSts, &rt);
+		const bool latOk = spmiObsRead8Raw(gWakeHw.ponChVa, kPonIntLatSts, &lat);
+		gWakeHw.lastRt = rt;
+		gWakeHw.lastLat = lat;
+		if (!rtOk || !latOk) ++gWakeHw.failures;
+		gWakeHw.lastWakeSrc = gWakeHw.key.sample(rtOk, rt, latOk, lat);
+		if (gWakeHw.lastWakeSrc) return 1;
 	}
 	if (gWakeHw.hallPinVa) {
 		const uint8_t cur = static_cast<uint8_t>(mmioRd32(gWakeHw.hallPinVa, 0x04U) & 1U);
@@ -236,6 +304,7 @@ void prepareWakePollHardware(void)
 void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
 {
 	prepareWakePollHardware();
+	prepareRsc();
 	if (!gSleepNotifier) {
 		gSleepNotifier = registerSleepWakeInterest(&baldurSleepWakeInterest, nullptr, nullptr);
 	}
@@ -581,6 +650,42 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_votes, CTLTYPE_STRING | CTLFLAG_RD | CTL
     NULL, 0, sleep_votes_read, "A", "On-demand AOP DDR and CX vote snapshots");
 
 static int
+sleep_rsc_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[1024] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	SleepRsc live = {};
+	sampleRsc(live);
+	int n = snprintf(buf, sizeof(buf), "drv2=%08x cfg=%08x nc=%u polls=%u failed=%u key=%02x/%02x/%02x/%02x armed=%u src=%u",
+	    gRsc.id, gRsc.cfg, gRsc.commands, gWakeHw.polls, gWakeHw.failures,
+	    gWakeHw.initialRt, gWakeHw.initialLat, gWakeHw.lastRt, gWakeHw.lastLat,
+	    gWakeHw.key.armed ? 1U : 0U, gWakeHw.lastWakeSrc);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	const SleepRsc *samples[] = { &live, &gRsc.pre, &gRsc.post };
+	for (unsigned i = 0; i < 3; ++i) {
+		const SleepRsc &r = *samples[i];
+		const int len = snprintf(buf + n, sizeof(buf) - n, " %s_amc=%x/%x/%x",
+		    i == 0 ? "now" : (i == 1 ? "before" : "after"), r.amc[0], r.amc[1], r.amc[2]);
+		if (len < 0 || (size_t)len >= sizeof(buf) - n) return EOVERFLOW;
+		n += len;
+		for (unsigned j = 0; j < 4; ++j) {
+			const SleepTcs &s = r.set[j];
+			const int m = snprintf(buf + n, sizeof(buf) - n, " t%u=%x/%x/%x/%x/%x",
+			    j + 3U, s.status, s.wait, s.enable, s.addr, s.data);
+			if (m < 0 || (size_t)m >= sizeof(buf) - n) return EOVERFLOW;
+			n += m;
+		}
+	}
+	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_rsc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_rsc_read, "A", "DRV2 active status, TCS status/wait/enable/first addr/data and PON samples");
+
+
+static int
 sleep_residency_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
@@ -664,7 +769,7 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 
 /* Same callback, new interval for the next sleep. ArmCpu uses the earlier
  * of the input poll and the absolute wake deadline. Longer intervals are
- * opt-in: the power key uses a level sample and needs to be held longer. */
+ * opt-in: short taps depend on a fresh, unmasked PON latch. */
 static int
 sleep_poll_ctl SYSCTL_HANDLER_ARGS
 {

@@ -419,6 +419,22 @@ static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
         assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 607, off) == QcomSmemMissing);
         build_global_smem(mem, 0x434F5424U, 0x54525024U, 0xA5A5U, 631U, 24U, record);
         assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 631, off) == QcomSmemCorrupt);
+        /* Boot-held power, unrelated RESIN, sticky latch and lost samples. */
+        BaldurPonPoll key = {true, false};
+        assert(key.sample(true, 0x80, true, 0x80) == 0 && key.held);
+        assert(key.sample(true, 0, true, 0x80) == 0 && !key.held && !key.armed);
+        assert(key.sample(true, 0, false, 0) == 0 && !key.armed);
+        assert(key.sample(true, 0x40, true, 0x40) == 0 && key.armed);
+        assert(key.sample(false, 0, false, 0x80) == 0);
+        assert(key.sample(true, 0x10, true, 0x80) == 3);
+        key = {true, false};
+        assert(key.sample(true, 0x10, true, 0x80) == 0);
+        assert(key.sample(true, 0x90, false, 0) == 1);
+        const uint32_t cfg = (8U << 12) | (24U << 27);
+        assert(baldur_rsc_commands(0x40500, cfg) == 24);
+        assert(!baldur_rsc_commands(0x20000, cfg) && !baldur_rsc_commands(0, cfg));
+        assert(!baldur_rsc_commands(0x40500, cfg - (2U << 12)));
+        assert(!baldur_rsc_commands(0x40500, cfg + (1U << 27)));
         assert(!baldur_vote_offset(0, 10) && !baldur_vote_offset(0xa1157a75U, 0));
         assert(!baldur_vote_offset(0xa1157a75U, 21));
         assert(baldur_vote_offset(0xa1157a75U, 20) == 0x200);

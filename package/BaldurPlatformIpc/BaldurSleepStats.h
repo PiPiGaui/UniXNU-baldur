@@ -38,4 +38,36 @@ baldur_vote_offset(uint32_t magic, uint32_t count)
 	const uint32_t offset = kBaldurDdrStats + 8 + count * 16;
 	return offset + kBaldurDdrWords * 4 <= 0x400 ? offset : 0;
 }
+
+/* PMK8850 PON_HLOS exposes the power key on line 7. The observer must
+ * never acknowledge another driver's latch. Only a new assertion after
+ * an idle, unlatched sample can represent a press between polls. */
+struct BaldurPonPoll {
+	bool held, armed;
+
+	/* Accept level on the first new press and latch on an intervening tap.
+	 * A key already down on entry needs a release before it can wake. */
+	uint32_t sample(bool rtOk, uint8_t rt, bool latOk, uint8_t lat)
+	{
+		if (rtOk && !held && (rt & 0x80U)) return 1;
+		if (armed && latOk && (lat & 0x80U)) return 3;
+		if (rtOk && !(rt & 0x80U)) {
+			held = false;
+			if (latOk && !(lat & 0x80U)) armed = true;
+		}
+		return 0;
+	}
+};
+
+/* DRV2 uses the third six-bit field in DRV_PRNT_CHLD_CONFIG. The
+ * channel@0 table places three active TCS before sleep (3,4) and wake
+ * (5,6). Read command descriptors only for these four sets. */
+static inline uint32_t
+baldur_rsc_commands(uint32_t id, uint32_t cfg)
+{
+	const uint32_t major = (id >> 16) & 0xffU;
+	const uint32_t slots = (cfg >> 12) & 0x3fU;
+	const uint32_t cmds = cfg >> 27;
+	return major >= 3 && major != 0xffU && slots >= 7 && cmds <= 24 ? cmds : 0;
+}
 #endif
