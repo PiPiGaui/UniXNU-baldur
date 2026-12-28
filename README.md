@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176t](records/2026-12-27-r176t.md) 原厂 Gunyah 双核 Linux 实机通过。158 次启动中双核 101 次、单核 57 次，全部回收。双进程计算 42 组中双核快 41 组。物理 EL2 仍由 Gunyah 管理。
+**最近一次真机验证**　[R176u1](records/2026-12-28-r176u1.md) A840 启动档位表与带宽表传输核对通过。三轮息屏唤醒和混合负载共 85 次，TCS1 的 GX 档位编码均与请求一致。GMU 内部表未读到有效行数，完整 GX 断电仍待验证。
+
+**R176t 记录**　[R176t](records/2026-12-27-r176t.md) 原厂 Gunyah 双核 Linux 实机通过。158 次启动中双核 101 次、单核 57 次，全部回收。双进程计算 42 组中双核快 41 组。物理 EL2 仍由 Gunyah 管理。
 
 **R176s 记录**　[R176s](records/2026-12-27-r176s.md) 定位到 4K AV1 片段的 MP4 依赖标志问题。平板工具为每条片修正 90 个字节，保留原片。修正副本通过全部 708 次非关键帧直接定位和 354 次取消。
 
@@ -644,7 +646,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176t](records/2026-12-27-r176t.md) Stock Gunyah ran 101 dual-vCPU and 57 single-vCPU Linux guests on Y700. All 158 shut down and released their resources. Two vCPUs finished sooner in 41 of 42 paired runs of a two-process workload.
+**Last device test**　[R176u1](records/2026-12-28-r176u1.md) A840 acknowledged both HFI tables and the ring contents matched. The GX code in TCS1 matched all 85 request samples. Internal GMU table counts were unavailable. Full GX power collapse remains unverified.
+
+**R176t baseline**　[R176t](records/2026-12-27-r176t.md) Stock Gunyah ran 101 dual-vCPU and 57 single-vCPU Linux guests on Y700. All 158 shut down and released their resources. Two vCPUs finished sooner in 41 of 42 paired runs of a two-process workload.
 
 **R176s baseline**　[R176s](records/2026-12-27-r176s.md) An optional Y700 tool corrected 90 bytes of MP4 sample dependency metadata per AV1 clip. The copies passed all 708 direct non-keyframe seeks and 354 cancellations. Original files remain unchanged.
 

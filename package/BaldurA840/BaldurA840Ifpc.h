@@ -48,6 +48,66 @@ baldur_a840_arc_vote(uint32_t level, const uint16_t *pri, unsigned np,
 	return true;
 }
 
+/* Gen8.2 has an MX dependency but no per-OPP CX or separate BX vote.
+ * KGSL GEN8_DEP_VOTE_SET fills every unused field with ones, including
+ * bits 31:26. The off row bypasses this helper and has all bits set. */
+static inline uint32_t
+baldur_a840_gx_dependency(unsigned mx)
+{
+	return 0xffffc0ffu | ((mx & 0x3fu) << 8);
+}
+
+/* Internal DCVS layout of GMU 0x50030021, in words. The receive
+ * table reserves room for 32 GX levels regardless of the HFI size. */
+#define BALDUR_A840_DCVS_CX  (2u + 3u * 32u)
+struct baldur_a840_dcvs_diff {
+	uint32_t gx, cx, gx_vote, dependency, gx_freq, cx_vote, cx_freq;
+};
+
+static inline struct baldur_a840_dcvs_diff
+baldur_a840_check_dcvs(const uint32_t *table, const uint32_t *gx, unsigned ng,
+    const uint32_t *cx, unsigned nc)
+{
+	struct baldur_a840_dcvs_diff d = {0};
+	d.gx = table[0];
+	d.cx = table[1];
+	if (d.gx != ng || d.cx != nc || ng > 32u || nc > 16u) return d;
+	for (unsigned i = 0; i < ng; ++i) {
+		const uint32_t *a = table + 2u + 3u * i, *b = gx + 3u * i;
+		d.gx_vote += a[0] != b[0];
+		d.dependency += a[1] != b[1];
+		d.gx_freq += a[2] != b[2];
+	}
+	for (unsigned i = 0; i < nc; ++i) {
+		const uint32_t *a = table + BALDUR_A840_DCVS_CX + 2u * i, *b = cx + 2u * i;
+		d.cx_vote += a[0] != b[0];
+		d.cx_freq += a[1] != b[1];
+	}
+	return d;
+}
+
+/* The two boot tables use HFI v2. An ACK carries a copy of the
+ * sender's header, with an optional warm-boot recording flag. */
+static inline bool
+baldur_a840_table_ack(uint32_t sent, uint32_t reply, uint32_t echo)
+{
+	return ((reply >> 16) & 15u) == 1u && ((reply >> 8) & 255u) >= 3u &&
+	    ((echo ^ sent) & ~(1u << 19)) == 0u;
+}
+
+static inline unsigned
+baldur_a840_hfi_diff(const volatile uint32_t *ring, unsigned capacity, unsigned first,
+    const uint32_t *sent, unsigned words)
+{
+	if (first >= capacity || words >= capacity) return UINT32_MAX;
+	unsigned diff = 0;
+	for (unsigned i = 0; i < words; ++i) {
+		diff += ring[first] != sent[i];
+		if (++first == capacity) first = 0;
+	}
+	return diff;
+}
+
 /* A running branch may be held by a different voter. Always acquire
  * our own enable bit, preserving hardware gating and unrelated fields. */
 static inline uint32_t

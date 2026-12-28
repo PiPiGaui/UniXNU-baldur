@@ -1863,6 +1863,35 @@ int main(void) {
     assert(baldur_a840_arc_vote(0, pri, 3, sec, ns, &vote) && vote == 0);
     assert(!baldur_a840_arc_vote(0x81, pri, 3, sec, ns, &vote));
     assert(!baldur_a840_arc_vote(0x40, pri, 3, sec, 0, &vote));
+    for (unsigned i = 0; i < 32; ++i) {
+        uint32_t dep = baldur_a840_gx_dependency(i);
+        assert((dep >> 14) == 0x3ffff && ((dep >> 8) & 63u) == i && (dep & 255u) == 255u);
+    }
+    uint32_t table[BALDUR_A840_DCVS_CX + 4] = {2, 2, 0, 0xffffffff, 0, 0x400201, 0xffffc2ff, 160000};
+    table[BALDUR_A840_DCVS_CX + 2] = 0x380101;
+    table[BALDUR_A840_DCVS_CX + 3] = 475000;
+    const uint32_t gx[] = {0, 0xffffffff, 0, 0x400201, baldur_a840_gx_dependency(2), 160000};
+    const uint32_t cx[] = {0, 0, 0x380101, 475000};
+    struct baldur_a840_dcvs_diff dcvs = baldur_a840_check_dcvs(table, gx, 2, cx, 2);
+    assert(dcvs.gx == 2 && dcvs.cx == 2 && !dcvs.gx_vote && !dcvs.dependency &&
+           !dcvs.gx_freq && !dcvs.cx_vote && !dcvs.cx_freq);
+    table[6] &= 0x0fffffff;
+    ++table[BALDUR_A840_DCVS_CX + 3];
+    dcvs = baldur_a840_check_dcvs(table, gx, 2, cx, 2);
+    assert(dcvs.dependency == 1 && dcvs.cx_freq == 1 && !dcvs.gx_vote && !dcvs.cx_vote && !dcvs.gx_freq);
+    const uint32_t msg[] = {0x104a0f, 0, 1, 19, 3};
+    uint32_t ring[] = {1, 19, 3, 0, 0, 0, 0x104a0f, 0};
+    assert(baldur_a840_table_ack(msg[0], 0x01030f, msg[0] | (1u << 19)));
+    assert(!baldur_a840_table_ack(msg[0], 0x01020f, msg[0]));
+    assert(!baldur_a840_table_ack(msg[0], 0x01030f, msg[0] ^ 1u));
+    assert(!baldur_a840_table_ack(msg[0], 0x01030f, msg[0] ^ (1u << 20)));
+    assert(!baldur_a840_table_ack(msg[0], 0x00030f, msg[0]));
+    assert(!baldur_a840_hfi_diff(ring, 8, 6, msg, 5));
+    ++ring[1];
+    assert(baldur_a840_hfi_diff(ring, 8, 6, msg, 5) == 1);
+    assert(baldur_a840_hfi_diff(ring, 8, 8, msg, 5) == UINT32_MAX);
+    table[0] = 33;
+    assert(baldur_a840_check_dcvs(table, gx, 2, cx, 2).gx == 33);
     assert(baldur_a840_gx_wait_config(0xf8223800u, 0x04070000u) == 0xf822f800u);
     assert(baldur_a840_gx_wait_config(0xf8223007u, 0x04070000u) == 0xf822f807u);
     assert(baldur_a840_gx_wait_config(0xf8223800u, 0x04060000u) == 0xf8223800u);
