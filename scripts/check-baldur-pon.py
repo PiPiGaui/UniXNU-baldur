@@ -823,6 +823,13 @@ static int run(uint64_t cap, uint32_t *state) {
             assert(leaf(7) == (pxn | 0x800077c3) && word64(0x7000) == 0x14000000d402eda1ULL);
             assert(leaf(8) == (nx | 0x800087c3) && leaf(12) == (nx | 0x8000c743));
             assert(leaf(16) == (pxn | 0x800107c3) && leaf(48) == (nx | 0x8000c703));
+            assert(leaf(21) == (pxn | 0x800157c3));
+            if (probe.app->in.flags & BALDUR_VM_SEGMENTS) {
+                assert(leaf(22) == (nx | 0x80016743) && leaf(31) == (nx | 0x8001f743));
+                assert(word64(0x16000) == 0x1729 && !word64(0x1fff8));
+            } else {
+                assert(leaf(22) == (pxn | 0x800167c3) && !leaf(24));
+            }
             assert(!leaf(32) && !leaf(34) && !leaf(0xdf) && !leaf(0xf0));
             assert(leaf(0xe0) == (nx | 0x800e0743) && leaf(0xef) == (nx | 0x800ef743));
             const uint32_t ctrl = 0x1005;
@@ -884,7 +891,9 @@ static void check() {
     memcpy(job.in.input, "input",5);
     auto app = [&]() {return probe.execute(ops,queues,8,status,sizeof(status),&job);};
     assert(!app() && probe.verified && job.out.outputBytes == 6 && !memcmp(job.out.output,"result",6));
-    job.in.flags = 4;
+    job.in.flags = 8;
+    assert(app() == EINVAL && allocations == releases);
+    job.in.flags = BALDUR_VM_SEGMENTS;
     assert(app() == EINVAL && allocations == releases);
     job.in.flags = BALDUR_VM_POLL;
     assert(!app() && probe.verified && !job.sctlr && strstr(status,"paged=0"));
@@ -892,6 +901,11 @@ static void check() {
     assert(!app() && probe.verified && job.sctlr == 0x1005 && strstr(status,"paged=1"));
     job.in.flags = BALDUR_VM_PAGED;
     assert(!app() && probe.verified && job.sctlr == 0x1005 && strstr(status,"paged=1 sctlr=1005"));
+    job.in.flags |= BALDUR_VM_SEGMENTS;
+    job.in.imageBytes = BALDUR_VM_RX_BYTES + 2;
+    job.in.image[BALDUR_VM_RX_BYTES] = 0x29;
+    job.in.image[BALDUR_VM_RX_BYTES+1] = 0x17;
+    assert(!app() && probe.verified && strstr(status,"segments=1"));
     damageWord = true;
     assert(app() == EIO && !probe.verified && job.out.outputBytes == 0 && !inUse && !isShared);
     job.in.imageBytes = BALDUR_VM_IMAGE+1;

@@ -75,10 +75,25 @@ The driver accepts one synchronous request per call to `hw.baldur_vm_run`. Input
 
 Use trusted freestanding programs only. By default the monitor and program share a flat address space within the 2 MiB guest, with the guest MMU off. The input and output areas each hold 16 KiB, with a maximum 32 KiB program linked at 0x80010000. Entrypoint `start` receives the input pointer, byte count, output pointer and capacity in x0 through x3. Return the byte count in w0. A return above capacity, a synchronous exception, and virtual timer IRQ 27 after 100 ms have distinct outcomes. A malformed program can disrupt its own monitor. No device passthrough or guest-supplied physical address is supported.
 
-With `--paged`, the monitor enables stage 1 translation, instruction cache and data cache for the guest. It uses 4 KiB guest pages on the 16 KiB XNU host. The EL0 program and return stub are read-only and executable. The input is read-only. Use the 64 KiB stack and output buffer for writable data. Writable globals and BSS are unsupported. The monitor and its mailbox are privileged, and the page tables have no guest virtual mapping. The driver checks the actual M, C and I bits reported in `hw.baldur_rm_status`.
+With `--paged`, the monitor enables stage 1 translation, instruction cache and data cache for the guest. It uses 4 KiB guest pages on the 16 KiB XNU host. The EL0 program and return stub are read-only and executable. The input is read-only. Use the 64 KiB stack and output buffer for writable data. Flat paged images have no writable global storage. Use the two-segment ELF profile below for initialized data and BSS. The monitor and its mailbox are privileged, and the page tables have no guest virtual mapping. The driver checks the actual M, C and I bits reported in `hw.baldur_rm_status`.
 
 The driver takes the RX interrupt number from the Gunyah information area and requests an edge-triggered route. Only the caller reads queue messages. A sequence check closes the gap between an empty receive and blocking. A 1 ms timeout keeps the timed retry path available. The optional `--poll` flag selects the old fixed 1 ms wait per empty receive for that request, with either guest memory mode. It does not detach an already registered interrupt. The diagnostic reports `rx_intid` (zero for polling), route, delivered edges, blocking attempts, changes before blocking and timeout counts.
 
 For a second example, compile `guest-filter.c` using the same commands in place of `guest-hello.c`. It processes a grayscale image with 128 pixels per row and up to 128 rows.
+
+### Running an ELF with initialized data and BSS
+
+The CLI recognizes the static little-endian ELF64 format produced by `guest-paged.ld` and enables paging automatically. A first read/execute segment starts at 0x80010000 and includes up to 24 KiB of code and constants. The second segment at 0x80016000 is read/write and non-executable. It supports up to 8 KiB of file data and a total size of 40 KiB including BSS. The 64 KiB stack is separate. Each invocation starts with a fresh image. The two segments use the same freestanding `start` ABI as the flat examples. There is no dynamic loader, libc or Linux syscall layer.
+
+```sh
+clang -target aarch64-none-elf -ffreestanding -O2 -fno-stack-protector -mgeneral-regs-only -mstrict-align -c guest-equalize.c -o equalize.o
+ld.lld -T guest-paged.ld -z max-page-size=4096 equalize.o -o equalize.elf
+```
+
+On the tablet, the following example reads 8-bit grayscale samples and writes the histogram-equalized result. A uniform image retains its original value.
+
+```sh
+sudo ./baldur-vm equalize.elf <input.gray >output.gray
+```
 
 SPDX-License-Identifier: BSD-2-Clause-Patent (see `LICENSE`).
