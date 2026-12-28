@@ -490,6 +490,7 @@ void serviceSmp2p(CdspRuntime *rt)
 	if ((value & kSmp2pHandover) && !rt->handedOver) {
 		rt->handedOver = true;
 		(void)baldur_rpmh_vote_cdsp_proxy(false);
+		baldur_sleep_proxy_record(kBaldurCdspEnd);
 		baldur_boot_log("BALDUR-CDSP: SMP2P HANDOVER -> dropped proxy nsp.lvl\n");
 	}
 }
@@ -1406,7 +1407,9 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	const int qmpRc = baldur_aoss_qmp_send_msg("{class: image, res: load_state, name: cdsp, val: on}", 1000U);
 	baldur_boot_log("BALDUR-CDSP: AOSS QMP load_state rc=%d\n", qmpRc);
 
+	baldur_sleep_proxy_record(kBaldurCdspPre);
 	rc = baldur_rpmh_vote_cdsp_proxy(true);
+	if (!rc) baldur_sleep_proxy_record(kBaldurCdspOn);
 	if (rc != 0) {
 		freeSplitBlob(cdspBlob);
 		freeSplitBlob(dtbBlob);

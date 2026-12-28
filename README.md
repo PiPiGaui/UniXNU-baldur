@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177a](records/2026-12-28-r177a.md) 接电两轮 SS3 的 APSS 与 CPUCP 都各增 24 次，普通等待均为零。48 次交叉试验确认 GPU 和 MEMLAT 分别影响 DDR 第 9、1 号请求。整机电源域仍无新增休眠记录。
+**最近一次真机验证**　[R177b](records/2026-12-28-r177b.md) 接电七轮休眠均唤醒。两秒检查周期比默认半秒每 12 秒平均多睡 87.543 毫秒。ADSP 启动时第 2 号 DDR 请求变为 0x21000400。整机电源域仍无新增休眠记录。
+
+**R177a 记录**　[R177a](records/2026-12-28-r177a.md) 接电两轮 SS3 的 APSS 与 CPUCP 都各增 24 次，普通等待均为零。48 次交叉试验确认 GPU 和 MEMLAT 分别影响 DDR 第 9、1 号请求。整机电源域仍无新增休眠记录。
 
 **R177 记录**　[R177](records/2026-12-28-r177.md) CPUCP 确认接电休眠确实进入 SS3。5、12、60 秒三轮共 154 次，普通等待两轮均为零。AOSS、CX 和 DDR 的休眠计数仍为零。
 
@@ -660,7 +662,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177a](records/2026-12-28-r177a.md) Two plugged-in SS3 trials each added 24 entries in both APSS and CPUCP. WFI added none. Across 48 trials, DDR slots 9 and 1 tracked GPU bandwidth and the memory latency floor. AOSS, CX and DDR sleep counts did not advance.
+**Last device test**　[R177b](records/2026-12-28-r177b.md) All seven plugged-in trials resumed. A two-second poll added 87.543 ms of APSS sleep per 12 seconds versus the default half-second interval. DDR slot 2 changed to 0x21000400 during ADSP start. SoC power domain counts did not advance.
+
+**R177a baseline**　[R177a](records/2026-12-28-r177a.md) Two plugged-in SS3 trials each added 24 entries in both APSS and CPUCP. WFI added none. Across 48 trials, DDR slots 9 and 1 tracked GPU bandwidth and the memory latency floor. AOSS, CX and DDR sleep counts did not advance.
 
 **R177 baseline**　[R177](records/2026-12-28-r177.md) CPUCP confirmed 154 SS3 entries over three plugged-in sleep trials of 5, 12 and 60 seconds. Both WFI controls recorded zero entries. AOSS, CX and DDR sleep counts stayed at zero.
 

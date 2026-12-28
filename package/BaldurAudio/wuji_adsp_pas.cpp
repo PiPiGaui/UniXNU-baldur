@@ -913,6 +913,7 @@ serviceSmp2p(AdspRuntime *rt)
 	if ((value & WUJI_ADSP_SMP2P_HANDOVER) && !rt->handedOver) {
 		rt->handedOver = true;
 		(void)voteProxyRails(rt, 0U, 0U, false);
+		baldur_sleep_proxy_record(kBaldurAdspEnd);
 	}
 }
 
@@ -1337,7 +1338,9 @@ coldBootAdsp(AdspRuntime *rt)
 		IOFreeData(vol, sizeof(*vol));
 		return false;
 	}
+	baldur_sleep_proxy_record(kBaldurAdspPre);
 	rc = voteProxyRails(rt, rt->rpmhPlan.lcx_max_idx, rt->rpmhPlan.lmx_max_idx, true);
+	if (!rc) baldur_sleep_proxy_record(kBaldurAdspOn);
 	if (rc != 0) {
 		setFail(rt, WUJI_ADSP_STATE_RAILS, rc);
 		IOFreeData(adspImg, sizeof(*adspImg));

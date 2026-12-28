@@ -30,6 +30,12 @@ int  baldur_ipcc_send(uint16_t client, uint16_t signal);
 void baldur_ipcc_get_stats(uint32_t *irqs, uint32_t *unhandled, uint32_t *storm_masked);
 int  baldur_aoss_qmp_send_msg(const char *msg, uint32_t timeout_ms);
 
+enum BaldurProxyStage {
+	kBaldurAdspPre, kBaldurAdspOn, kBaldurAdspEnd,
+	kBaldurCdspPre, kBaldurCdspOn, kBaldurCdspEnd, kBaldurProxyCount
+};
+void baldur_sleep_proxy_record(enum BaldurProxyStage stage);
+
 /* ADSP cold-boot serialization state shared with WCN/Wi-Fi boot worker:
  * 0 = off/not scheduled, 1 = cold-booting (PAS/RPMh active), 2 = settled (ready or failed). */
 uint32_t baldur_adsp_boot_state(void);
