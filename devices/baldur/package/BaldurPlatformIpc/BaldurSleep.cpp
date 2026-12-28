@@ -46,6 +46,7 @@ int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_impor
 int armcpu_sleep_is_enabled(void) __attribute__((weak_import));
 
 int baldur_adsp_sleep_notify(bool awake, uint32_t *observed) __attribute__((weak_import));
+int baldur_adsp_lp0_status(char *buf, size_t len) __attribute__((weak_import));
 void baldur_dpu_sleep_quiesce(bool entering) __attribute__((weak_import));
 void baldur_a840_sleep_quiesce(bool entering) __attribute__((weak_import));
 }
@@ -778,7 +779,7 @@ sleep_proxy_read SYSCTL_HANDLER_ARGS
 	(void)oidp; (void)arg1; (void)arg2;
 	static const char *const labels[] = {"adsp_pre", "adsp_on", "adsp_end", "cdsp_pre", "cdsp_on", "cdsp_end"};
 	static_assert(sizeof(labels) / sizeof(labels[0]) == kBaldurProxyCount, "proxy stages");
-	char buf[448] = {};
+	char buf[512] = {};
 	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
 	size_t n = 0;
 	for (unsigned i = 0; i < kBaldurProxyCount; ++i) {
@@ -787,6 +788,11 @@ sleep_proxy_read SYSCTL_HANDLER_ARGS
 		const int bytes = snprintf(buf + n, sizeof(buf) - n, "%s%s=%d/%08x/%llu/%llu",
 		    i ? " " : "", labels[i], done ? s.rc : -EINPROGRESS, done ? s.ddr2 : 0U,
 		    done ? s.begin : 0ULL, done ? s.end : 0ULL);
+		if (bytes < 0 || (size_t)bytes >= sizeof(buf) - n) return EOVERFLOW;
+		n += bytes;
+	}
+	if (baldur_adsp_lp0_status) {
+		const int bytes = baldur_adsp_lp0_status(buf + n, sizeof(buf) - n);
 		if (bytes < 0 || (size_t)bytes >= sizeof(buf) - n) return EOVERFLOW;
 		n += bytes;
 	}
