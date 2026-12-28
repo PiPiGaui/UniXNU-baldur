@@ -814,6 +814,20 @@ static int run(uint64_t cap, uint32_t *state) {
         uint32_t result[] = {damageWord ? BALDUR_VM_IO + 1 : 6U,19200000,0,57,0x5600176d,0,5,~word,0xd2,1U<<27};
         memcpy(memory+0x4008,result,sizeof(result));
         memcpy(memory+kAppOutput,"result",6);
+        if (probe.app->in.flags & BALDUR_VM_PAGED) {
+            auto word64 = [](unsigned off) { uint64_t v; memcpy(&v,memory+off,8); return v; };
+            assert(word64(0x20010) == 0x80021003 && word64(0x21000) == 0x80022003);
+            auto leaf = [&](unsigned idx) { return word64(0x22000 + idx*8); };
+            const uint64_t uxn = 1ULL << 54, pxn = 1ULL << 53, nx = uxn | pxn;
+            assert(leaf(0) == (uxn | 0x80000783) && leaf(4) == (nx | 0x80004703));
+            assert(leaf(7) == (pxn | 0x800077c3) && word64(0x7000) == 0x14000000d402eda1ULL);
+            assert(leaf(8) == (nx | 0x800087c3) && leaf(12) == (nx | 0x8000c743));
+            assert(leaf(16) == (pxn | 0x800107c3) && leaf(48) == (nx | 0x8000c703));
+            assert(!leaf(32) && !leaf(34) && !leaf(0xdf) && !leaf(0xf0));
+            assert(leaf(0xe0) == (nx | 0x800e0743) && leaf(0xef) == (nx | 0x800ef743));
+            const uint32_t ctrl = 0x1005;
+            memcpy(memory+0x4034,&ctrl,4);
+        }
     }
     *state = 0x100;
     notification = kBaldurRmExited;
@@ -869,6 +883,10 @@ static void check() {
     memcpy(job.in.input, "input",5);
     auto app = [&]() {return probe.execute(ops,queues,8,status,sizeof(status),&job);};
     assert(!app() && probe.verified && job.out.outputBytes == 6 && !memcmp(job.out.output,"result",6));
+    job.in.flags = 2;
+    assert(app() == EINVAL && allocations == releases);
+    job.in.flags = BALDUR_VM_PAGED;
+    assert(!app() && probe.verified && job.sctlr == 0x1005 && strstr(status,"paged=1 sctlr=1005"));
     damageWord = true;
     assert(app() == EIO && !probe.verified && job.out.outputBytes == 0 && !inUse && !isShared);
     job.in.imageBytes = BALDUR_VM_IMAGE+1;

@@ -7,6 +7,7 @@
 /* A single synchronous call runs a trusted flat AArch64 program at guest
  * EL0 using the stock Gunyah hypervisor. No host or VM pointers in the ABI. */
 #define BALDUR_VM_ABI 1U
+#define BALDUR_VM_PAGED 1U
 #define BALDUR_VM_IMAGE 32768U
 #define BALDUR_VM_IO 16384U
 #define BALDUR_VM_CTL "hw.baldur_vm_run"
@@ -17,7 +18,7 @@ enum {
 };
 
 struct BaldurVmRequest {
-	uint32_t version, imageBytes, inputBytes, reserved;
+	uint32_t version, imageBytes, inputBytes, flags;
 	uint8_t image[BALDUR_VM_IMAGE];
 	uint8_t input[BALDUR_VM_IO];
 };

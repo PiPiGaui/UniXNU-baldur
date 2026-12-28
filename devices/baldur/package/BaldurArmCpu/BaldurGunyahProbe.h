@@ -188,7 +188,7 @@ struct BaldurRmProbe {
 	void verify(const BaldurRmOps &ops)
 	{
 		// Do not touch the parcel between SHARE and acknowledged RECLAIM.
-		uint32_t box[12];
+		uint32_t box[14];
 		auto p = ram.data + (mode == 3 ? 0 : kBaldurGuestMailbox);
 		ops.sync(p, sizeof(box));
 		memcpy(box, p, sizeof(box));
@@ -360,7 +360,10 @@ struct BaldurRmProbe {
 			seq = saved;
 			mode = requested;
 			app = job;
-			if (app) memset(&app->out, 0, sizeof(app->out));
+			if (app) {
+				memset(&app->out, 0, sizeof(app->out));
+				app->sctlr = 0;
+			}
 			phase = Query;
 		}
 		int rc = 0;
@@ -408,9 +411,10 @@ struct BaldurRmProbe {
 			         irq.hz, irq.ctl, irq.ticks, irq.iar, irq.count, irq.origin, irq.gicd, irq.enable);
 		if (mode == 8 && written > 0 && static_cast<size_t>(written) < cap)
 			snprintf(buf + written, cap - written,
-			         " hz=%u ticks=%u reason=%u detail=%x origin=%x image_bytes=%u input_bytes=%u output_bytes=%u",
+			         " hz=%u ticks=%u reason=%u detail=%x origin=%x image_bytes=%u input_bytes=%u output_bytes=%u paged=%u sctlr=%x",
 			         app->out.hz, app->out.ticks, app->out.reason, app->out.detail, app->out.origin,
-			         app->in.imageBytes, app->in.inputBytes, app->out.outputBytes);
+			         app->in.imageBytes, app->in.inputBytes, app->out.outputBytes,
+			         app->in.flags & BALDUR_VM_PAGED, app->sctlr);
 		if (phase == Idle) app = nullptr;
 		return rc;
 	}

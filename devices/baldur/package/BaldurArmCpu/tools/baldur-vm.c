@@ -19,15 +19,18 @@ static uint32_t read_all(FILE *file, uint8_t *p, size_t capacity)
 
 int main(int argc, char **argv)
 {
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s guest.bin <input >output\n", argv[0]);
+	const int paged = argc == 3 && !strcmp(argv[1], "--paged");
+	if (argc != 2 && !paged) {
+		fprintf(stderr, "Usage: %s [--paged] guest.bin <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;
 	static struct BaldurVmReply reply;
-	FILE *image = fopen(argv[1], "rb");
-	if (!image) { perror(argv[1]); return 2; }
+	const char *path = argv[1 + paged];
+	FILE *image = fopen(path, "rb");
+	if (!image) { perror(path); return 2; }
 	request.version = BALDUR_VM_ABI;
+	request.flags = paged ? BALDUR_VM_PAGED : 0;
 	request.imageBytes = read_all(image, request.image, sizeof(request.image));
 	fclose(image);
 	if (request.imageBytes < 4 || !memcmp(request.image, "\177ELF", 4) ||
