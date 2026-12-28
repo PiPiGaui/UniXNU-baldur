@@ -957,7 +957,7 @@ static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_
 }
 
 // Donate this timeslice to the sole proxy vCPU supplied by RM. No MMIO
-// emulation or user-supplied resume registers in the fixed guest.
+// emulation or caller-supplied resume registers.
 static int rmVcpuRun (uint64_t cap, uint32_t *state)
 {
   register uint64_t x0 __asm__ ("x0") = 0xc6008065U;
@@ -1006,9 +1006,9 @@ static int rmAllocate (BaldurGuestRam *ram, size_t size)
 static void rmPause () { IOSleep (1); }
 static BaldurRmProbe rmProbe;
 
-extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
+static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
 {
-  if (!b || !cap || mode < 1 || mode > 7) return EINVAL;
+  if (!b || !cap) return EINVAL;
   BaldurHypervisor h = {};
   queryHypervisor (h);
   const auto &rm = h.rm;
@@ -1019,7 +1019,32 @@ extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
     return ENODEV;
   }
   const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause };
-  return rmProbe.execute (ops, rm, mode, b, cap);
+  return rmProbe.execute (ops, rm, mode, b, cap, job);
+}
+
+extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
+{
+  if (mode < 1 || mode > 7) return EINVAL;
+  return rmInvoke (mode, b, cap, nullptr);
+}
+
+// All calls share gBaldurRmLock. Retain a kernel-owned copy across a
+// pending RM reply. Only an identical retry may collect the result.
+extern "C" int baldur_vm_run (const BaldurVmRequest *in, BaldurVmReply *out, char *b, size_t cap)
+{
+  static BaldurVmJob job;
+  if (!in || !out || !b || !cap || !baldur_vm_valid (*in)) return EINVAL;
+  if (rmProbe.phase != BaldurRmProbe::Idle) {
+    if (rmProbe.mode != 8 || memcmp (&job.in, in, sizeof (*in))) return EBUSY;
+  } else {
+    memcpy (&job.in, in, sizeof (*in));
+  }
+  const int rc = rmInvoke (8, b, cap, &job);
+  if (rmProbe.phase == BaldurRmProbe::Idle) {
+    if (!rc) memcpy (out, &job.out, sizeof (*out));
+    memset (&job, 0, sizeof (job));
+  }
+  return rc;
 }
 
 extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));

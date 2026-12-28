@@ -51,4 +51,29 @@ verified on real SM8850 hardware and carry over to SM8850P:
 * `tools/check-mmio-access.py` — host check that every device register access
   is a single load/store (Gunyah traps and emulates only those forms).
 
+## Running a small AArch64 program on Gunyah
+
+On this Y700 the stock hypervisor owns EL2. The XNU host and the single-vCPU guest each run at EL1. A fixed guest monitor sets up the virtual GICv3 and enters the supplied program at EL0. This interface is independent of Hypervisor.framework.
+
+From `package/BaldurArmCpu/tools` on the arm64 macOS build host, with Clang and LLD in PATH, build the CLI and the example program.
+
+```sh
+clang -arch arm64 -O2 -Wall -Wextra -Werror baldur-vm.c -o baldur-vm
+codesign -s - -f baldur-vm
+clang -target aarch64-none-elf -ffreestanding -Os -fno-stack-protector -mgeneral-regs-only -mstrict-align -c guest-hello.c -o hello.o
+ld.lld -T guest.ld --oformat=binary hello.o -o hello.bin
+```
+
+Copy the CLI and the flat image to the tablet and run from a local directory.
+
+```sh
+printf 'hello\n' | sudo ./baldur-vm hello.bin
+```
+
+The driver accepts one synchronous request per call to `hw.baldur_vm_run`. Input comes from stdin. The CLI writes the result to stdout and reports timing on stderr. Guest ticks cover the EL0 call and its return through the guest monitor. Host time also includes VM allocation, start, exit, reset and reclamation. An outstanding RM reply can be collected by retrying the same image and input. The separate `hw.baldur_rm_status` diagnostic contains no image or buffer contents.
+
+Use trusted freestanding programs only. The monitor and program share a flat address space within the 2 MiB guest. There is no guest MMU isolation between them. The input and output areas each hold 16 KiB, with a maximum 32 KiB program linked at 0x80010000. Entrypoint `start` receives the input pointer, byte count, output pointer and capacity in x0 through x3. Return the byte count in w0. A return above capacity, a synchronous exception, and virtual timer IRQ 27 after 100 ms have distinct outcomes. A malformed program can disrupt its own monitor. No device passthrough or guest-supplied physical address is supported.
+
+For a second example, compile `guest-filter.c` using the same commands in place of `guest-hello.c`. It processes a grayscale image with 128 pixels per row and up to 128 rows.
+
 SPDX-License-Identifier: BSD-2-Clause-Patent (see `LICENSE`).

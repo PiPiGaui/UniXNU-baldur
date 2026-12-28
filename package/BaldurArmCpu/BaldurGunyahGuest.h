@@ -5,9 +5,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "BaldurVm.h"
 
-/* Self-contained single-vCPU diagnostic guest. RM receives the DT at
- * offset 1 MiB with room for its overlay. No file or userspace payload. */
+/* Single-vCPU guest. RM receives the DT at offset 1 MiB with room
+ * for its overlay. The host supplies all physical resources. */
 static constexpr size_t kBaldurGuestBytes = 0x200000;
 static constexpr size_t kBaldurGuestDtb = 0x100000;
 static constexpr uint32_t kBaldurGuestBase = 0x80000000U;
@@ -90,8 +91,8 @@ baldur_guest_fdt(uint8_t *dt, size_t bytes)
 
 /* Position-independent AArch64 test at the RAM base, mailbox at +16 KiB.
  * Read CurrentEL and transform the host's per-run word. PSCI SYSTEM_OFF
- * is issued by the guest, using its virtual HVC conduit. Only this fixed
- * payload can be selected. Never execute anything in the host mapping. */
+ * is issued by the guest, using its virtual HVC conduit. Mode 5 only.
+ * Never execute guest instructions in the host mapping. */
 static constexpr size_t kBaldurGuestMailbox = 0x4000;
 static constexpr uint32_t kBaldurGuestText[] = {
 	0x10000009, // adr x9, .
@@ -362,6 +363,211 @@ static inline void baldur_guest_task(uint8_t *data, uint32_t input, bool irq)
 		uint32_t v = input + i * 3U;
 		memcpy(data + kGuestInput + 4 * i, &v, sizeof(v));
 	}
+}
+
+/* RM assigns a 2 MiB memory parcel to this single-vCPU guest. The
+ * guest uses a flat layout with MMU off. EL0 and EL1 share that layout,
+ * so workload images must be trusted, just like the guest kernel itself.
+ * A virtual timer normally ends a non-returning task after 100 ms. */
+static constexpr uint32_t kAppInput = 0x8000;
+static constexpr uint32_t kAppOutput = 0xc000;
+static constexpr uint32_t kAppText = 0x10000;
+static constexpr uint32_t kAppMonitor[] = {
+	// boot
+	0x14000004U, // b entry
+	0x14000055U, // b on_sync
+	0x1400004aU, // b on_timeout
+	0x14000072U, // b poweroff
+	// entry
+	0x10ffff89U, // adr x9,boot
+	0xd5034fdfU, // msr daifset,#15
+	0xd50041bfU, // msr spsel,#1
+	0x91200130U, // add x16,x9,#2048
+	0xd518c010U, // msr vbar_el1,x16
+	0xd5033fdfU, // isb
+	0x91401129U, // add x9,x9,#4,lsl #12
+	0xd538424aU, // mrs x10,CurrentEL
+	0xb900052aU, // str w10,[x9,#4]
+	0xd53be00aU, // mrs x10,cntfrq_el0
+	0xb9000d2aU, // str w10,[x9,#12]
+	0x52800021U, // mov w1,#1
+	0xd518cca1U, // msr icc_sre_el1,x1
+	0xd5033fdfU, // isb
+	0x52a10002U, // mov w2,#0x08000000
+	0x52a10143U, // mov w3,#0x080a0000
+	0x52a10164U, // mov w4,#0x080b0000
+	0xb9401465U, // ldr w5,[x3,#20]
+	0x121e78a5U, // bic w5,w5,#2
+	0xb9001465U, // str w5,[x3,#20]
+	0xd5033f9fU, // dsb sy
+	0x52a00026U, // mov w6,#0x10000
+	// wake
+	0xb9401465U, // ldr w5,[x3,#20]
+	0x36100085U, // tbz w5,#2,ready
+	0x710004c6U, // subs w6,w6,#1
+	0x54ffffa1U, // b.ne wake
+	0x14000057U, // b poweroff
+	// ready
+	0x52a10006U, // mov w6,#0x08000000
+	0xb9408085U, // ldr w5,[x4,#128]
+	0x2a0600a5U, // orr w5,w5,w6
+	0xb9008085U, // str w5,[x4,#128]
+	0x52801005U, // mov w5,#0x80
+	0x39106c85U, // strb w5,[x4,#0x41b]
+	0xb9010086U, // str w6,[x4,#256]
+	0xb9400045U, // ldr w5,[x2]
+	0x321f00a5U, // orr w5,w5,#2
+	0xb9000045U, // str w5,[x2]
+	0xd5033f9fU, // dsb sy
+	0xb9400045U, // ldr w5,[x2]
+	0xb9002925U, // str w5,[x9,#40]
+	0xb9410085U, // ldr w5,[x4,#256]
+	0xb9002d25U, // str w5,[x9,#44]
+	0x52801fe2U, // mov w2,#255
+	0xd5184602U, // msr icc_pmr_el1,x2
+	0xd518cc9fU, // msr icc_ctlr_el1,xzr
+	0xd518cce1U, // msr icc_igrpen1_el1,x1
+	0xd5033fdfU, // isb
+	0xd140112bU, // sub x11,x9,#4,lsl #12
+	0x9143c16cU, // add x12,x11,#0xf0,lsl #12
+	0xd518410cU, // msr sp_el0,x12
+	0x9140416cU, // add x12,x11,#16,lsl #12
+	0xd518402cU, // msr elr_el1,x12
+	0x5280680cU, // mov w12,#0x340
+	0xd518400cU, // msr spsr_el1,x12
+	0x91402160U, // add x0,x11,#8,lsl #12
+	0xb9402121U, // ldr w1,[x9,#32]
+	0x91403162U, // add x2,x11,#12,lsl #12
+	0x52880003U, // mov w3,#0x4000
+	0x1000019eU, // adr x30,finish_el0
+	0xd53be04dU, // mrs x13,cntvct_el0
+	0xd518d08dU, // msr tpidr_el1,x13
+	0xd53be00eU, // mrs x14,cntfrq_el0
+	0x5280014fU, // mov w15,#10
+	0x9acf09ceU, // udiv x14,x14,x15
+	0x8b0d01ceU, // add x14,x14,x13
+	0xd51be34eU, // msr cntv_cval_el0,x14
+	0x5280002cU, // mov w12,#1
+	0xd51be32cU, // msr cntv_ctl_el0,x12
+	0xd5033fdfU, // isb
+	0xd69f03e0U, // eret
+	// finish_el0
+	0xd402eda1U, // svc #0x176d
+	0x14000000U, // b .
+	// on_timeout
+	0xd538cc0aU, // mrs x10,icc_iar1_el1
+	0xd5033fdfU, // isb
+	0xd51be33fU, // msr cntv_ctl_el0,xzr
+	0xd5033fdfU, // isb
+	0x71006d5fU, // cmp w10,#27
+	0x54000481U, // b.ne poweroff
+	0xd518cc2aU, // msr icc_eoir1_el1,x10
+	0x5280002bU, // mov w11,#1
+	0x52800000U, // mov w0,#0
+	0x1400000fU, // b report
+	// on_sync
+	0xd51be33fU, // msr cntv_ctl_el0,xzr
+	0xd5033fdfU, // isb
+	0xd538520aU, // mrs x10,esr_el1
+	0x5280004bU, // mov w11,#2
+	0x5282edacU, // mov w12,#0x176d
+	0x72aac00cU, // movk w12,#0x5600,lsl #16
+	0x6b0c015fU, // cmp w10,w12
+	0x540000c1U, // b.ne fault
+	0x5280006bU, // mov w11,#3
+	0x7140101fU, // cmp w0,#0x4000
+	0x54000068U, // b.hi fault
+	0x5280000bU, // mov w11,#0
+	0x14000002U, // b report
+	// fault
+	0x52800000U, // mov w0,#0
+	// report
+	0x10fff389U, // adr x9,boot
+	0x91401129U, // add x9,x9,#4,lsl #12
+	0xd53be04cU, // mrs x12,cntvct_el0
+	0xd538d08dU, // mrs x13,tpidr_el1
+	0xcb0d018cU, // sub x12,x12,x13
+	0xd538400dU, // mrs x13,spsr_el1
+	0x120011adU, // and w13,w13,#31
+	0xb9000920U, // str w0,[x9,#8]
+	0xb900112bU, // str w11,[x9,#16]
+	0xb900152cU, // str w12,[x9,#20]
+	0xb900192aU, // str w10,[x9,#24]
+	0xb9001d2dU, // str w13,[x9,#28]
+	0xb940012eU, // ldr w14,[x9]
+	0x2a2e03eeU, // mvn w14,w14
+	0xb900252eU, // str w14,[x9,#36]
+	0xd50b7e29U, // dc civac,x9
+	0xd5033f9fU, // dsb sy
+	// poweroff
+	0x52800100U, // mov w0,#8
+	0x72b08000U, // movk w0,#0x8400,lsl #16
+	0xd4000002U, // hvc #0
+	0xd503207fU, // wfi
+	0x17ffffffU, // b .-4
+};
+static_assert(sizeof(kAppMonitor) <= kGuestVector &&
+              kAppInput + BALDUR_VM_IO <= kAppOutput &&
+              kAppOutput + BALDUR_VM_IO <= kAppText &&
+              kAppText + BALDUR_VM_IMAGE < 0xf0000 &&
+              0xf0000 < kBaldurGuestDtb, "flat guest and stack layout");
+
+struct BaldurVmJob {
+	BaldurVmRequest in;
+	BaldurVmReply out;
+};
+
+static inline bool baldur_vm_valid(const BaldurVmRequest &in)
+{
+	return in.version == BALDUR_VM_ABI && !in.reserved &&
+	       in.imageBytes >= 4U &&
+	       in.imageBytes <= BALDUR_VM_IMAGE && in.inputBytes <= BALDUR_VM_IO;
+}
+
+static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
+{
+	memcpy(data, kAppMonitor, sizeof(kAppMonitor));
+	for (uint32_t i = 0; i < 16; ++i) {
+		const uint32_t pc = kGuestVector + 128 * i;
+		const uint32_t target = i == 8 ? 4 : (i == 9 ? 8 : 12);
+		const uint32_t insn = 0x14000000U | (((target - pc) >> 2) & 0x03ffffffU);
+		memcpy(data + pc, &insn, sizeof(insn));
+	}
+	memcpy(data + kAppText, in.image, in.imageBytes);
+	memcpy(data + kAppInput, in.input, in.inputBytes);
+	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
+}
+
+static inline bool baldur_vm_result(BaldurVmJob &job, const uint32_t *box, uint32_t input)
+{
+	const uint32_t n = box[2], reason = box[4], detail = box[6];
+	if (box[0] != input || box[1] != 4 || !box[3] || box[7] != 0 ||
+	    box[8] != job.in.inputBytes || box[9] != ~input ||
+	    !(box[10] & 2U) || !(box[11] & (1U << 27)) ||
+	    n > BALDUR_VM_IO || (reason && n)) return false;
+	switch (reason) {
+	case BALDUR_VM_RETURNED:
+	case BALDUR_VM_OVERFLOW:
+		if (detail != 0x5600176dU) return false;
+		break;
+	case BALDUR_VM_TIMER:
+		if (detail != 27 || box[5] < box[3] / 10U) return false;
+		break;
+	case BALDUR_VM_EXCEPTION:
+		if (detail == 0x5600176dU) return false;
+		break;
+	default: return false;
+	}
+	auto &out = job.out;
+	out.version = BALDUR_VM_ABI;
+	out.reason = reason;
+	out.outputBytes = n;
+	out.detail = detail;
+	out.hz = box[3];
+	out.ticks = box[5];
+	out.currentEL = box[1];
+	out.origin = box[7];
+	return true;
 }
 
 struct BaldurGuestResult {

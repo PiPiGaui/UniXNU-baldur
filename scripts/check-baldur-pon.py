@@ -802,6 +802,18 @@ static int run(uint64_t cap, uint32_t *state) {
         }
         uint32_t result[] = {word + 27,19200000,5,4200,wrongIrq ? 30U : 27U,1,5,0,0x12,1U << 27};
         memcpy(memory+0x4008,result,sizeof(result));
+    } else if (probe.mode == 8) {
+        assert(!memcmp(memory, kAppMonitor, sizeof(kAppMonitor)));
+        assert(!memcmp(memory+kAppInput, "input", 5));
+        assert(!memcmp(memory+kAppText, "test", 4));
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint32_t insn, pc = 0x800 + 128*i;
+            memcpy(&insn,memory+pc,4);
+            assert((insn >> 26) == 5 && ((pc + (insn << 2)) & 0xfffffff) == (i == 8 ? 4 : i == 9 ? 8 : 12));
+        }
+        uint32_t result[] = {damageWord ? BALDUR_VM_IO + 1 : 6U,19200000,0,57,0x5600176d,0,5,~word,0xd2,1U<<27};
+        memcpy(memory+0x4008,result,sizeof(result));
+        memcpy(memory+kAppOutput,"result",6);
     }
     *state = 0x100;
     notification = kBaldurRmExited;
@@ -849,6 +861,18 @@ static void check() {
     wrongIrq = true;
     assert(test(7) == EIO && !probe.verified && !inUse && !isShared);
     assert(test(8) == EINVAL && allocations == releases);
+    static BaldurVmJob job;
+    job.in.version = BALDUR_VM_ABI;
+    job.in.imageBytes = 4;
+    job.in.inputBytes = 5;
+    memcpy(job.in.image, "test",4);
+    memcpy(job.in.input, "input",5);
+    auto app = [&]() {return probe.execute(ops,queues,8,status,sizeof(status),&job);};
+    assert(!app() && probe.verified && job.out.outputBytes == 6 && !memcmp(job.out.output,"result",6));
+    damageWord = true;
+    assert(app() == EIO && !probe.verified && job.out.outputBytes == 0 && !inUse && !isShared);
+    job.in.imageBytes = BALDUR_VM_IMAGE+1;
+    assert(app() == EINVAL && allocations == releases);
     puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
 }
 } // namespace RmTest
