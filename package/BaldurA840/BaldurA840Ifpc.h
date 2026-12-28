@@ -182,6 +182,26 @@ baldur_a840_gbif_gate_off(uint32_t config, uint32_t policy)
  * Bit n of the result identifies one outstanding condition. The upper
  * five bits track unequal DTCM pairs, whose layout is version-specific. */
 #define BALDUR_A840_GMU_IDLE_FW             0x50030021u
+
+/* Gen8 VRB length is in 32-bit words. The 0x50030021 boot helper
+ * writes word 18. Other optional fields stay unset on this path. */
+#define BALDUR_A840_VRB_WORDS 1024u
+#define BALDUR_A840_VRB_READY 18u
+static inline bool
+baldur_a840_vrb_header(const uint32_t header[4])
+{
+	return header[0] == 0 && header[1] == 0 && header[2] == 2u &&
+	       header[3] == BALDUR_A840_GMU_IDLE_FW;
+}
+
+static inline bool
+baldur_a840_vrb_ready(const volatile uint32_t *page, uint32_t addr, uint32_t mailbox,
+    uint32_t pointer)
+{
+	return addr != 0 && mailbox == addr && pointer == addr &&
+	       page[0] == BALDUR_A840_VRB_WORDS && page[BALDUR_A840_VRB_READY] == 1;
+}
+
 #define BALDUR_A840_GMU_IDLE_PAIR_BASE      0x1d3e6u
 #define BALDUR_A840_CP_CP2GMU_STATUS        0x0822u
 #define BALDUR_A840_CP_PIPE_STATUS          0x08b9u

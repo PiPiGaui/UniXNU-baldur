@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176y](records/2026-12-28-r176y.md) A840 的 475 MHz 档在 16 对试验中，HFI 应答快 13 对，PERF 应答快 15 对。Metal 共享读写 P50 只快 7 对，保留开机 200 MHz。两档 4K AV1 均通过 360/360 帧。
+**最近一次真机验证**　[R176z](records/2026-12-28-r176z.md) A840 已接入 GMU 共享寄存器页。开机、两档混合负载和接电 SS3 前后共 140 次读取均确认固件应答，27 轮 Metal 共享读写零差异。GX 完整断电待验证。
+
+**R176y 记录**　[R176y](records/2026-12-28-r176y.md) A840 的 475 MHz 档在 16 对试验中，HFI 应答快 13 对，PERF 应答快 15 对。Metal 共享读写 P50 只快 7 对，保留开机 200 MHz。两档 4K AV1 均通过 360/360 帧。
 
 **R176x 记录**　[R176x](records/2026-12-28-r176x.md) A840 已实测切换到原厂 475 MHz GMU 档并恢复。接电 SS3 前 16 次、唤醒后 16 次通过。测试保持 GPU 供电，开机仍为 200 MHz，完整 GX 断电待验证。
 
@@ -654,7 +656,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176y](records/2026-12-28-r176y.md) At 475 MHz, A840 GMU replies were faster in 13 of 16 HFI pairs and 15 of 16 PERF pairs. Median Metal shared-buffer time improved in only 7 pairs, so the boot clock remains 200 MHz. Both settings delivered 360 of 360 4K AV1 frames.
+**Last device test**　[R176z](records/2026-12-28-r176z.md) A840 now shares a virtual register bank with the GMU. All 140 samples across boot, two clock settings and plugged-in SS3 confirmed the firmware marker. All 27 Metal shared-buffer runs matched. Full GX power collapse remains unverified.
+
+**R176y baseline**　[R176y](records/2026-12-28-r176y.md) At 475 MHz, A840 GMU replies were faster in 13 of 16 HFI pairs and 15 of 16 PERF pairs. Median Metal shared-buffer time improved in only 7 pairs, so the boot clock remains 200 MHz. Both settings delivered 360 of 360 4K AV1 frames.
 
 **R176x baseline**　[R176x](records/2026-12-28-r176x.md) A840 switched the GMU to the stock 475 MHz clock and back in 16 trials before SS3 and 16 after wake. GPU power stayed on. The boot clock remains 200 MHz. Full GX power collapse is still open.
 
