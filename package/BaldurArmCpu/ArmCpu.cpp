@@ -36,6 +36,7 @@
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <kern/sched_prim.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -1054,6 +1055,13 @@ static void rmPause (bool receive)
 }
 static BaldurRmProbe rmProbe;
 
+static uint64_t rmNowUs ()
+{
+  uint64_t ns;
+  absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
+  return ns / 1000U;
+}
+
 static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
 {
   if (!b || !cap) return EINVAL;
@@ -1066,16 +1074,28 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
               rmProbe.released ? 0U : rmProbe.guest, rmProbe.ram.owner ? 1U : 0U);
     return ENODEV;
   }
-  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause };
+  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs };
   rmRxBegin (rm, job && (job->in.flags & BALDUR_VM_POLL));
   const uint32_t before = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
+  const bool vote = job && !(job->in.flags & BALDUR_VM_NO_FLOOR) &&
+                    (__atomic_load_n (&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U);
+  if (vote) baldur_cpufreq_vm (true);
   const int rc = rmProbe.execute (ops, rm, mode, b, cap, job);
+  if (vote) baldur_cpufreq_vm (false);
   const size_t used = strnlen (b, cap);
   if (used < cap) {
-    snprintf (b + used, cap - used, " rx_intid=%u rx_route=%x rx_irqs=%u rx_wait=%u rx_race=%u rx_to=%u",
+    using P = BaldurRmProbe;
+    const auto *us = rmProbe.phaseUs;
+    snprintf (b + used, cap - used, " rx_intid=%u rx_route=%x rx_irqs=%u rx_wait=%u rx_race=%u rx_to=%u"
+              " vm_floor=%u id_us=%u prep_us=%u share_us=%u config_us=%u init_us=%u start_us=%u"
+              " run_us=%u exit_us=%u reset_us=%u reclaim_us=%u release_us=%u",
               rmRx.enabled ? rmRx.intid : 0U, rmRx.route,
               __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE) - before,
-              rmRx.waits, rmRx.races, rmRx.timeouts);
+              rmRx.waits, rmRx.races, rmRx.timeouts, vote ? 1U : 0U,
+              us[P::Query] + us[P::Allocate], rmProbe.prepareUs, us[P::Share] - rmProbe.prepareUs,
+              us[P::Configure], us[P::Init], us[P::Resources] + us[P::Start], us[P::Run],
+              us[P::WaitExit] + us[P::Stop] + us[P::WaitStop], us[P::Reset] + us[P::WaitReset],
+              us[P::Reclaim], us[P::Release]);
   }
   return rc;
 }

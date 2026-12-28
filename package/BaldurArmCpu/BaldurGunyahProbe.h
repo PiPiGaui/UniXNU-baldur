@@ -19,6 +19,7 @@ struct BaldurRmOps {
 	void (*free)(BaldurGuestRam *);
 	void (*sync)(const void *, size_t);
 	void (*pause)(bool receive);
+	uint64_t (*nowUs)();
 };
 
 /* One transaction at a time under gBaldurRmLock. Keep ownership and the
@@ -48,6 +49,7 @@ struct BaldurRmProbe {
 	uint32_t error, size, other, polls, notifications;
 	BaldurRmHeader pending;
 	uint32_t used, more, fragments;
+	uint32_t phaseUs[Release + 1], prepareUs;
 	/* Only GET_HYP_RESOURCES spans multiple queue messages. */
 	uint8_t payload[4096];
 
@@ -247,7 +249,9 @@ struct BaldurRmProbe {
 			break;
 		case Share: {
 			*where = "ram";
+			const uint64_t start = ops.nowUs();
 			rc = prepare(ops);
+			prepareUs += static_cast<uint32_t>(ops.nowUs() - start);
 			if (rc) return rc;
 			*where = "share";
 			const uint32_t len = mode == 3 ? 0x4000 : kBaldurGuestBytes;
@@ -370,7 +374,11 @@ struct BaldurRmProbe {
 		const char *step = "endpoint";
 		while (phase != Idle) {
 			const auto from = phase;
+			const uint64_t start = ops.nowUs();
 			rc = advance(ops, rm, &step);
+			// Charge retries to the original phase, excluding time in
+			// userspace between a timeout and the matching retry.
+			phaseUs[from] += static_cast<uint32_t>(ops.nowUs() - start);
 			if (!rc) continue;
 			// Unanswered calls and cleanup errors retain the VM and pages.
 			// Retry the same mode to finish this exact operation.
@@ -384,8 +392,10 @@ struct BaldurRmProbe {
 		}
 		if (phase == Idle) {
 			if (ram.owner) {
+				const uint64_t start = ops.nowUs();
 				ops.free(&ram);
 				ram = {};
+				phaseUs[Release] += static_cast<uint32_t>(ops.nowUs() - start);
 			}
 			rc = firstError;
 			step = failedStep ? failedStep : "ok";

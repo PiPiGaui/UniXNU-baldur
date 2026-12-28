@@ -10,6 +10,7 @@
 #define BALDUR_VM_PAGED 1U
 #define BALDUR_VM_POLL 2U  /* host only, use the original timed RX polling */
 #define BALDUR_VM_SEGMENTS 4U /* a paged image with separate writable data */
+#define BALDUR_VM_NO_FLOOR 8U /* host only, no screen-off CPU vote */
 #define BALDUR_VM_ENTRY 0x80010000U
 #define BALDUR_VM_RX_BYTES 24576U
 #define BALDUR_VM_RW_BYTES 40960U

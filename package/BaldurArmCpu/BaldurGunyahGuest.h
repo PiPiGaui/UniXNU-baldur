@@ -560,7 +560,7 @@ struct BaldurVmJob {
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {
-	const uint32_t known = BALDUR_VM_PAGED | BALDUR_VM_POLL | BALDUR_VM_SEGMENTS;
+	const uint32_t known = BALDUR_VM_PAGED | BALDUR_VM_POLL | BALDUR_VM_SEGMENTS | BALDUR_VM_NO_FLOOR;
 	if ((in.flags & BALDUR_VM_SEGMENTS) && !(in.flags & BALDUR_VM_PAGED)) return false;
 	return in.version == BALDUR_VM_ABI && !(in.flags & ~known) &&
 	       in.imageBytes >= 4U &&
