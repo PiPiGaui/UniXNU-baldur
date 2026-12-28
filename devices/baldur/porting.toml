@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 新增 hw.baldur_cam_probe=8，在 R175y 内置彩条模式上连续排队，原模式 6、7 保留。默认不开启相机。",
   "R176 (records/2026-12-27-r176.md) hw.baldur_rm_probe 增加模式 6，固定 EL0 运算、EL1 同步异常及虚拟定时器，模式 5 旧负载复测通过。",
   "R175z1 (records/2026-12-27-r175z1.md) 新增 hw.baldur_rm_probe 模式 3 至 5。通过共享、初始化和内置来宾执行检查。原厂引导链、系统框架和默认 GPU 持电策略均不变。",
   "R175y (records/2026-12-27-r175y.md) Explicit hw.baldur_cam_probe=6 maps two idle buffers. Mode 7 also checks GC08A8 internal colour bars. No stream on boot and no frame export.",
@@ -211,6 +212,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 两块 3264×2448 RAW10 缓冲经 SID 0x1c00 输入，完成后按 FIFO 顺序重排。14 轮 guard=0、held=0。",
   "R176 (records/2026-12-27-r176.md) 2 MiB 来宾内存内的输入输出各 4096 B。100 轮共 102400 字通过逐项比对，无待回收内存或 VMID。",
   "R175z1 (records/2026-12-27-r175z1.md) Gunyah RM 共享并回收 16 KiB 页与 2 MiB 来宾内存，执行后 held=0、pinned=0、pending=0。未收到回收确认时继续保留分配。",
   "R175y (records/2026-12-27-r175y.md) Camera SID 0x1c00 used Apps-SMMU bank 73, slot 113. Each of two frames used 2440 4 KiB PTEs with 120 unmapped pages before the next slot. A 6400 B trailing fill stayed intact on both. No retained mappings, GFSR=0.",
@@ -447,6 +449,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) A840Core 中只更新相机 sysctl 说明。GPU 保持供电，SS3 后复测系统 Metal 和共享读写。",
   "R175y (records/2026-12-27-r175y.md) Enlarged the existing camera sysctl status buffer in A840. No GPU policy changes. Metal shared-rw verified 2064384 words and 20611584 pixels after SS3 without mismatches.",
   "R175w (records/2026-12-27-r175w.md) Updated the existing camera sysctl help in A840 for receiver clocks and CSID reset. No changes to the GPU power policy. Metal shared-rw checked 2064384 words and 20611584 pixels without mismatches after sleep.",
   "R175v (records/2026-12-27-r175v.md) The A840 sysctl registry now describes the third GC08A8 probe mode. GPU power and IRQ settings were unchanged. After the camera and SS3 trials, Metal shared-rw verified 2064384 words and 20611584 pixels with zero mismatches.",
@@ -710,6 +713,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 接电 SS3 后再取 32 帧，内屏恢复 165 Hz，ur=0/0。",
   "R176 (records/2026-12-27-r176.md) AC 供电 SS3 定时 12 秒，补时 12.007146 秒，24 次正常返回。8 核、SSH、内屏 165 Hz、Metal、前摄彩条和来宾恢复。",
   "R175z1 (records/2026-12-27-r175z1.md) 接电 12 秒 SS3，24 次正常返回，8 核、SSH、内屏 165 Hz、Metal、前摄彩条与单 vCPU 来宾均恢复。",
   "R175y (records/2026-12-27-r175y.md) Six screen-off RAW10 trials took 0.39 to 0.45 s per entire probe. All eight screen-on probes took 0.23 s each, including one after SS3. Timed SS3 credited 12.007163 s with 24 normal returns and 165 Hz recovery.",
@@ -862,6 +866,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 前摄 GC08A8 经 PHY2、CSID_LITE1、VFE_LITE1 和 RDI0 连续取流。14 组 32 帧，首中末行每次均覆盖标记。每组对一个 640×480 YUY2 帧执行 NV12 亮度和同源色度对照。累计 448 帧，取流平均 30.263 帧/秒。",
   "R175y (records/2026-12-27-r175y.md) CSIPHY2 to CSID_LITE1 and VFE_LITE1 RDI0 delivered 3264x2448 MIPI RAW10. First, middle and last rows changed in all 14 trials. Eight Bayer cell averages were 510/765/1020/255/255/510/765/1020. This does not validate live camera output.",
   "R175w (records/2026-12-27-r175w.md) In mode 4 PLL0 locked at e0000005 and returned to 100. In mode 5 the actual PHY2, CSID_LITE1 and VFE_LITE1 revisions were 40010000, 3000000a and 20070000. Six on-screen and six screen-off tests returned reset=1 with the GC08A8 in 3264x2448 standby. No RDI image data captured.",
   "R175v (records/2026-12-27-r175v.md) GC08A8 at CCI2 M1 0x31 returned ID 0x08a8 at 100 and 400 kHz. Reordered the 265 common and 173 mode writes. Six tests with the display on and six off each completed 444 writes and verified 3264x2448, four lanes, VTS 2548, stream=0. No DMA or image acquisition yet.",
@@ -996,6 +1001,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 12 组主机测试、CDSP、W01 六对象、W04、VM16K、三属性 2368 B AVB2、HPD No、旧镜像双备份、新镜像双读回和 UUID 对照通过。",
   "R176 (records/2026-12-27-r176.md) 主机 12 组、CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、双备份与双回读均通过。最终内核中的 312 B 来宾指令与独立汇编结果逐字节一致。",
   "R175z1 (records/2026-12-27-r175z1.md) 内屏实机通过 12 组主机测试、R173 CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、旧镜像双备份、新镜像双读回与重启 UUID 对照。",
   "R175y (records/2026-12-27-r175y.md) Boot SHA-256 1bcc2584d771366de50a5d23bf7c26e01fd23cd45dd6284bd19b19ece585f4cb, kernel UUID 6D87C818-F5CB-30F2-AEBD-A96FEC53AE47. W01, W04, VM16K and 2368 B AVB2 with three properties passed. The boot header matched and 251561 B remained. Two 96 MiB backups and two readbacks passed.",
@@ -1067,6 +1073,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176a1 (records/2026-12-27-r176a1.md) 初版因相邻亮度不等误报，修订后检查全部 307200 个亮度值并比较取样方式一致的色度，同时保留不等亮度的计数和位置。",
   "R176 (records/2026-12-27-r176.md) 新增 24 份分散存放的心跳头供原三份受损时逐位表决，保留原校验和 panic 优先级。同一镜像重启实测 heartbeat-spread seq=74 up_ms=136845，通过原校验。",
   "R175z1 (records/2026-12-27-r175z1.md) 重启心跳校验失败时记录三副本差异、序号与保存的校验值。前一轮曾损坏，本轮通过原有多数表决恢复 seq=115。",
   "R175y (records/2026-12-27-r175y.md) The existing R159 suite checks the two RAW10 page tables including holes and duplicate mapping rejection. The camera status includes buffer completion, fault, guard and test pattern samples. A previous warm-reset heartbeat again failed checksum validation.",

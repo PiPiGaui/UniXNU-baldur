@@ -13,6 +13,21 @@
 #define BALDUR_RAW_TABLE_BYTES 0xc000U
 #define BALDUR_RAW_IOVA(i) (0x30000000U + (i) * 0xa00000U)
 #define BALDUR_RAW_SID 0x1c00U
+#define BALDUR_RAW_BURST 32U
+
+/* One packed RAW10 group is stamped before DMA. A stale buffer
+ * or duplicate completion must not count as another frame. */
+static inline bool baldur_raw_row_fresh(const uint8_t *row)
+{
+	for (unsigned i = 0; i < 5; ++i) if (row[i] != 0xa5) return true;
+	return false;
+}
+
+static inline bool baldur_raw_yuy_range(const uint8_t *p)
+{
+	return p[0] >= 16 && p[0] <= 235 && p[2] >= 16 && p[2] <= 235 &&
+	       p[1] >= 16 && p[1] <= 240 && p[3] >= 16 && p[3] <= 240;
+}
 
 static inline bool
 baldur_raw_pt_init(uint64_t *pt, uint64_t pa)
