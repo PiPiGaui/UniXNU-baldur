@@ -1470,6 +1470,20 @@ sleep_wait_ctl SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, &cur, sizeof(cur));
 }
 
+static int
+hypervisor_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[384];
+	size_t n = baldur_hypervisor_status(text, sizeof(text));
+	return SYSCTL_OUT(req, text, n + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, hypervisor_read, "A",
+    "Current EL and SMCCC vendor hypervisor identity");
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cf_diag_read, "A",

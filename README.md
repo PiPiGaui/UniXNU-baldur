@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175v](records/2026-12-27-r175v.md) Y700 前摄 GC08A8 亮屏、熄屏各 6 次完整写入并读回 3264×2448 四通道配置。传感器保持待机，尚未取得图像。
+**最近一次真机验证**　[R175w](records/2026-12-27-r175w.md) Y700 上的 XNU 已实测运行在 EL1，识别出 Gunyah v1 和资源管理器的收发队列，尚未启动来宾。前摄接收端时钟、硬件版本读取和 CSID 复位应答通过，尚未采集图像。
+
+**R175v 记录**　[R175v](records/2026-12-27-r175v.md) Y700 前摄 GC08A8 亮屏、熄屏各 6 次完整写入并读回 3264×2448 四通道配置。传感器保持待机，尚未取得图像。
 
 **R175u 记录**　[R175u](records/2026-12-27-r175u.md) Y700 试验内核直接使用 SS3，定时 12 秒和 90 秒均能唤醒，8 核、SSH、165 Hz 内屏和 Metal 恢复。AV1 8 位和 10 位 1080p 硬解通过。USB 空端口熄屏时每次主中断对应的辅助轮询由 3 次降至 2 次。GPU 空闲检查通过，仍保留供电。
 
@@ -594,7 +596,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175v](records/2026-12-27-r175v.md) The Y700 GC08A8 front sensor passed six 3264×2448 four-lane standby configuration checks each with the display on and off. Image capture is still pending.
+**Last device test**　[R175w](records/2026-12-27-r175w.md) On Y700, XNU reported EL1 and discovered Gunyah v1 with resource manager queues. No guest has been launched. The front receiver clocks, hardware revision reads and CSID reset passed. Image capture is pending.
+
+**R175v baseline**　[R175v](records/2026-12-27-r175v.md) The Y700 GC08A8 front sensor passed six 3264×2448 four-lane standby configuration checks each with the display on and off. Image capture is still pending.
 
 **R175u baseline**　[R175u](records/2026-12-27-r175u.md) The trial kernel resumed from 12 s and 90 s timed SS3 sleeps with eight CPUs, SSH, the 165 Hz panel and Metal working. Hardware decoding passed for both 8-bit and 10-bit 1080p AV1. Screen-off polling with empty USB ports dropped from three secondary polls per primary interrupt to two. GPU idle checks passed with power held.
 

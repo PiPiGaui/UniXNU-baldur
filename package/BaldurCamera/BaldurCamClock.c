@@ -70,9 +70,10 @@ enable_branch(const struct baldur_cam_clk_ops *ops,
 }
 
 static int
-set_rcg2_xo(const struct baldur_cam_clk_ops *ops,
+set_rcg2(const struct baldur_cam_clk_ops *ops,
             uint32_t cmd_off,
             uint32_t cfg_off,
+            uint32_t target,
             uint32_t *saved_cfg_out,
             bool *saved_flag_out,
             struct baldur_cam_clk_state *st)
@@ -87,8 +88,8 @@ set_rcg2_xo(const struct baldur_cam_clk_ops *ops,
 	*saved_cfg_out  = cur_cfg;
 	*saved_flag_out = true;
 
-	/* Select BI_TCXO (parent_src=0, hid_div=0 -> bypass 19.2 MHz, mode=0). */
-	uint32_t new_cfg = cur_cfg & ~0x0000371FU;
+	/* The CCI2 and slow AHB roots select BI_TCXO with target = 0. */
+	uint32_t new_cfg = (cur_cfg & ~0x0000371FU) | target;
 	ops->camcc_wr32(ops->ctx, cfg_off, new_cfg);
 	ops->camcc_wr32(ops->ctx, cmd_off, cur_cmd | BALDUR_CAM_RCGR_UPDATE);
 
@@ -218,7 +219,7 @@ baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
 	}
 
 	/* 4. CAMCC slow AHB RCG2 -> BI_TCXO (19.2 MHz, zero PLL) + core/top AHB branches */
-	if (set_rcg2_xo(ops, BALDUR_CAMCC_SLOW_AHB_CMD_RCGR, BALDUR_CAMCC_SLOW_AHB_CFG_RCGR,
+	if (set_rcg2(ops, BALDUR_CAMCC_SLOW_AHB_CMD_RCGR, BALDUR_CAMCC_SLOW_AHB_CFG_RCGR, 0U,
 	                &st->saved_slow_ahb_cfg, &st->saved_slow_ahb, st) != 0) {
 		err = BALDUR_CAM_CLK_ERR_SLOW_AHB_RCG;
 		goto fail;
@@ -233,7 +234,7 @@ baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
 	}
 
 	/* 5. Configure CCI2 RCG2 to BI_TCXO (19.2 MHz) and enable CCI2 branch */
-	if (set_rcg2_xo(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR,
+	if (set_rcg2(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR, 0U,
 	                &st->saved_cci2_cfg, &st->saved_cci2, st) != 0) {
 		err = BALDUR_CAM_CLK_ERR_CCI2_RCG;
 		goto fail;
@@ -304,4 +305,150 @@ baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
 		cbcr_off(ops, true, BALDUR_GCC_CAMERA_AHB_CBCR);
 	}
 	st->owned_mask = 0U;
+}
+
+/* Kaanapali CAMCC PLL0 and its MAIN/EVEN/ODD outputs feed these six
+ * roots. CCI2 remains on BI_TCXO during changes and reverse teardown. */
+static const struct { uint32_t cmd, cfg; } rx_roots[BALDUR_CAM_RX_ROOT_COUNT] = {
+	{0x200dc, 0x105}, /* FAST_AHB */
+	{0x212cc, 0x202}, /* CAMNOC_RT */
+	{0x21064, 0x105}, /* CPHY_RX */
+	{0x21144, 0x105}, /* IFE_LITE */
+	{0x21170, 0x105}, /* IFE_LITE_CSID */
+	{0x20044, 0x301}, /* CSI2PHYTIMER */
+};
+
+/* CAMCC branch offsets relative to 0x20000. The first branch is GCC. */
+static const uint16_t rx_branches[] = {
+	0x136c, 0x12e4, 0x12f8, 0x116c, 0x1330, 0x119c,
+	0x115c, 0x1198, 0x1188, 0x0060, 0x005c,
+};
+#define RX_BRANCH_COUNT (sizeof(rx_branches) / sizeof(rx_branches[0]))
+#define RX_GCC_HF (1U << 10)
+#define RX_BRANCH(i) (1U << (11U + (i)))
+#define RX_PLL_LOCK (1U << 31)
+#define RX_PLL_OUT  1U
+#define RX_PLL_RESET_N 4U
+
+static bool
+rx_pll_start(const struct baldur_cam_clk_ops *o, struct baldur_cam_rx_clocks *rx)
+{
+	void *p = o->ctx;
+	uint32_t (*rd)(void *, uint32_t) = o->camcc_rd32;
+	void (*wr)(void *, uint32_t, uint32_t) = o->camcc_wr32;
+	rx->pll_mode = rd(p, 0);
+	rx->pll_op = rd(p, 4);
+	rx->pll_l = rd(p, 0x10);
+	rx->pll_alpha = rd(p, 0x14);
+	rx->pll_user = rd(p, 0x18);
+	rx->pll_hi = rd(p, 0x1c);
+	rx->config = rd(p, 0x20);
+	rx->config_hi = rd(p, 0x24);
+	rx->config_hi1 = rd(p, 0x28);
+	rx->lock_mode = rx->pll_mode;
+	if (rx->pll_mode == UINT32_MAX || rx->pll_op == UINT32_MAX ||
+	    rx->pll_user == UINT32_MAX || (rx->pll_user & (1U << 25))) return false;
+	/* A running PLL may already serve other consumers. Only borrow an
+	 * exact 1200/600/400 MHz configuration with all three outputs on. */
+	if (rx->pll_op || (rx->pll_mode & (RX_PLL_LOCK | RX_PLL_OUT))) {
+		return rx->pll_op == 1 && (rx->pll_mode & (RX_PLL_LOCK | RX_PLL_OUT)) ==
+		       (RX_PLL_LOCK | RX_PLL_OUT) && (rx->pll_l & 0xffffU) == 0x3e &&
+		       rx->pll_alpha == 0x8000 && (rx->pll_user & 0x3fc0fU) == 0x840f;
+	}
+	rx->pll_owned = true;
+	wr(p, 0x04, 0U);
+	wr(p, 0x10, 0x0048003e);
+	wr(p, 0x14, 0x8000);
+	wr(p, 0x18, 0x8408);
+	wr(p, 0x1c, 2);
+	wr(p, 0x20, 0x25c400e7);
+	wr(p, 0x24, 0x0a8062e0);
+	wr(p, 0x28, 0xf51dea20);
+	wr(p, 0, rx->pll_mode | RX_PLL_RESET_N);
+	if (o->udelay) o->udelay(p, 1);
+	wr(p, 4, 1);
+	for (unsigned i = 0; i < 200; ++i) {
+		uint32_t v = rd(p, 0);
+		if (v != UINT32_MAX && (v & RX_PLL_LOCK)) {
+			wr(p, 0x18, 0x840f);
+			wr(p, 0, v | RX_PLL_OUT);
+			rx->lock_mode = rd(p, 0);
+			return rx->lock_mode != UINT32_MAX && (rx->lock_mode & RX_PLL_OUT) &&
+			       (rx->lock_mode & RX_PLL_LOCK);
+		}
+		if (o->udelay) o->udelay(p, 10);
+	}
+	rx->lock_mode = rd(p, 0);
+	return false;
+}
+
+void
+baldur_cam_rx_disable(const struct baldur_cam_clk_ops *o, struct baldur_cam_clk_state *st,
+                      struct baldur_cam_rx_clocks *rx)
+{
+	for (unsigned i = RX_BRANCH_COUNT; i-- > 0;) {
+		if (st->owned_mask & RX_BRANCH(i)) {
+			cbcr_off(o, false, 0x20000U + rx_branches[i]);
+			st->owned_mask &= ~RX_BRANCH(i);
+		}
+	}
+	for (unsigned i = BALDUR_CAM_RX_ROOT_COUNT; i-- > 0;) {
+		restore_rcg2(o, rx_roots[i].cmd, rx_roots[i].cmd + 4, rx->cfg[i], &rx->saved[i]);
+	}
+	if (rx->pll_owned) {
+		void *p = o->ctx;
+		void (*wr)(void *, uint32_t, uint32_t) = o->camcc_wr32;
+		wr(p, 0, rx->pll_mode | RX_PLL_RESET_N);
+		wr(p, 4, 0);
+		wr(p, 0, rx->pll_mode);
+		wr(p, 0x10, rx->pll_l);
+		wr(p, 0x14, rx->pll_alpha);
+		wr(p, 0x18, rx->pll_user);
+		wr(p, 0x1c, rx->pll_hi);
+		wr(p, 0x20, rx->config);
+		wr(p, 0x24, rx->config_hi);
+		wr(p, 0x28, rx->config_hi1);
+		rx->pll_owned = false;
+	}
+	if (st->owned_mask & RX_GCC_HF) {
+		cbcr_off(o, true, BALDUR_GCC_CAMERA_HF_AXI_CBCR);
+		st->owned_mask &= ~RX_GCC_HF;
+	}
+}
+
+int
+baldur_cam_rx_enable(const struct baldur_cam_clk_ops *o, struct baldur_cam_clk_state *st,
+                     struct baldur_cam_rx_clocks *rx)
+{
+	int err = BALDUR_CAM_CLK_ERR_RX_GATE;
+	if (!o || !st || !rx || !o->camcc_rd32 || !o->camcc_wr32 || !o->gcc_rd32 || !o->gcc_wr32)
+		return BALDUR_CAM_CLK_ERR_ARG;
+	memset(rx, 0, sizeof(*rx));
+	if (enable_branch(o, true, BALDUR_GCC_CAMERA_HF_AXI_CBCR, RX_GCC_HF, st))
+		return err;
+	if (!rx_pll_start(o, rx)) {
+		err = BALDUR_CAM_CLK_ERR_RX_PLL;
+		st->last_reg = 0;
+		st->last_val = rx->lock_mode;
+		goto fail;
+	}
+	for (unsigned i = 0; i < BALDUR_CAM_RX_ROOT_COUNT; ++i) {
+		uint32_t off = rx_roots[i].cmd;
+		err = BALDUR_CAM_CLK_ERR_RX_ROOT;
+		if (set_rcg2(o, off, off + 4, rx_roots[i].cfg, &rx->cfg[i], &rx->saved[i], st)) goto fail;
+		uint32_t cfg = o->camcc_rd32(o->ctx, off + 4);
+		if ((cfg & 0x371fU) != rx_roots[i].cfg) {
+			st->last_reg = off + 4;
+			st->last_val = cfg;
+			goto fail;
+		}
+	}
+	err = BALDUR_CAM_CLK_ERR_RX_GATE;
+	for (unsigned i = 0; i < RX_BRANCH_COUNT; ++i) {
+		if (enable_branch(o, false, 0x20000U + rx_branches[i], RX_BRANCH(i), st)) goto fail;
+	}
+	return BALDUR_CAM_CLK_OK;
+fail:
+	baldur_cam_rx_disable(o, st, rx);
+	return err;
 }

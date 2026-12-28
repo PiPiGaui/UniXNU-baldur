@@ -823,6 +823,7 @@ static void check_gc08a8(void) {
 
 struct mock_cam_hw {
     uint32_t gcc_ahb, gcc_xo;
+    uint32_t gcc_hf, pll[11], extra[0x1400/4];
     uint32_t drv_xo, drv_ahb, gdsc_cbcr, sleep_cbcr;
     uint32_t slow_cmd, slow_cfg, core_ahb, top_ahb;
     uint32_t titan_gdscr, titan_cfg;
@@ -831,6 +832,7 @@ struct mock_cam_hw {
 };
 
 static uint32_t *gcc_slot(struct mock_cam_hw *h, uint32_t off) {
+    if (off == BALDUR_GCC_CAMERA_HF_AXI_CBCR) return &h->gcc_hf;
     if (off == BALDUR_GCC_CAMERA_AHB_CBCR) return &h->gcc_ahb;
     if (off == BALDUR_GCC_CAMERA_XO_CBCR)  return &h->gcc_xo;
     assert(0 && "unexpected GCC offset");
@@ -838,6 +840,7 @@ static uint32_t *gcc_slot(struct mock_cam_hw *h, uint32_t off) {
 }
 
 static uint32_t *camcc_slot(struct mock_cam_hw *h, uint32_t off) {
+    if (off <= 0x28) return &h->pll[off/4];
     switch (off) {
     case BALDUR_CAMCC_DRV_XO_CBCR:        return &h->drv_xo;
     case BALDUR_CAMCC_DRV_AHB_CBCR:       return &h->drv_ahb;
@@ -852,7 +855,9 @@ static uint32_t *camcc_slot(struct mock_cam_hw *h, uint32_t off) {
     case BALDUR_CAMCC_CCI_2_CMD_RCGR:     return &h->cci2_cmd;
     case BALDUR_CAMCC_CCI_2_CFG_RCGR:     return &h->cci2_cfg;
     case BALDUR_CAMCC_CCI_2_CBCR:         return &h->cci2_cbcr;
-    default: assert(0 && "unexpected CAMCC offset"); return NULL;
+    default:
+        assert(off >= 0x20000 && off < 0x21400 && (off & 3) == 0);
+        return &h->extra[(off - 0x20000)/4];
     }
 }
 
@@ -873,6 +878,17 @@ static uint32_t m_cam_rd(void *ctx, uint32_t off) { return *camcc_slot((struct m
 static void m_cam_wr(void *ctx, uint32_t off, uint32_t val) {
     struct mock_cam_hw *h = (struct mock_cam_hw *)ctx;
     uint32_t *p = camcc_slot(h, off);
+    if (off <= 0x28) {
+        *p = val;
+        if (off == 4 && val && h->fail_off != 4) h->pll[0] |= 1U << 31;
+        if (off == 4 && !val) h->pll[0] &= ~(1U << 31);
+        return;
+    }
+    const uint32_t roots[] = {0x200dc,0x212cc,0x21064,0x21144,0x21170,0x20044};
+    for (unsigned i = 0; i < 6; ++i) {
+        if (off == roots[i]) { *p = off == h->fail_off ? val : (val & ~1U); return; }
+        if (off == roots[i] + 4) { *p = val; return; }
+    }
     if (off == BALDUR_CAMCC_TITAN_TOP_GDSCR) {
         *p = val;
         if (off == h->fail_off) return;
@@ -903,6 +919,10 @@ static void init_cold_hw(struct mock_cam_hw *h) {
     h->gcc_ahb = h->gcc_xo = h->drv_xo = h->drv_ahb = h->gdsc_cbcr =
         h->sleep_cbcr = h->core_ahb = h->top_ahb = h->cci2_cbcr = BALDUR_CAM_CBCR_CLK_OFF;
     h->titan_gdscr = BALDUR_CAM_GDSCR_SW_COLLAPSE;
+    h->gcc_hf = BALDUR_CAM_CBCR_CLK_OFF;
+    h->pll[0] = 0x100;
+    h->pll[4] = 0x480000;
+    h->pll[6] = 9;
 }
 
 int main(void) {
@@ -917,6 +937,24 @@ int main(void) {
     assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_CLK_OFF) == 0U);
     assert((hw.titan_cfg & BALDUR_CAM_GDSCR_PWR_ON) != 0U);
     assert(st.owned_mask == 0x3FFU);
+    struct baldur_cam_rx_clocks rx;
+    assert(baldur_cam_rx_enable(&ops, &st, &rx) == 0);
+    assert(st.owned_mask == 0x3fffffU && rx.pll_owned && (rx.lock_mode & (1U << 31)));
+    assert(hw.pll[4] == 0x48003e && hw.pll[5] == 0x8000 && hw.pll[6] == 0x840f);
+    assert(*camcc_slot(&hw, 0x20048) == 0x301 && *camcc_slot(&hw, 0x212d0) == 0x202);
+    baldur_cam_rx_disable(&ops, &st, &rx);
+    assert(st.owned_mask == 0x3ffU && hw.pll[0] == 0x100 && hw.pll[4] == 0x480000);
+    assert(!*camcc_slot(&hw, 0x20048) && !*camcc_slot(&hw, 0x212d0));
+    hw.fail_off = 4;
+    assert(baldur_cam_rx_enable(&ops, &st, &rx) == BALDUR_CAM_CLK_ERR_RX_PLL);
+    assert(st.owned_mask == 0x3ffU && hw.pll[6] == 9);
+    hw.fail_off = 0x21170;
+    assert(baldur_cam_rx_enable(&ops, &st, &rx) == BALDUR_CAM_CLK_ERR_RX_ROOT);
+    assert(st.owned_mask == 0x3ffU && hw.pll[6] == 9 && !*camcc_slot(&hw, 0x21174));
+    hw.fail_off = 0x2005c;
+    assert(baldur_cam_rx_enable(&ops, &st, &rx) == BALDUR_CAM_CLK_ERR_RX_GATE);
+    assert(st.owned_mask == 0x3ffU && hw.pll[6] == 9 && !(*camcc_slot(&hw, 0x20060) & 1U));
+    hw.fail_off = 0;
     baldur_cam_clk_cci2_disable(&ops, &st);
     assert(st.owned_mask == 0U);
     assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_ENABLE) == 0U);

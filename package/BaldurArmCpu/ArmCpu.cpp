@@ -37,6 +37,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "ArmCpuSleep.h"
+#include "BaldurGunyah.h"
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
@@ -839,7 +840,8 @@ static bool psciConduit (bool *hvc)
 }
 
 // The callee may change x0 to x17 (SMC calling convention): x0 to x3 carry results, the others are scratch.
-static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c)
+struct SmcccResult { uint64_t x0, x1, x2, x3; };
+static inline SmcccResult smcccCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c)
 {
   register uint64_t x0 __asm__ ("x0") = function;
   register uint64_t x1 __asm__ ("x1") = a;
@@ -850,7 +852,68 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
   } else {
     __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
   }
-  return static_cast<int64_t> (x0);
+  return { x0, x1, x2, x3 };
+}
+
+static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, uint64_t c)
+{
+  return static_cast<int64_t> (smcccCall (hvc, function, a, b, c).x0);
+}
+
+// Read-only vendor identification. Unlike /defaults/vmm-present this is
+// supplied by the running hypervisor. The guest cannot infer ownership
+// of EL2 or permission to create VMs from the feature ID register.
+extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
+{
+  if (!b || !cap) return 0;
+  uint64_t el, pfr;
+  __asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
+  __asm__ volatile ("mrs %0, ID_AA64PFR0_EL1" : "=r" (pfr));
+  el = (el >> 2) & 3;
+  bool hvc = false;
+  const bool conduit = psciConduit (&hvc);
+  SmcccResult uid = {}, api = {};
+  if (el == 1 && conduit) {
+    uid = smcccCall (hvc, 0x8600ff01U, 0, 0, 0);
+  }
+  // SMCCC returns the 16 UUID bytes as four little-endian 32-bit words.
+  const bool gunyah = (uint32_t)uid.x0 == 0xcd8fd5c1U && (uint32_t)uid.x1 == 0xdb5f53a4U &&
+                      (uint32_t)uid.x2 == 0x36ce6592U && (uint32_t)uid.x3 == 0x145f3d67U;
+  if (gunyah) {
+    api = smcccCall (true, 0xc6008000U, 0, 0, 0);
+  }
+  BaldurRmInfo rm = {};
+  bool hasRm = false;
+  SmcccResult area = { ~0ULL, 0, 0, 0 };
+  if (gunyah && (api.x0 & 0x7fffU) == 1) {
+    // The vendor info area belongs to this VM. The bootloader need not
+    // forward /hypervisor if the RM endpoint is described here.
+    area = smcccCall (true, 0xc600806aU, 0, 0, 0);
+    if (area.x0 == 0 && area.x1 && area.x2 >= 16 && area.x2 <= 0x100000 &&
+        area.x1 <= UINT64_MAX - area.x2) {
+      OSSharedPtr<IOMemoryDescriptor> memory (IOMemoryDescriptor::withPhysicalAddress (
+          area.x1, area.x2, kIODirectionIn), OSNoRetain);
+      if (memory) {
+        OSSharedPtr<IOMemoryMap> map (memory->map (kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache), OSNoRetain);
+        if (map && map->getLength () >= area.x2) {
+          hasRm = baldur_gunyah_rm_info (reinterpret_cast<const uint32_t *> (map->getVirtualAddress ()),
+                                         area.x2, &rm);
+        }
+      }
+    }
+  }
+  IORegistryEntry *hyp = IORegistryEntry::fromPath ("/hypervisor", gIODTPlane);
+  bool dt = hyp != nullptr;
+  if (hyp) hyp->release ();
+  int n = snprintf (b, cap, "el=%u pfr_el2=%x psci=%s dt_hypervisor=%u "
+                    "uid=%08x/%08x/%08x/%08x gunyah=%u api=%u variant=%x raw=%llx features=%llx/%llx/%llx"
+                    " info_rc=%d info_bytes=%llu rm=%u irq=%u/%u tx=%ux%u rx=%ux%u",
+                    (unsigned)el, (unsigned)((pfr >> 8) & 15), !conduit ? "unknown" : (hvc ? "hvc" : "smc"),
+                    dt ? 1U : 0U, (unsigned)uid.x0, (unsigned)uid.x1, (unsigned)uid.x2, (unsigned)uid.x3,
+                    gunyah ? 1U : 0U, (unsigned)(api.x0 & 0x3fff), (unsigned)(api.x0 >> 56),
+                    api.x0, api.x1, api.x2, api.x3, (int)area.x0, area.x0 == 0 ? area.x2 : 0ULL,
+                    hasRm ? 1U : 0U, rm.tx_irq, rm.rx_irq, rm.tx_depth, rm.tx_size, rm.rx_depth, rm.rx_size);
+  return n <= 0 ? 0 : ((size_t)n < cap ? (size_t)n : cap - 1);
 }
 
 extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));
