@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 新增只读 hw.baldur_sleep_subsystems 和 hw.baldur_sleep_votes。测试后恢复 0x0200c354、12 秒和自动管理。",
   "R177 (records/2026-12-28-r177.md) 新增只读 hw.baldur_sleep_residency。开机使用 0x0200c354 和 12 秒定时，测试后已还原。",
   "R176z (records/2026-12-28-r176z.md) GMU 初始化策略 1 与固件 0x50030021 启用共享寄存器页，开机仍用 200 MHz。",
   "R176y (records/2026-12-28-r176y.md) hw.baldur_gpu_ifpc 的 11、12、13 分别用于持续 475 MHz、恢复 200 MHz、测试 HFI 和 PERF。开机保留 200 MHz。",
@@ -141,6 +142,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 按原厂 qcom_stats 协议读取 SMEM 全局及私有记录，AOP DDR 与 CX 应答共用 0x1f0 位置，79 次查询均成功。",
   "R177 (records/2026-12-28-r177.md) CPUCP 协议 0x80 GET 0x11 返回 62 项遥测表，校验 SS3 名称。读取 RPMh v4 的 aosd、cxsd 和 ddr 记录。",
   "R176z (records/2026-12-28-r176z.md) Gen8 GENERAL_11、DTCM+4 及共享页第 18 项一致，HFI 两表确认与 TCS1 档位均匹配。",
   "R176y (records/2026-12-28-r176y.md) 重发已接受的 level=1 和 bw=0，核对应答原头。两档混合负载各 55 次取样，TCS1 与请求一致。",
@@ -194,6 +196,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) APSS 全局 631 记录增加 456366084 ticks。每轮恢复 8 核。Linux 30、FreeRTOS 20、EL0 7 次均回收。",
   "R177 (records/2026-12-28-r177.md) v6 计数器 60/61 为 ss3ent_0 与 ss3tnr_0。五轮均恢复 8 核。Linux 30 次、FreeRTOS 20 次与 EL0 7 次全部回收。",
   "R176z (records/2026-12-28-r176z.md) Linux 46 次全部回收，单核 16 次、双核 30 次。FreeRTOS 20 次和 EL0 任务 7 次均通过。",
   "R176y (records/2026-12-28-r176y.md) Linux 单核 16 次、双核 30 次。SS3 后双核 14 例。FreeRTOS 20 次和 EL0 任务 7 次均通过。",
@@ -280,6 +283,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 48 次交叉试验中高下限对应 DDR[1]=0x20003ee3 共 24 次。DDR[2] 在 79 次采样中均为 0x21000400，来源待核对。",
   "R177 (records/2026-12-28-r177.md) MEMLAT 与遥测复用通道锁和序号，五轮 11 个监控器均有效。Linux 内存池复用 29 次。",
   "R176z (records/2026-12-28-r176z.md) 在 GMU 的 0x6000c000 映射独立 4 KiB 页，长度 1024 个字。Linux 内存池复用 45 次。",
   "R176y (records/2026-12-28-r176y.md) Linux 46 次退出回收，内存池复用 45 次。Metal 每轮比较 2064384 个字和 20611584 个像素。",
@@ -393,6 +397,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 三轮唤醒 165 Hz 档实测均为 163.666 Hz，ur=0/0。未测光学闪屏。",
   "R177 (records/2026-12-28-r177.md) 五轮唤醒内屏 165 Hz 档均为 163.666 Hz，模式 3、clean=2、post=8/8、bad=0、ur=0/0。",
   "R176z (records/2026-12-28-r176z.md) 内屏 165 Hz 档实测 163.971 Hz，模式 3 记录 9/9，clean=2、post=8/8、bad=0、ur=0/0。",
   "R176y (records/2026-12-28-r176y.md) 内屏 165 Hz 档读数 163.862 Hz，模式 3 唤醒 clean=2、post=8/8、bad=0、ur=0/0。",
@@ -563,6 +568,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 息屏 BW0 和 BW1 各 24 次分别对应 DDR[9]=0 和 0x2000064c。112 次 VRB 和 TCS1 检查与 10 轮 Metal 共享回读通过。",
   "R177 (records/2026-12-28-r177.md) 64 次 VRB、TCS1 读取正常，10 轮 Metal 共享回读零差异。保留 GPU_SET。",
   "R176z (records/2026-12-28-r176z.md) 两档和 SS3 前后 140 次读取均确认固件回写。27 轮 Metal 共享读写均通过。完整 GX 断电待验证。",
   "R176y (records/2026-12-28-r176y.md) 两档各 128 次 HFI 和 PERF。475 MHz 的组中位数分别快 13/16 和 15/16 对，Metal 耗时 P50 只快 7/16 对。总计 50 轮共享读写零差异。未验证完整 GX 断电。",
@@ -852,6 +858,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 接电 SS3、WFI、SS3 三轮各 12 秒，APSS 与 CPUCP 的计数增量都为 24、0、24。RPMh 三域均无增长，未测离电功耗。",
   "R177 (records/2026-12-28-r177.md) 接电 SS3 三轮 5007、12007、60007 毫秒，CPUCP 实际进入 10、24、120 次。WFI 两轮均为零，RPMh 三项均无新增。未测离电功耗。",
   "R176z (records/2026-12-28-r176z.md) 接电 SS3 12007 毫秒，24 次正常返回。保留 GPU_SET 测 PERF。未量到实际低功耗驻留。",
   "R176y (records/2026-12-28-r176y.md) 保持 GPU_SET 测 PERF。恢复 200 MHz 后接电 SS3 实睡 12007 毫秒，24 次正常返回。未测两档功耗。",
@@ -1030,6 +1037,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 三轮后前后摄内部彩条各 64 帧，前摄 30.248、后摄 30.068 帧/秒。",
   "R177 (records/2026-12-28-r177.md) 60 秒 SS3 后前后摄内部彩条各 64 帧，前摄 30.264、后摄 30.064 帧/秒。",
   "R176z (records/2026-12-28-r176z.md) SS3 后前摄和后摄内部彩条各 64 帧，分别为 30.257 和 30.060 帧/秒。另一次前摄 64 帧为 30.271 帧/秒。",
   "R176y (records/2026-12-28-r176y.md) 唤醒后两路彩条各 64 帧，后摄 30.064、前摄 30.261 帧/秒。",
@@ -1098,6 +1106,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 混合负载下 4K AV1 P010 离屏 360/360 帧，29.817 帧/秒。",
   "R177 (records/2026-12-28-r177.md) 亮屏并发 Linux、Metal 和 4K AV1 P010 离屏播放，360/360 帧，29.839 帧/秒。",
   "R176z (records/2026-12-28-r176z.md) 两档混合负载各通过 360/360 帧 4K AV1 P010 离屏播放，分别 29.847 与 29.833 帧/秒。",
   "R176y (records/2026-12-28-r176y.md) 亮屏混合负载两档各 360/360 帧，4K AV1 P010 离屏分别 29.841 与 29.844 帧/秒。",
@@ -1150,6 +1159,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 休眠前后共 6 轮 ANE 计算、5 秒空闲释放与独立八线程 HTP 通过。映射均从 3 归零，关闭计数从 1/0 到 13/0。",
   "R176f (records/2026-12-27-r176f.md) 校正旧待办，沿用 R175r 的八线程和 5 秒空闲释放。短提示独立 llama.cpp 仍慢于 CPU，本轮未重测速度。",
   "R175r (records/2026-12-27-r175r.md) The 28-layer CoreML model used 196 mapped LUT4 projections and matched the nine-token reference. Eight decode steps ran at 2.01 tok/s and sixteen at 1.92. Default MLModel won 24/24 MLP and 6/6 LM-head pairs. Separate short GGUF decode still trails CPU.",
   "R175q (records/2026-12-27-r175q.md) New method 8 streams Q4_TILE vectors through shared input and output buffers. Four-thread ggml-hexagon tg16 averaged 17.686 tok/s versus 7.569 per-call and 12.130 on CPU. Nine tokens matched CPU, but the short decode remained slower at 13.96 versus 17.04 tok/s.",
@@ -1205,6 +1215,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) PON 套件增加分区、短记录与 DDR 表边界检查。主机 12 组及 CDSP、W01 九对象及 A840 497 读 263 写、W04、VM16K、AVB2 2368 字节与双备份双回读通过。",
   "R177 (records/2026-12-28-r177.md) 补查三个休眠与 CPUCP 对象，修正邮箱写回指令。主机 12 组及 CDSP、W01 九对象及 A840 497 读 263 写、W04、VM16K、AVB2 2368 字节与双备份双回读通过。",
   "R176z (records/2026-12-28-r176z.md) 12 组与独立 CDSP、W01 六对象及 A840 497 读 263 写、W04、VM16K、三属性 AVB2 2368 字节、双备份与双回读通过。",
   "R176y (records/2026-12-28-r176y.md) 主机 12 组及 CDSP、W01 六对象和 A840 491 读 262 写、W04、VM16K、三属性 AVB2 2368 字节及 boot_b 双备份与双回读均通过。",
@@ -1301,6 +1312,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R177a (records/2026-12-28-r177a.md) 七项 SMEM 独立返回状态。六项可读，modem 返回 -7。区分未闭合区间和累计值。",
   "R177 (records/2026-12-28-r177.md) 按需查询，不在休眠中发送 SCMI。五轮 15 次采样均成功，CPU0 的 C4 计数偶有延迟，使用 2 秒复查。",
   "R176z (records/2026-12-28-r176z.md) vrb 六项区分发布、寄存器、固件指针、长度、回写及联合验证。一次带宽条件变化中止配对，恢复后四对完整。",
   "R176y (records/2026-12-28-r176y.md) 使用 19.2 MHz CNTVCT 计时。HFI 中位数 62.474 至 49.115 微秒，PERF 64.375 至 13.490 微秒，含主机轮询。解锁后 15/32 次带宽读数已变为 1。",
