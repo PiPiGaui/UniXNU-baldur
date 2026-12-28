@@ -163,6 +163,24 @@ baldur_a840_gbif_gate_off(uint32_t config, uint32_t policy)
 	return config & ~(policy == 1u ? 7u << 16 : 1u);
 }
 
+/* Gen8.2 AHB timeouts are 2^(field + 1) HUB cycles. The board
+ * requires at least 1 ms and strictly less than the NoC deadline. */
+#define BALDUR_A840_AHB_FIRST       0x27810u
+#define BALDUR_A840_AHB_COUNT       5u
+#define BALDUR_A840_CX_COUNTER_LO   0x27880u
+#define BALDUR_A840_CX_COUNTER_HI   0x27881u
+static inline uint32_t
+baldur_a840_ahb_config(uint32_t hub_mhz, uint32_t noc_us)
+{
+	if (!hub_mhz || noc_us <= 1000u) return 0;
+	uint64_t limit = (uint64_t)hub_mhz * noc_us;
+	unsigned power = 0;
+	for (uint64_t n = limit - 1; n > 1; n >>= 1) ++power;
+	if (power > 31 || power == 0 || (1ULL << power) < 1000ULL * hub_mhz) return 0;
+	/* Release timed-out transactions, respond with error and latch status. */
+	return 0x1b00u | (power - 1u);
+}
+
 /* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
 #define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
 #define BALDUR_A840_GMU_PREEMPT_KEEPALIVE    0x1f7e5u
