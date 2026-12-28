@@ -107,16 +107,20 @@ The `--rtos` option selects a different entry path. The guest installs its own v
 From `package/BaldurArmCpu/tools`, build with Clang, LLD and a separate, unmodified [FreeRTOS-Kernel V11.2.0 checkout](https://github.com/FreeRTOS/FreeRTOS-Kernel/releases/tag/V11.2.0). The helper uses the ARM_AARCH64_SRE port with GUEST defined. It neither fetches nor modifies the dependency.
 
 ```sh
-sh freertos/build.sh /path/to/FreeRTOS-Kernel freertos.elf
+sh freertos/build.sh /path/to/FreeRTOS-Kernel freertos.elf cached
+sh freertos/build.sh /path/to/FreeRTOS-Kernel freertos-flat.elf flat
+sh freertos/build.sh /path/to/FreeRTOS-Kernel freertos-long.elf cached 128
 ```
 
-On the tablet, send up to 16384 grayscale bytes. Each output byte is 255 minus the input value. The example inverts eight blocks. The lower priority task never yields. The supervisor uses vTaskDelay and can only resume when the virtual timer on PPI 27 interrupts the worker. Diagnostics on stderr separate clock ticks from interrupt, wake and completed block counts.
+On the tablet, send up to 16384 grayscale bytes. Each output byte is 255 minus the input value. The example inverts eight blocks by default. The last build argument selects 1 through 128 blocks. The lower priority task never yields. The supervisor uses vTaskDelay and can only resume when the virtual timer on PPI 27 interrupts the worker. The handler checks the enabled timer, expiry status and compare value. An early PPI leaves the current deadline in place and returns through the port's normal end-of-interrupt path. Diagnostics count accepted timer ticks, supervisor wakes and completed blocks.
 
 ```sh
 sudo /Library/UniXNU/baldur-vm --rtos /Library/UniXNU/GuestExamples/freertos.elf <input.gray >output.gray
 sysctl hw.baldur_rm_status
 ```
 
-This profile uses the same ELF layout as `guest-paged.ld`, with an entry branch over the BRT1 tag. The guest starts with stage 1 translation off. The host branches from the base of the 2 MiB parcel to 0x80010000. It supplies the per-run word and input length at 0x80004000 and 0x80004020, followed by separate input and output buffers at 0x80008000 and 0x8000c000. The guest reports its completion in that mailbox and shuts down through virtual PSCI. The host reads the result after reset and memory reclamation. An EL1 exception produces a diagnostic instead of output. `--rtos` and `--paged` are mutually exclusive.
+This profile uses the same ELF layout as `guest-paged.ld`, with an entry branch over the BRT1 tag. The guest starts with stage 1 translation off. The host branches from the base of the 2 MiB parcel to 0x80010000. It supplies the per-run word and input length at 0x80004000 and 0x80004020, followed by separate input and output buffers at 0x80008000 and 0x8000c000. The guest reports its completion in that mailbox and shuts down through virtual PSCI. The host reads the result after reset and memory reclamation. An EL1 exception produces a diagnostic instead of output.
+
+The build defaults to `flat` for compatibility. The installed Y700 example uses `cached`. In that build the guest constructs four 4 KiB translation tables starting at 0x80020000, maps the virtual GIC as device memory, maps read-only text and input separately from writable data, and enables both caches. It cleans the output and mailbox to the point of coherency before shutdown. `--rtos` and `--paged` remain mutually exclusive. The host's `paged=0` describes the absence of the EL0 monitor. Check guest `sctlr & 0x1005` for the actual M, C and I bits.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent (see `LICENSE`).
