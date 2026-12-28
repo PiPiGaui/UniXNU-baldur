@@ -6899,7 +6899,7 @@ cam_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_cam_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 CCI2 probe (1/2=ID at 100/400 kHz, 3=verify 3264x2448 standby)");
+    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset)");
 
 static int
 video_status_read SYSCTL_HANDLER_ARGS

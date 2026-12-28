@@ -194,6 +194,7 @@ void     baldur_c4_auto_update(bool screen_off, bool low_power);
 uint32_t baldur_c4_mask_get(void);
 int      baldur_c4_mask_set(uint32_t mask);
 size_t   baldur_c4_stats(char *buf, size_t cap);
+size_t   baldur_hypervisor_status(char *buf, size_t cap);
 bool     baldur_poweroff_ready(void);
 int      baldur_power_mode_get(void); /* 0=auto, 1=low power, 2=high power */
 

@@ -117,6 +117,7 @@ static size_t host_strlcpy(char *dst, const char *src, size_t cap) {
 #include "BaldurGccArbiter.h"
 #include "BaldurGeniI2c.h"
 #include "BaldurPlatformIpc.h"
+#include "BaldurArmCpu/BaldurGunyah.h"
 #include "BaldurQcomRpmh.h"
 #include "BaldurQcomSmem.h"
 #include "BaldurUfsFat.h"
@@ -656,6 +657,15 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
 }
 
 int main(void) {
+    uint32_t info[18] = {3U << 16, 40, 32, 1U << 31};
+    info[12] = 51; info[13] = 52;
+    info[14] = info[16] = 8; info[15] = info[17] = 240;
+    BaldurRmInfo rm = {};
+    assert(baldur_gunyah_rm_info(info, sizeof(info), &rm));
+    assert(rm.tx_irq == 51 && rm.rx_irq == 52 && rm.tx_depth == 8 && rm.rx_size == 240);
+    assert(!baldur_gunyah_rm_info(info, sizeof(info) - 1, &rm));
+    info[3] = 0;
+    assert(!baldur_gunyah_rm_info(info, sizeof(info), &rm));
     MmioRegion core  {BALDUR_SPMI_CORE_PA,     std::vector<uint8_t>(0x3000U, 0)};
     MmioRegion cmap  {BALDUR_SPMI_CHNL_MAP_PA, std::vector<uint8_t>(0x8000U, 0)};
     MmioRegion own0  {BALDUR_SPMI_OWNER0_PA,   std::vector<uint8_t>(0x8000U, 0)};

@@ -313,6 +313,69 @@ void camPhase0CensusThread(void *, wait_result_t)
 	thread_terminate(current_thread());
 }
 
+struct FrontReceiver {
+	MmioWin phy, csid, vfe;
+	uint32_t phyRev, csidRev, vfeRev, reset;
+};
+
+static uint32_t rxRead(const MmioWin &w, uint32_t off)
+{
+	uint32_t val = *reinterpret_cast<volatile const uint32_t *>(w.va + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return val;
+}
+
+static void rxWrite(const MmioWin &w, uint32_t off, uint32_t val)
+{
+	*reinterpret_cast<volatile uint32_t *>(w.va + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* No lane enable, sensor stream or write-master programming. Read the
+ * 3 nm PHY revision and check a fresh Gen4 CSID_LITE1 reset completion. */
+static bool frontRxReset(FrontReceiver &r, const char **step)
+{
+	*step = "rx-map";
+	if (!mapWin(r.phy, BALDUR_CAMSS_CSIPHY2_PA, 0x2000) ||
+	    !mapWin(r.csid, BALDUR_CAMSS_CSID_LITE1_PA, 0x3880) ||
+	    !mapWin(r.vfe, BALDUR_CAMSS_VFE_LITE1_PA, 0x1300)) return false;
+	*step = "rx-version";
+	const uint32_t pwr = rxRead(r.phy, 0x1018);
+	if (pwr == UINT32_MAX || (pwr & 1U)) return false;
+	rxWrite(r.phy, 0x1018, 2U);
+	/* Fixed offsets keep the compiler from using post-indexed MMIO loads. */
+	r.phyRev  =  rxRead(r.phy, 0x1168) & 0xffU;
+	r.phyRev |= (rxRead(r.phy, 0x116c) & 0xffU) << 8;
+	r.phyRev |= (rxRead(r.phy, 0x1170) & 0xffU) << 16;
+	r.phyRev |= (rxRead(r.phy, 0x1174) & 0xffU) << 24;
+	rxWrite(r.phy, 0x1018, pwr);
+	r.csidRev = rxRead(r.csid, 0);
+	r.vfeRev = rxRead(r.vfe, 0);
+	if (!r.phyRev || r.phyRev == UINT32_MAX || !r.csidRev || r.csidRev == UINT32_MAX ||
+	    !r.vfeRev || r.vfeRev == UINT32_MAX) return false;
+
+	*step = "csid-reset";
+	const uint32_t mask = rxRead(r.csid, 0x184);
+	const uint32_t cfg = rxRead(r.csid, 0x108);
+	if (mask == UINT32_MAX || cfg == UINT32_MAX) return false;
+	rxWrite(r.csid, 0x188, 1U);
+	rxWrite(r.csid, 0x110, 1U);
+	if (rxRead(r.csid, 0x180) & 1U) return false;
+	rxWrite(r.csid, 0x184, 1U);
+	rxWrite(r.csid, 0x108, 0x11U);
+	rxWrite(r.csid, 0x10c, 0x05U);
+	for (unsigned i = 0; i < 100; ++i) {
+		r.reset = rxRead(r.csid, 0x180);
+		if (r.reset & 1U) break;
+		IOSleep(1);
+	}
+	rxWrite(r.csid, 0x188, 1U);
+	rxWrite(r.csid, 0x110, 1U);
+	rxWrite(r.csid, 0x184, mask);
+	rxWrite(r.csid, 0x108, cfg);
+	return r.reset != UINT32_MAX && (r.reset & 1U) && !(rxRead(r.csid, 0x180) & 1U);
+}
+
 } /* namespace */
 
 extern "C" size_t
@@ -389,7 +452,7 @@ baldur_cam_format_status(char *dst, size_t cap)
 extern "C" int
 baldur_cam_trigger_probe(int mode)
 {
-	if (mode < 1 || mode > 3) return EINVAL;
+	if (mode < 1 || mode > 5) return EINVAL;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamPhase1Lock();
 	if (!l) return ENOMEM;
@@ -409,6 +472,10 @@ baldur_cam_trigger_probe(int mode)
 	uint16_t chipId = 0U;
 	BaldurGcMode gc = {};
 	bool prepared = false;
+	FrontReceiver receiver = {};
+	baldur_cam_rx_clocks rxClk = {};
+	bool rxOn = false, resetOk = false;
+	uint32_t pllBack = 0;
 	uint32_t pllMode = 0, pllOp = 0, pllL = 0, pllAlpha = 0, pllUser = 0;
 	uint32_t saved115 = 0U, saved116 = 0U;
 	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoTried = false, rstTried = false;
@@ -469,7 +536,7 @@ baldur_cam_trigger_probe(int mode)
 		chipId = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
 	}
 	if (cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID) {
-		if (mode == 3) {
+		if (mode >= 3) {
 			/* Sample the CAMCC PLL0 handoff with TITAN_TOP powered. */
 			pllMode = p1CamccRd32(&mmio, 0x00);
 			pllOp = p1CamccRd32(&mmio, 0x04);
@@ -481,10 +548,29 @@ baldur_cam_trigger_probe(int mode)
 			cciRc = gc.bus_rc;
 			if (!prepared) goto teardown;
 		}
+		if (mode >= 4) {
+			step = "rx-clocks";
+			clkRc = baldur_cam_rx_enable(&clkOps, &clkSt, &rxClk);
+			ownMask = clkSt.owned_mask;
+			if (clkRc != 0) goto teardown;
+			rxOn = true;
+			if (mode == 5) {
+				resetOk = frontRxReset(receiver, &step);
+				if (!resetOk) goto teardown;
+			}
+		}
 		step = "ok";
 	}
 
 teardown:
+	unmapWin(receiver.vfe);
+	unmapWin(receiver.csid);
+	unmapWin(receiver.phy);
+	if (rxOn) baldur_cam_rx_disable(&clkOps, &clkSt, &rxClk);
+	if (mode >= 4 && prepared) {
+		pllBack = p1CamccRd32(&mmio, 0x00);
+		if (rxOn && ((pllBack ^ pllMode) & 0x80000005U)) step = "pll-restore";
+	}
 	if (isoTried && isoRc == 0) {
 		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
 		IOSleep(1);
@@ -511,20 +597,28 @@ teardown:
 	unmapWin(mmio.gcc);
 
 	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID &&
-	                 (mode != 3 || prepared));
+	                 (mode < 3 || prepared) && (mode < 4 || rxOn) && (mode < 5 || resetOk) &&
+	                 (mode < 4 || !((pllBack ^ pllMode) & 0x80000005U)));
 	snprintf(gCamPhase1Status, sizeof(gCamPhase1Status),
 	         "phase1=front mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
 	         "cci_rst=%d cci_rc=0x%x clk_rc=%d own=0x%x reg=0x%x/0x%x mm_rc=%d iso_rc=%d mclk=%d rst=%d",
 	         mode, step, ok ? 1U : 0U, chipId, BALDUR_CAM_FRONT_CHIP_ID, hwVer,
 	         cciRstOk, cciRc, clkRc, ownMask, clkSt.last_reg, clkSt.last_val,
 	         mmRc, isoRc, mclkRc, rstRc);
-	if (mode == 3) {
+	if (mode >= 3) {
 		const size_t pos = strlen(gCamPhase1Status);
 		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
 		         " writes=%u size=%ux%u lanes=%u vts=%u stream=%u failreg=0x%04x want=0x%x got=0x%x"
 		         " pll0=%x/%x/%x/%x/%x",
 		         gc.completed, gc.width, gc.height, gc.lanes, gc.vts, gc.stream, gc.reg, gc.expected, gc.observed,
 		         pllMode, pllOp, pllL, pllAlpha, pllUser);
+	}
+	if (mode >= 4) {
+		const size_t pos = strlen(gCamPhase1Status);
+		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
+		         " rx=%u lock=%x back=%x phy=%x csid=%x vfe=%x reset=%x",
+		         rxOn ? 1U : 0U, rxClk.lock_mode, pllBack, receiver.phyRev, receiver.csidRev,
+		         receiver.vfeRev, receiver.reset);
 	}
 	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
 	if (IOService *res = IOService::getResourceService()) {

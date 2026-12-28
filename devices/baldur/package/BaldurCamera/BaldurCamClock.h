@@ -7,8 +7,7 @@
  *   - drivers/clk/qcom/gcc-kaanapali.c
  *   - drivers/clk/qcom/camcc-kaanapali.c
  *
- * Phase-1 scope: BI_TCXO (19.2 MHz) only — zero PLL programming, zero shared
- * display/PCIe/USB rails, full reverse rollback on any timeout.
+ * CCI2 uses BI_TCXO only. An explicit receiver session also needs PLL0.
  */
 #ifndef BALDUR_CAM_CLOCK_H
 #define BALDUR_CAM_CLOCK_H
@@ -85,6 +84,9 @@ enum baldur_cam_clk_err {
 	BALDUR_CAM_CLK_ERR_TITAN_GDSC  = -11,
 	BALDUR_CAM_CLK_ERR_CCI2_RCG    = -12,
 	BALDUR_CAM_CLK_ERR_CCI2_CBCR   = -13,
+	BALDUR_CAM_CLK_ERR_RX_PLL      = -14,
+	BALDUR_CAM_CLK_ERR_RX_ROOT     = -15,
+	BALDUR_CAM_CLK_ERR_RX_GATE     = -16,
 };
 
 struct baldur_cam_clk_ops {
@@ -114,6 +116,20 @@ int baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
 /* Cleanly disable all clocks/GDSC acquired in `st` in strict reverse order. */
 void baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
                                  struct baldur_cam_clk_state *st);
+
+/* One-shot GC08A8 receiver, layered on the existing CCI2 power session. */
+#define BALDUR_CAM_RX_ROOT_COUNT  6U
+struct baldur_cam_rx_clocks {
+	uint32_t pll_mode, pll_op, pll_l, pll_alpha, pll_user, pll_hi;
+	uint32_t config, config_hi, config_hi1, lock_mode;
+	uint32_t cfg[BALDUR_CAM_RX_ROOT_COUNT];
+	bool saved[BALDUR_CAM_RX_ROOT_COUNT], pll_owned;
+};
+
+int baldur_cam_rx_enable(const struct baldur_cam_clk_ops *ops,
+                         struct baldur_cam_clk_state *st, struct baldur_cam_rx_clocks *rx);
+void baldur_cam_rx_disable(const struct baldur_cam_clk_ops *ops,
+                           struct baldur_cam_clk_state *st, struct baldur_cam_rx_clocks *rx);
 
 #ifdef __cplusplus
 }
