@@ -366,8 +366,8 @@ static inline void baldur_guest_task(uint8_t *data, uint32_t input, bool irq)
 }
 
 /* RM assigns a 2 MiB memory parcel to this single-vCPU guest. The
- * guest uses a flat layout with MMU off. EL0 and EL1 share that layout,
- * so workload images must be trusted, just like the guest kernel itself.
+ * original ABI keeps the MMU off. With BALDUR_VM_PAGED the monitor
+ * enables translation and caches before entering the trusted task.
  * A virtual timer normally ends a non-returning task after 100 ms. */
 static constexpr uint32_t kAppInput = 0x8000;
 static constexpr uint32_t kAppOutput = 0xc000;
@@ -375,9 +375,9 @@ static constexpr uint32_t kAppText = 0x10000;
 static constexpr uint32_t kAppMonitor[] = {
 	// boot
 	0x14000004U, // b entry
-	0x14000055U, // b on_sync
-	0x1400004aU, // b on_timeout
-	0x14000072U, // b poweroff
+	0x1400006dU, // b on_sync
+	0x14000062U, // b on_timeout
+	0x14000096U, // b poweroff
 	// entry
 	0x10ffff89U, // adr x9,boot
 	0xd5034fdfU, // msr daifset,#15
@@ -406,7 +406,7 @@ static constexpr uint32_t kAppMonitor[] = {
 	0x36100085U, // tbz w5,#2,ready
 	0x710004c6U, // subs w6,w6,#1
 	0x54ffffa1U, // b.ne wake
-	0x14000057U, // b poweroff
+	0x1400007bU, // b poweroff
 	// ready
 	0x52a10006U, // mov w6,#0x08000000
 	0xb9408085U, // ldr w5,[x4,#128]
@@ -429,6 +429,33 @@ static constexpr uint32_t kAppMonitor[] = {
 	0xd518cce1U, // msr icc_igrpen1_el1,x1
 	0xd5033fdfU, // isb
 	0xd140112bU, // sub x11,x9,#4,lsl #12
+	0xb9403130U, // ldr w16,[x9,#48]
+	0x340002b0U, // cbz w16,flat
+	0xd2801fecU, // mov x12,#0xff
+	0xd518a20cU, // msr mair_el1,x12
+	0x5286a40cU, // mov w12,#0x3520
+	0x72b0140cU, // movk w12,#0x80a0,lsl #16
+	0xd518204cU, // msr tcr_el1,x12
+	0x9140816cU, // add x12,x11,#32,lsl #12
+	0xd518200cU, // msr ttbr0_el1,x12
+	0xd5033f9fU, // dsb sy
+	0xd5033fdfU, // isb
+	0xd508871fU, // tlbi vmalle1
+	0xd5033b9fU, // dsb ish
+	0xd5033fdfU, // isb
+	0xd538100cU, // mrs x12,sctlr_el1
+	0xb240018cU, // orr x12,x12,#1
+	0xb27e018cU, // orr x12,x12,#4
+	0xb274018cU, // orr x12,x12,#0x1000
+	0xd518100cU, // msr sctlr_el1,x12
+	0xd5033fdfU, // isb
+	0x91401d7eU, // add x30,x11,#7,lsl #12
+	0x14000002U, // b configured
+	// flat
+	0x1000031eU, // adr x30,finish_el0
+	// configured
+	0xd538100cU, // mrs x12,sctlr_el1
+	0xb900352cU, // str w12,[x9,#52]
 	0x9143c16cU, // add x12,x11,#0xf0,lsl #12
 	0xd518410cU, // msr sp_el0,x12
 	0x9140416cU, // add x12,x11,#16,lsl #12
@@ -439,7 +466,6 @@ static constexpr uint32_t kAppMonitor[] = {
 	0xb9402121U, // ldr w1,[x9,#32]
 	0x91403162U, // add x2,x11,#12,lsl #12
 	0x52880003U, // mov w3,#0x4000
-	0x1000019eU, // adr x30,finish_el0
 	0xd53be04dU, // mrs x13,cntvct_el0
 	0xd518d08dU, // msr tpidr_el1,x13
 	0xd53be00eU, // mrs x14,cntfrq_el0
@@ -460,7 +486,7 @@ static constexpr uint32_t kAppMonitor[] = {
 	0xd51be33fU, // msr cntv_ctl_el0,xzr
 	0xd5033fdfU, // isb
 	0x71006d5fU, // cmp w10,#27
-	0x54000481U, // b.ne poweroff
+	0x54000601U, // b.ne poweroff
 	0xd518cc2aU, // msr icc_eoir1_el1,x10
 	0x5280002bU, // mov w11,#1
 	0x52800000U, // mov w0,#0
@@ -482,7 +508,7 @@ static constexpr uint32_t kAppMonitor[] = {
 	// fault
 	0x52800000U, // mov w0,#0
 	// report
-	0x10fff389U, // adr x9,boot
+	0x10fff089U, // adr x9,boot
 	0x91401129U, // add x9,x9,#4,lsl #12
 	0xd53be04cU, // mrs x12,cntvct_el0
 	0xd538d08dU, // mrs x13,tpidr_el1
@@ -497,6 +523,20 @@ static constexpr uint32_t kAppMonitor[] = {
 	0xb940012eU, // ldr w14,[x9]
 	0x2a2e03eeU, // mvn w14,w14
 	0xb900252eU, // str w14,[x9,#36]
+	0xb940312eU, // ldr w14,[x9,#48]
+	0x3400016eU, // cbz w14,clean_box
+	0x9140b12bU, // add x11,x9,#44,lsl #12
+	0x9140116cU, // add x12,x11,#4,lsl #12
+	0xd53b002dU, // mrs x13,ctr_el0
+	0xd3504dadU, // ubfx x13,x13,#16,#4
+	0x5280008eU, // mov w14,#4
+	0x9acd21ceU, // lsl x14,x14,x13
+	// clean_output
+	0xd50b7e2bU, // dc civac,x11
+	0x8b0e016bU, // add x11,x11,x14
+	0xeb0c017fU, // cmp x11,x12
+	0x54ffffa3U, // b.lo clean_output
+	// clean_box
 	0xd50b7e29U, // dc civac,x9
 	0xd5033f9fU, // dsb sy
 	// poweroff
@@ -515,13 +555,53 @@ static_assert(sizeof(kAppMonitor) <= kGuestVector &&
 struct BaldurVmJob {
 	BaldurVmRequest in;
 	BaldurVmReply out;
+	uint32_t sctlr;
 };
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {
-	return in.version == BALDUR_VM_ABI && !in.reserved &&
+	return in.version == BALDUR_VM_ABI && !(in.flags & ~BALDUR_VM_PAGED) &&
 	       in.imageBytes >= 4U &&
 	       in.imageBytes <= BALDUR_VM_IMAGE && in.inputBytes <= BALDUR_VM_IO;
+}
+
+/* 32-bit guest VA, 4 KiB translation granule, three levels. The
+ * host VM16K mapping and the Gunyah stage 2 parcel stay unchanged.
+ * The host zeroes all 2 MiB before each run. All unlisted pages,
+ * including the translation tables and the stack guard, stay invalid. */
+static constexpr uint32_t kAppTables = 0x20000;
+static constexpr uint32_t kAppClean = 0x30000;
+static_assert(kAppText + BALDUR_VM_IMAGE <= kAppTables &&
+              kAppTables + 0x3000 <= kAppClean &&
+              kAppClean + BALDUR_VM_IO <= 0xe0000, "guest table layout");
+
+static inline void baldur_vm_pages(uint8_t *data)
+{
+	constexpr uint64_t pxn = 1ULL << 53, uxn = 1ULL << 54;
+	constexpr uint64_t kernelData = pxn | uxn, userData = kernelData | 0x40;
+	constexpr uint64_t userText = pxn | 0xc0, kernelText = uxn | 0x80;
+	auto desc = [&](uint32_t off, uint64_t value) { memcpy(data + off, &value, 8); };
+	desc(kAppTables + 8 * (kBaldurGuestBase >> 30), kBaldurGuestBase + kAppTables + 0x1003);
+	desc(kAppTables + 0x1000, kBaldurGuestBase + kAppTables + 0x2003);
+	auto map = [&](uint32_t va, uint32_t offset, uint32_t size, uint64_t access) {
+		for (uint32_t j = 0; j < size; j += 4096) {
+			const uint32_t slot = (va + j) >> 12;
+			desc(kAppTables + 0x2000 + 8 * slot,
+			     (kBaldurGuestBase + offset + j) | 0x703ULL | access);
+		}
+	};
+	map(0, 0, 4096, kernelText);
+	map(kBaldurGuestMailbox, kBaldurGuestMailbox, 4096, kernelData);
+	// Separate EL0 return stub. No user execution of the EL1 vectors.
+	const uint32_t stub[] = {0xd402eda1U, 0x14000000U}; // svc #0x176d; b .
+	memcpy(data + 0x7000, stub, sizeof(stub));
+	map(0x7000, 0x7000, 4096, userText);
+	map(kAppInput, kAppInput, BALDUR_VM_IO, userData | 0x80);
+	map(kAppOutput, kAppOutput, BALDUR_VM_IO, userData);
+	map(kAppText, kAppText, BALDUR_VM_IMAGE, userText);
+	// Kernel-only alias for the final clean to PoC, independent of PAN.
+	map(kAppClean, kAppOutput, BALDUR_VM_IO, kernelData);
+	map(0xe0000, 0xe0000, 0x10000, userData);
 }
 
 static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
@@ -536,11 +616,16 @@ static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
 	memcpy(data + kAppText, in.image, in.imageBytes);
 	memcpy(data + kAppInput, in.input, in.inputBytes);
 	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
+	memcpy(data + kBaldurGuestMailbox + 48, &in.flags, sizeof(in.flags));
+	if (in.flags & BALDUR_VM_PAGED) baldur_vm_pages(data);
 }
 
 static inline bool baldur_vm_result(BaldurVmJob &job, const uint32_t *box, uint32_t input)
 {
 	const uint32_t n = box[2], reason = box[4], detail = box[6];
+	job.sctlr = box[13];
+	if (box[12] != job.in.flags ||
+	    ((job.in.flags & BALDUR_VM_PAGED) && (job.sctlr & 0x1005U) != 0x1005U)) return false;
 	if (box[0] != input || box[1] != 4 || !box[3] || box[7] != 0 ||
 	    box[8] != job.in.inputBytes || box[9] != ~input ||
 	    !(box[10] & 2U) || !(box[11] & (1U << 27)) ||

@@ -68,11 +68,14 @@ Copy the CLI and the flat image to the tablet and run from a local directory.
 
 ```sh
 printf 'hello\n' | sudo ./baldur-vm hello.bin
+printf 'hello\n' | sudo ./baldur-vm --paged hello.bin
 ```
 
-The driver accepts one synchronous request per call to `hw.baldur_vm_run`. Input comes from stdin. The CLI writes the result to stdout and reports timing on stderr. Guest ticks cover the EL0 call and its return through the guest monitor. Host time also includes VM allocation, start, exit, reset and reclamation. An outstanding RM reply can be collected by retrying the same image and input. The separate `hw.baldur_rm_status` diagnostic contains no image or buffer contents.
+The driver accepts one synchronous request per call to `hw.baldur_vm_run`. Input comes from stdin. The CLI writes the result to stdout and reports timing on stderr. Guest ticks cover the EL0 call and its return through the guest monitor. Host time also includes VM allocation, start, exit, reset and reclamation. An outstanding RM reply can be collected by retrying the same image, flags and input. The separate `hw.baldur_rm_status` diagnostic contains no image or buffer contents.
 
-Use trusted freestanding programs only. The monitor and program share a flat address space within the 2 MiB guest. There is no guest MMU isolation between them. The input and output areas each hold 16 KiB, with a maximum 32 KiB program linked at 0x80010000. Entrypoint `start` receives the input pointer, byte count, output pointer and capacity in x0 through x3. Return the byte count in w0. A return above capacity, a synchronous exception, and virtual timer IRQ 27 after 100 ms have distinct outcomes. A malformed program can disrupt its own monitor. No device passthrough or guest-supplied physical address is supported.
+Use trusted freestanding programs only. By default the monitor and program share a flat address space within the 2 MiB guest, with the guest MMU off. The input and output areas each hold 16 KiB, with a maximum 32 KiB program linked at 0x80010000. Entrypoint `start` receives the input pointer, byte count, output pointer and capacity in x0 through x3. Return the byte count in w0. A return above capacity, a synchronous exception, and virtual timer IRQ 27 after 100 ms have distinct outcomes. A malformed program can disrupt its own monitor. No device passthrough or guest-supplied physical address is supported.
+
+With `--paged`, the monitor enables stage 1 translation, instruction cache and data cache for the guest. It uses 4 KiB guest pages on the 16 KiB XNU host. The EL0 program and return stub are read-only and executable. The input is read-only. Use the 64 KiB stack and output buffer for writable data. Writable globals and BSS are unsupported. The monitor and its mailbox are privileged, and the page tables have no guest virtual mapping. The driver checks the actual M, C and I bits reported in `hw.baldur_rm_status`.
 
 For a second example, compile `guest-filter.c` using the same commands in place of `guest-hello.c`. It processes a grayscale image with 128 pixels per row and up to 128 rows.
 

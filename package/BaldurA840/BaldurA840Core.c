@@ -1706,6 +1706,7 @@ gpu_level9(void)
 /* ---- level 10: the CP ------------------------------------------------------------------ */
 
 #define RBBM_GBIF_HALT            0x00au
+#define RBBM_GBIF_HALT_ACK        0x00bu
 #define RBBM_INT_0_STATUS         0x06au
 #define RBBM_INT_CLEAR_CMD        0x061u
 #define RBBM_INT_0_MASK           0x062u
@@ -6615,8 +6616,46 @@ gpu_ifpc_host_flush(void)
 	return (status & 1u) ? 0 : ETIMEDOUT;
 }
 
+/* Gen8 2.1 GX-only traffic halt. Observe both ACK edges, restore the
+ * request even on timeout, and never touch global GBIF, reset or PERF. */
+static int
+gpu_ifpc_gx_halt(void)
+{
+	const uint32_t ctrl = gr(RBBM_GBIF_HALT);
+	const uint32_t before = gr(RBBM_GBIF_HALT_ACK);
+	if (ctrl || (before & 1u)) {
+		printf("[IFPC] gx-halt skipped ctrl=%x before=%x\n", ctrl, before);
+		return EBUSY;
+	}
+	gw(RBBM_GBIF_HALT, 1);
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t high = gr(RBBM_GBIF_HALT_ACK);
+	unsigned rise = 0, fall = 0;
+	while (!(high & 1u) && rise < 100u) {
+		gpu_spin_us(1);
+		++rise;
+		high = gr(RBBM_GBIF_HALT_ACK);
+	}
+	gw(RBBM_GBIF_HALT, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	const uint32_t after = gr(RBBM_GBIF_HALT);
+	uint32_t low = gr(RBBM_GBIF_HALT_ACK);
+	while ((low & 1u) && fall < 100u) {
+		gpu_spin_us(1);
+		++fall;
+		low = gr(RBBM_GBIF_HALT_ACK);
+	}
+	const uint32_t irq = gr(RBBM_INT_0_STATUS);
+	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
+	printf("[IFPC] gx-halt ack=%x/%x/%x ctrl=%x waits=%u/%u irq=%x ao=%x\n",
+	    before, high, low, after, rise, fall, irq, ao);
+	if (after || high == UINT32_MAX || low == UINT32_MAX || irq || (ao & 0x29u) ||
+	    gmu_check_fatal("gx-halt", NULL, NULL, NULL)) return EIO;
+	return (high & 1u) && !(low & 1u) ? 0 : ETIMEDOUT;
+}
+
 /* Caller holds gpu_lock then gpu_oob_lock, with fence delivery stopped.
- * 3 = GPU_SET control, 4 = release, 5 = HOST flush without release. */
+ * 3 = GPU_SET control, 4 = release, 5/6 = HOST flush/GX halt with PERF held. */
 static int
 gpu_ifpc_once(int val)
 {
@@ -6648,6 +6687,7 @@ gpu_ifpc_once(int val)
 	if (gr(RBBM_INT_0_STATUS) || (gmu_rd(GMU_AO_GPU_CX_BUSY_STATUS) & (1u << 23)))
 		return EBUSY;
 	if (val == 5) return gpu_ifpc_host_flush();
+	if (val == 6) return gpu_ifpc_gx_halt();
 	uint32_t tag = 0xa8400000u | ((uint32_t)val << 12);
 	if (!baldur_ifpc_mark(tag)) return ENXIO;
 	if (val == 3 && !gpu_oob_gpu_set_locked()) return EIO;
@@ -6722,7 +6762,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	int val = active ? (int)__atomic_load_n(&gpu_ifpc_kick_mode, __ATOMIC_ACQUIRE) : 0;
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err || !req->newptr) return err;
-	if (val < 0 || val > 5) return EINVAL;
+	if (val < 0 || val > 6) return EINVAL;
 	if (!baldur_a840_ready() || !boot_ok) return ENOTSUP;
 	lck_mtx_lock(&gpu_lock);
 	if (gpu_ifpc_trip) {
@@ -6742,7 +6782,7 @@ gpu_ifpc_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_ifpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush)");
+    NULL, 0, gpu_ifpc_ctl, "I", "GMU IFPC (0=pin, 1=fenced WPTR, 2=OOB WPTR, 3/4=idle control/release once, 5=HOST counter flush, 6=GX halt pulse)");
 
 static int
 gpu_ifpc_stats_read SYSCTL_HANDLER_ARGS
