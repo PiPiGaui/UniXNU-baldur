@@ -170,6 +170,7 @@ extern volatile uint64_t nw_wifi_where[4];
 int nw_wifi_direct_scan(void);
 void nw_wifi_set_ps_default(int enabled);
 int nw_wifi_set_ps(int enabled, int timeout_ms);
+int nw_wifi_ps_retryable(int status);
 void wuji_wifi_display_power_notify(bool off);
 void wuji_wifi_net_kick_keepalive(void);
 

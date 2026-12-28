@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177n](records/2026-12-28-r177n.md) A840 非上下文初始化 51 项已与本机原厂驱动对齐，休眠前后 2208 个值全部相符。四次定时休眠均唤醒，Wi-Fi 仍需手动重连。CX_MISC 计数 73 次均读零。GX 断电和离电续航未验证。
+**最近一次真机验证**　[R177o1](records/2026-12-28-r177o1.md) 修复重复开启 Wi-Fi 清空连接的问题。四轮休眠后 SSH 都可用，16 次收发检查全部成功。其中三轮曾短暂断链并自动重新加入。另做六次重复开启，连接都保留。
+
+**R177n 记录**　[R177n](records/2026-12-28-r177n.md) A840 非上下文初始化 51 项已与本机原厂驱动对齐，休眠前后 2208 个值全部相符。四次定时休眠均唤醒，Wi-Fi 仍需手动重连。CX_MISC 计数 73 次均读零。GX 断电和离电续航未验证。
 
 **R177m 记录**　[R177m](records/2026-12-28-r177m.md) 按本机原厂驱动校准 A840 休眠恢复表，把末条保护规则写回第 63 号槽。休眠前后 2208 个寄存器值零差异，4 次休眠全部恢复。最后一路 GPU 供电仍保留，尚未测得 GX 断电或离电续航。
 
@@ -686,7 +688,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177n](records/2026-12-28-r177n.md) Matched all 51 A840 non-context entries to the stock driver. All 2,208 register comparisons passed across four timed sleep cycles. Wi-Fi required manual reconnection. All 73 CX_MISC samples read zero. GX power collapse and battery life remain unverified.
+**Last device test**　[R177o1](records/2026-12-28-r177o1.md) Fixed a repeated Wi-Fi power-on request that discarded a live connection. SSH recovered after four sleep cycles and all 16 post-wake checks passed. Three cycles included a brief disconnection and automatic rejoin. Six separate power-on requests preserved the connection.
+
+**R177n baseline**　[R177n](records/2026-12-28-r177n.md) Matched all 51 A840 non-context entries to the stock driver. All 2,208 register comparisons passed across four timed sleep cycles. Wi-Fi required manual reconnection. All 73 CX_MISC samples read zero. GX power collapse and battery life remain unverified.
 
 **R177m baseline**　[R177m](records/2026-12-28-r177m.md) Aligned the A840 restore lists with the stock TB323FU driver and corrected the final protection slot to 63. All 2,208 register comparisons matched before and after four successful sleep cycles. The last GPU power request stayed active. GX power collapse and battery life remain unverified.
 
