@@ -678,6 +678,23 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
         rearm();
         assert(strstr(summary, trial ? "prev=corrupt" : "prev=heartbeat-spread seq=1 up_ms=300000"));
     }
+    // Real warm-reset patterns, followed by stale tails under blank and
+    // partially written panic headers. Valid shadows cannot hide a panic.
+    for (uint32_t raw : {0x004c0652u,0x000c4650u,0u,0x424c504eu}) {
+        baldur_flight_record_heartbeat(303000ULL, 440, 410, 384, 768, 1200, 0, 0, 4300, -120, 0, 1);
+        for (unsigned r = 0; r < kFlightRecReplicas; ++r) {
+            auto *rec = flightReplicaAt(flight.buf.data(),r);
+            rec->magic = raw;
+            rec->version = 0;
+            if (raw == kFlightMagicPanic) rec->panic_flag = 1;
+        }
+        rearm();
+        if (!raw || raw == kFlightMagicPanic) assert(!strstr(summary,"prev=heartbeat"));
+        else {
+            assert(strstr(summary,"prev=heartbeat-spread seq=1 up_ms=303000"));
+            assert(strstr(summary,raw == 0x004c0652u ? "primary_magic=004c0652" : "primary_magic=000c4650"));
+        }
+    }
     /* A complementary but stale first pair used to hide later stages. */
     for (unsigned i = 0; i < kFlightRecReplicas; ++i) {
         auto *r = flightReplicaAt(flight.buf.data(),i);

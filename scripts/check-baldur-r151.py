@@ -1867,6 +1867,9 @@ int main(void) {
     assert(baldur_a840_gx_wait_config(0xf8223007u, 0x04070000u) == 0xf822f807u);
     assert(baldur_a840_gx_wait_config(0xf8223800u, 0x04060000u) == 0xf8223800u);
     assert(baldur_a840_gx_wait_config(0, 0x04070000u) == 0);
+    assert(baldur_a840_clock_vote(0x08000000u) == 0x08000001u);
+    assert(baldur_a840_clock_vote(0x08000003u) == 0x08000003u);
+    assert(baldur_a840_clock_vote(0x88000002u) == 0x88000003u);
     assert(baldur_a840_gx_wait_config(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
 
     uint8_t buf[4096];

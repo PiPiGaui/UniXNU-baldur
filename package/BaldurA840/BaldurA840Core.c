@@ -441,18 +441,43 @@ gpu_read_gmu(void)
 	    gpu_rd(gmu, 0x03d50000u + 0x101u * 4 - GMU_PA), gpu_rd(gmu, 0x03d9e000u + 0x39u * 4 - GMU_PA));
 }
 
+/* Kaanapali GPUCC: the first three branches are the critical AON
+ * list. Retain the existing five CX votes for the lifetime of this driver.
+ * Report enable and CLK_OFF independently. The latter is not ownership. */
+static const struct {
+	uint32_t off;
+	const char *name;
+} gpu_branches[] = {
+	{ 0x9008u, "cxo_aon" }, { 0x93e8u, "rscc_hub_aon" }, { 0x9004u, "rscc_xo_aon" },
+	{ GPUCC_CXO, "cxo" }, { GPUCC_HUB_CX_INT, "hub_cx_int" }, { GPUCC_CX_GMU, "cx_gmu" },
+	{ GPUCC_AHB, "ahb" }, { GPUCC_SMMU_VOTE, "smmu_vote" },
+};
+#define GPU_BRANCH_COUNT (sizeof(gpu_branches) / sizeof(gpu_branches[0]))
+struct gpu_branch_snapshot { uint32_t en, off; };
+static struct gpu_branch_snapshot gpu_clk_before, gpu_clk_after;
+
+static struct gpu_branch_snapshot
+gpu_branch_sample(void)
+{
+	struct gpu_branch_snapshot s = {0};
+	for (unsigned i = 0; i < GPU_BRANCH_COUNT; ++i) {
+		const uint32_t v = gpu_rd(gpu_cc, gpu_branches[i].off);
+		if (v & CBCR_CLK_ENABLE) s.en |= 1u << i;
+		if (v & CBCR_CLK_OFF) s.off |= 1u << i;
+	}
+	return s;
+}
+
 static bool
 gpu_branch_on(uint32_t cbcr, const char *name)
 {
+	const uint32_t before = gpu_rd(gpu_cc, cbcr);
+	if (before == UINT32_MAX) return false;
+	const uint32_t desired = baldur_a840_clock_vote(before);
+	if (before != desired) gpu_wr(gpu_cc, cbcr, desired);
 	bool ok;
-	uint32_t v = gpu_rd(gpu_cc, cbcr);
-	if (!(v & CBCR_CLK_OFF)) {
-		printf("[BALDUR-A840]: %s already running (%08x)\n", name, v);
-		return true;
-	}
-	gpu_wr(gpu_cc, cbcr, v | CBCR_CLK_ENABLE);
-	v = gpu_poll(gpu_cc, cbcr, CBCR_CLK_OFF, 0, 500, &ok);
-	printf("[BALDUR-A840]: %s on: %08x %s\n", name, v, ok ? "running" : "STILL OFF");
+	const uint32_t v = gpu_poll(gpu_cc, cbcr, CBCR_CLK_OFF, 0, 500, &ok);
+	printf("[BALDUR-A840]: gpu_cc_%s %08x -> %08x\n", name, before, v);
 	return ok;
 }
 
@@ -494,13 +519,16 @@ gpu_level2(void)
 	}
 	/* GXCLKCTL belongs to GX. The early CX-only mapping read zero on
 	 * TB323FU. Wait for the first acknowledged GPU_SET at level 8. */
-	gpu_step("gpu_cc clocks (cxo, hub, gmu, ahb, smmu_vote) on");
-	(void)gpu_branch_on(GPUCC_CXO, "gpu_cc_cxo");
-	(void)gpu_branch_on(GPUCC_HUB_CX_INT, "gpu_cc_hub_cx_int");
-	(void)gpu_branch_on(GPUCC_CX_GMU, "gpu_cc_cx_gmu");
-	bool a = gpu_branch_on(GPUCC_AHB, "gpu_cc_ahb");
-	bool s = gpu_branch_on(GPUCC_SMMU_VOTE, "SMMU vote clock");
-	return a && s;
+	gpu_step("GPUCC AON and CX votes");
+	gpu_clk_before = gpu_branch_sample();
+	bool running = true;
+	for (unsigned i = 0; i < GPU_BRANCH_COUNT; ++i) {
+		const uint32_t off = gpu_branches[i].off;
+		if (!gpu_branch_on(off, gpu_branches[i].name) &&
+		    (off == GPUCC_AHB || off == GPUCC_SMMU_VOTE)) running = false;
+	}
+	gpu_clk_after = gpu_branch_sample();
+	return running;
 }
 
 static bool
@@ -6933,6 +6961,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		sub_cfg = gpu_rd(gx_va, 0xc0u);
 		ml_io_unmap(gx_va, 0x4000u);
 	}
+	const struct gpu_branch_snapshot live_clk = gpu_branch_sample();
+	const uint32_t cx_vote = gpu_rd(gpu_cc, GPUCC_CX_GDSCR);
+	const uint32_t cx_hw = gpu_rd(gpu_cc, GPUCC_CX_GDS_HW);
 	const uint32_t misc_pwr = gmu_rd(0x27883u);
 	const uint32_t gmu_pwr = gmu_rd(GMU_PWR_CLK_STATUS);
 	const uint32_t halt = gr(GBIF_HALT), halt_ack = gr(GBIF_HALT_ACK);
@@ -6966,7 +6997,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		const uint32_t *lp = (const uint32_t *)gmu_bufs[2].va;
 		for (unsigned i = 0; i < 8u; ++i) gl[i] = lp[i];
 	}
-	char text[896];
+	char text[1024];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
@@ -6975,7 +7006,8 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "sub_gdsc=%08x sub_cfg=%08x misc_pwr=%08x gmu_pwr=%08x "
 	    "saved=%u complete=%u pipe_mask=%x slice_mask=%x endpoints=%x/%x final_reg=%x "
 	    "init_policy=%u rpmh_boot=%x/%x/%x/%x gbif_boot=%x/%x/%x gbif_live=%x/%x "
-	    "rsc=%x busy=%x tcs_ready=%x invalid=%x",
+	    "rsc=%x busy=%x tcs_ready=%x invalid=%x "
+	    "cc_vote=%02x/%02x/%02x cc_off=%02x/%02x/%02x cx=%08x/%08x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
@@ -6985,7 +7017,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    sub_gdsc, sub_cfg, misc_pwr, gmu_pwr, path.entries, path.complete,
 	    path.pipes, path.slices, path.first, path.last, path.final_reg,
 	    gmu_boot_policy, rpmh_before, rpmh_init, rpmh_started, rpmh_gx,
-	    gbif_before, gbif_init, gbif_started, halt, halt_ack, rsc, busy, ready, invalid);
+	    gbif_before, gbif_init, gbif_started, halt, halt_ack, rsc, busy, ready, invalid,
+	    gpu_clk_before.en, gpu_clk_after.en, live_clk.en, gpu_clk_before.off, gpu_clk_after.off,
+	    live_clk.off, cx_vote, cx_hw);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

@@ -48,6 +48,14 @@ baldur_a840_arc_vote(uint32_t level, const uint16_t *pri, unsigned np,
 	return true;
 }
 
+/* A running branch may be held by a different voter. Always acquire
+ * our own enable bit, preserving hardware gating and unrelated fields. */
+static inline uint32_t
+baldur_a840_clock_vote(uint32_t cbcr)
+{
+	return cbcr | 1u;
+}
+
 /* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
 #define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
 #define BALDUR_A840_GMU_PREEMPT_KEEPALIVE    0x1f7e5u
