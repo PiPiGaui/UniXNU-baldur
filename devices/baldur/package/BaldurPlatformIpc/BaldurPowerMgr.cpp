@@ -309,14 +309,18 @@ static void flightSpreadVote(uint8_t *out, size_t len, CopyAt copyAt)
 
 static bool flightRestoreLive(volatile uint8_t *base, BaldurFlightRec &prev)
 {
-	/* A warm reboot changed 424c4652 to 024c4652 in the primary
-	 * majority. Allow a near match only for attempting reconstruction.
-	 * The result must still pass the complete live checksum. */
-	if (__builtin_popcount(prev.magic ^ kFlightMagicLive) > 2 ||
-	    __builtin_popcount(prev.version ^ kFlightVersion) > 1 ||
-	    prev.panic_flag || prev.panic_len) return false;
-	for (const auto &c : gFlightPrevCopies)
-		if (c.magic == kFlightMagicPanic || c.panic_flag == 1) return false;
+	/* After a confirmed warm reset the primary majority has lost up
+	 * to four magic bits. Do not reject the independent shadows on
+	 * that basis. Never use them over a panic, torn panic or blank
+	 * primary area. Check magic, version and checksum after voting. */
+	if (prev.panic_flag || prev.panic_len || prev.magic == kFlightMagicPanic) return false;
+	bool present = false;
+	for (const auto &c : gFlightPrevCopies) {
+		if (c.magic == kFlightMagicPanic || (c.panic_flag & 1U) ||
+		    (c.panic_len && __builtin_popcount(c.magic ^ kFlightMagicPanic) <= 4)) return false;
+		if (c.magic && c.magic != UINT32_MAX) present = true;
+	}
+	if (!present) return false;
 	uint8_t header[kLiveBytes];
 	flightSpreadVote(header, sizeof(header), [&](unsigned r, unsigned k) -> const volatile uint8_t * {
 		return k ? flightLiveAt(base, r, k - 1) : reinterpret_cast<const uint8_t *>(&gFlightPrevCopies[r]);
@@ -464,6 +468,9 @@ static void initFlightRecorderOnce() {
 
 	gpuTraceRead(gFlightWin.va, gPrevTrace);
 	const uint32_t ifpc = gPrevTrace.tag;
+	const uint32_t rawA = gFlightPrevCopies[0].magic, rawB = gFlightPrevCopies[1].magic;
+	const uint32_t rawC = gFlightPrevCopies[2].magic;
+	const uint32_t primaryMagic = (rawA & rawB) | (rawB & rawC) | (rawA & rawC);
 	const uint32_t mag = prev.magic;
 	const uint32_t ver = prev.version;
 	const bool maybePanic = (mag == kFlightMagicPanic) || (__builtin_popcount(mag ^ kFlightMagicPanic) <= 4) ||
@@ -486,12 +493,12 @@ static void initFlightRecorderOnce() {
 	if (recoveredKind != nullptr) {
 		int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
 		    "prev=%s seq=%u up_ms=%llu cpu_dC=%d gpu_dC=%d d0/d1=%u/%u gpu_cap=%u "
-		    "tier=%u/%u batt=%dmV/%dmA ext=%d eff=%u plen=%u ifpc=%08x",
+		    "tier=%u/%u batt=%dmV/%dmA ext=%d eff=%u plen=%u ifpc=%08x primary_magic=%08x",
 		    recoveredKind, prev.seq, (unsigned long long)prev.uptime_ms,
 		    prev.cpu_dc, prev.gpu_dc, prev.d0_mhz, prev.d1_mhz, prev.gpu_cap_mhz,
 		    prev.cpu_tier, prev.gpu_tier, prev.batt_mv, prev.batt_ma,
 		    prev.ext_pwr, prev.eff_mode, prev.panic_len,
-		    ifpc);
+		    ifpc, primaryMagic);
 		if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
 		    prev.panic_flag && prev.panic_len > 0U) {
 			off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");

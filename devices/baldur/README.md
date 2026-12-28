@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176m](records/2026-12-27-r176m.md) FreeRTOS 来宾过滤未到期中断，自主管理页表与缓存。最终 880 次运行通过，息屏 50 对主机往返中位数由 21.894 降至 13.018 毫秒，49 对更快。
+**最近一次真机验证**　[R176n](records/2026-12-27-r176n.md) 正常重启后，主心跳标志丢失四位仍恢复成功。两轮 GPU 阶段时间戳共 18/18 一致。八路时钟中，CXO_AON 与 AHB 的使能位仍读为 0。
+
+**R176m 记录**　[R176m](records/2026-12-27-r176m.md) FreeRTOS 来宾过滤未到期中断，自主管理页表与缓存。最终 880 次运行通过，息屏 50 对主机往返中位数由 21.894 降至 13.018 毫秒，49 对更快。
 
 **R176l 记录**　[R176l](records/2026-12-27-r176l.md) AV1 8 位及 10 位的 4K 关键帧跳转与 1080p/4K 切换两轮共 2400 帧通过。时间戳和两平面 CRC 全部匹配。切换分辨率时需要重建会话，播放器帧率未测。
 
@@ -630,7 +632,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176m](records/2026-12-27-r176m.md) The FreeRTOS guest now filters early timer interrupts and manages its own translation tables and caches. All 880 runs passed. With the panel off, median host time fell from 21.894 to 13.018 ms and 49 of 50 pairs improved.
+**Last device test**　[R176n](records/2026-12-27-r176n.md) Recovered a heartbeat after four bits of its primary marker were lost. All 18 GPU timestamps matched across two restarts. CXO_AON and AHB still read back with their enable bits clear.
+
+**R176m baseline**　[R176m](records/2026-12-27-r176m.md) The FreeRTOS guest now filters early timer interrupts and manages its own translation tables and caches. All 880 runs passed. With the panel off, median host time fell from 21.894 to 13.018 ms and 49 of 50 pairs improved.
 
 **R176l baseline**　[R176l](records/2026-12-27-r176l.md) All 2,400 frames matched the reference in two AV1 runs covering 8-bit and 10-bit 4K seeks and 1080p/4K changes. Resolution changes required new sessions. Player pacing remains unmeasured.
 
