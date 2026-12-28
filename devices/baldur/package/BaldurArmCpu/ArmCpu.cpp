@@ -936,16 +936,16 @@ extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
 }
 
 // The Gunyah message queue ABI takes a guest virtual buffer, with PUSH
-// for the last (here only) request fragment. Only the RM endpoints from
+// for the last request fragment. Only the RM endpoints from
 // this VM's info area are used. There is no generic user hypercall path.
-static SmcccResult rmTransfer (bool send, uint64_t channel, void *buffer, size_t bytes)
+static SmcccResult rmTransfer (bool send, uint64_t channel, void *buffer, size_t bytes, bool push)
 {
   const auto address = reinterpret_cast<uintptr_t> (buffer);
   register uint64_t x0 __asm__ ("x0") = send ? 0xc600801bU : 0xc600801cU;
   register uint64_t x1 __asm__ ("x1") = channel;
   register uint64_t x2 __asm__ ("x2") = send ? bytes : address;
   register uint64_t x3 __asm__ ("x3") = send ? address : bytes;
-  register uint64_t x4 __asm__ ("x4") = send ? 1 : 0;
+  register uint64_t x4 __asm__ ("x4") = send && push ? 1 : 0;
   register uint64_t x5 __asm__ ("x5") = 0;
   __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5)
                     : : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
@@ -982,12 +982,12 @@ static void rmRxBegin (const BaldurRmInfo &rm, bool poll)
   rmRx.enabled = rmRx.intid == rm.rx_irq && (rmRx.route & 6U) == 6U;
 }
 
-static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_t *received)
+static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_t *received, bool push)
 {
   // Sample before MSGQ_RECV so an edge between the empty result and
   // registration of the wait cannot be lost.
   if (!send && rmRx.enabled) rmRx.ticket = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
-  const auto response = rmTransfer (send, channel, data, bytes);
+  const auto response = rmTransfer (send, channel, data, bytes, push);
   *received = response.x1;
   return static_cast<int> (response.x0);
 }
@@ -1054,6 +1054,15 @@ static void rmPause (bool receive)
   if (thread_block (THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++rmRx.timeouts;
 }
 static BaldurRmProbe rmProbe;
+static BaldurLinuxPool rmPool = {true, false, {}};
+
+// Called with gBaldurRmLock held. In-flight regions are owned by the
+// transaction, never by the pool, even while awaiting a deferred reply.
+extern "C" int baldur_vm_pool (int value)
+{
+  if (value >= 0) rmPool.set (value != 0, rmFree);
+  return rmPool.enabled ? 1 : 0;
+}
 
 static uint64_t rmNowUs ()
 {
@@ -1074,7 +1083,7 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
               rmProbe.released ? 0U : rmProbe.guest, rmProbe.ram.owner ? 1U : 0U);
     return ENODEV;
   }
-  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs };
+  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs, &rmPool };
   rmRxBegin (rm, job && (job->in.flags & BALDUR_VM_POLL));
   const uint32_t before = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
   const bool vote = job && !(job->in.flags & BALDUR_VM_NO_FLOOR) &&

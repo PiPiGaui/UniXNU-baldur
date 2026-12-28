@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176p1](records/2026-12-27-r176p1.md) Y700 通过原厂 Gunyah 实跑 Linux 6.12.41，100 次启动、子进程校验、关机和内存回收均通过，主机往返中位数 34.829 毫秒。来宾单核 EL1，物理 EL2 仍属 Gunyah。
+**最近一次真机验证**　[R176q1](records/2026-12-27-r176q1.md) Y700 已可通过原厂 Gunyah 执行 Linux 命令，112 次 BusyBox 和 22 次原镜像全部通过。开启内存复用后，亮屏命令往返中位数从 45.021 降至 23.051 毫秒。物理 EL2 仍由 Gunyah 管理。
+
+**R176p1 记录**　[R176p1](records/2026-12-27-r176p1.md) Y700 通过原厂 Gunyah 实跑 Linux 6.12.41，100 次启动、子进程校验、关机和内存回收均通过，主机往返中位数 34.829 毫秒。来宾单核 EL1，物理 EL2 仍属 Gunyah。
 
 **R176o 记录**　[R176o](records/2026-12-27-r176o.md) A840 已按原厂顺序请求六路时钟，常开域门控参数读回正确。连续三轮接电 SS3 共 72 次返回无误，14 轮 Metal 共享读写无差异。GX 完整断电待验。
 
@@ -636,7 +638,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176p1](records/2026-12-27-r176p1.md) The Y700 booted Linux 6.12.41 under stock Gunyah. All 100 runs passed the child process checksum, shutdown and memory reclamation tests. Median host round trip was 34.829 ms. Linux runs at EL1 on one vCPU. Gunyah retains EL2.
+**Last device test**　[R176q1](records/2026-12-27-r176q1.md) The Y700 ran 112 BusyBox commands and 22 Linux checksum jobs on stock Gunyah. Reusing guest buffers reduced the median round trip with the screen on from 45.021 to 23.051 ms. Gunyah retains physical EL2.
+
+**R176p1 baseline**　[R176p1](records/2026-12-27-r176p1.md) The Y700 booted Linux 6.12.41 under stock Gunyah. All 100 runs passed the child process checksum, shutdown and memory reclamation tests. Median host round trip was 34.829 ms. Linux runs at EL1 on one vCPU. Gunyah retains EL2.
 
 **R176o baseline**　[R176o](records/2026-12-27-r176o.md) The A840 driver now follows the six stock GPUCC requests. AO gating values read back correctly. Three AC-powered sleep cycles returned 72 times without error and all 14 Metal shared-memory runs matched. Full GX collapse remains unverified.
 

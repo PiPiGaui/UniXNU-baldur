@@ -73,7 +73,55 @@ static int read_image(FILE *file, struct BaldurVmRequest *req)
 	return 1;
 }
 
-static int boot_linux(FILE *image, uint32_t flags)
+/* The optional command init sends binary output in bounded hex records
+ * followed by an exit code and byte count. Emit nothing for an incomplete
+ * transcript, including a guest that exceeded the console budget. */
+static int command_result(const struct BaldurVmReply *reply)
+{
+	char console[BALDUR_VM_IO + 1];
+	uint8_t data[4096];
+	size_t used = 0;
+	unsigned code = 0, bytes = 0;
+	int complete = 0;
+	if (reply->detail != 1 || reply->outputBytes > BALDUR_VM_IO ||
+	    memchr(reply->output, 0, reply->outputBytes)) goto fail;
+	memcpy(console, reply->output, reply->outputBytes);
+	console[reply->outputBytes] = 0;
+	char *save = NULL;
+	for (char *line = strtok_r(console, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+		char *s = strstr(line, "] baldur-");
+		if (!s) continue;
+		s += strlen("] baldur-");
+		if (complete) goto fail;
+		if (!strncmp(s, "data ", 5)) {
+			static const char hex[] = "0123456789abcdef";
+			for (s += 5; *s; s += 2) {
+				if (!s[1] || used == sizeof(data)) goto fail;
+				const char *hi = strchr(hex, s[0]), *lo = strchr(hex, s[1]);
+				if (!hi || !lo) goto fail;
+				data[used++] = (uint8_t)((hi - hex) * 16 + (lo - hex));
+			}
+		} else if (!strncmp(s, "exit ", 5)) {
+			char extra;
+			if (sscanf(s, "exit %3u %4u%c", &code, &bytes, &extra) != 2 ||
+			    code > 255 || bytes != used) goto fail;
+			complete = 1;
+		} else if (!strcmp(s, "cmd overflow")) {
+			fprintf(stderr, "Guest command exceeded 4096 output bytes\n");
+			return 125;
+		} else goto fail;
+	}
+	if (complete) {
+		fprintf(stderr, "command_exit=%u command_bytes=%zu\n", code, used);
+		if (fwrite(data, 1, used, stdout) != used || fflush(stdout)) return 125;
+		return (int)code;
+	}
+fail:
+	fprintf(stderr, "Incomplete guest command result. Use --linux to inspect the guest console.\n");
+	return 125;
+}
+
+static int boot_linux(FILE *image, uint32_t flags, int command)
 {
 	struct BaldurLinuxRequest *p = calloc(1, sizeof(*p) + BALDUR_LINUX_IMAGE);
 	if (!p) { fclose(image); perror("allocate request"); return 2; }
@@ -88,6 +136,11 @@ static int boot_linux(FILE *image, uint32_t flags)
 		return 2;
 	}
 	p->inputBytes = read_all(stdin, p->input, sizeof(p->input));
+	if (command && (!p->inputBytes || memchr(p->input, 0, p->inputBytes))) {
+		fprintf(stderr, "Expected a nonempty Linux shell command without NUL bytes\n");
+		free(p);
+		return 2;
+	}
 	static struct BaldurVmReply reply;
 	size_t length = sizeof(reply);
 	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -103,6 +156,7 @@ static int boot_linux(FILE *image, uint32_t flags)
 	    reply.currentEL != 4 || !reply.hz) return 1;
 	fprintf(stderr, "guest_el=1 linux=1 exit_type=%u console=%u hz=%u host_us=%llu\n",
 	        reply.detail, reply.outputBytes, reply.hz, (unsigned long long)(elapsed / 1000U));
+	if (command) return command_result(&reply);
 	if (fwrite(reply.output, 1, reply.outputBytes, stdout) != reply.outputBytes ||
 	    fflush(stdout)) return 1;
 	return reply.detail == 1 ? 0 : 3;
@@ -114,7 +168,8 @@ int main(int argc, char **argv)
 	int arg = 1, linux_boot = 0;
 	for (; arg < argc; ++arg) {
 		if (!strcmp(argv[arg], "--paged")) flags |= BALDUR_VM_PAGED;
-		else if (!strcmp(argv[arg], "--linux")) linux_boot = 1;
+		else if (!strcmp(argv[arg], "--linux") && !linux_boot) linux_boot = 1;
+		else if (!strcmp(argv[arg], "--linux-cmd") && !linux_boot) linux_boot = 2;
 		else if (!strcmp(argv[arg], "--rtos")) flags |= BALDUR_VM_RTOS;
 		else if (!strcmp(argv[arg], "--poll")) flags |= BALDUR_VM_POLL;
 		else if (!strcmp(argv[arg], "--no-floor")) flags |= BALDUR_VM_NO_FLOOR;
@@ -122,7 +177,7 @@ int main(int argc, char **argv)
 	}
 	if (arg + 1 != argc || (linux_boot && (flags & (BALDUR_VM_RTOS | BALDUR_VM_PAGED))) ||
 	    ((flags & BALDUR_VM_RTOS) && (flags & BALDUR_VM_PAGED))) {
-		fprintf(stderr, "Usage: %s [--paged|--rtos|--linux] [--poll] [--no-floor] guest.bin|guest.elf|Image <input >output\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--paged|--rtos|--linux|--linux-cmd] [--poll] [--no-floor] guest.bin|guest.elf|Image <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;
@@ -130,7 +185,7 @@ int main(int argc, char **argv)
 	const char *path = argv[arg];
 	FILE *image = fopen(path, "rb");
 	if (!image) { perror(path); return 2; }
-	if (linux_boot) return boot_linux(image, flags);
+	if (linux_boot) return boot_linux(image, flags, linux_boot == 2);
 	request.version = BALDUR_VM_ABI;
 	request.flags = flags;
 	const int valid = read_image(image, &request);

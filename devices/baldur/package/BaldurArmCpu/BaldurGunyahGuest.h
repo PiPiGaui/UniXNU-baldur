@@ -14,9 +14,10 @@ static constexpr size_t kBaldurGuestDtb = 0x100000;
 static constexpr uint32_t kBaldurGuestBase = 0x80000000U;
 static constexpr size_t kBaldurGuestDtBytes = 0x10000;
 
-/* Twelve host extents share one 24 MiB contiguous IPA range. */
-static constexpr uint32_t kLinuxPieces = 12;
-static constexpr uint32_t kLinuxRam = kLinuxPieces * kBaldurGuestBytes;
+/* One contiguous guest IPA range backed by smaller host allocations. */
+static constexpr uint32_t kLinuxPiece = 512U << 10;
+static constexpr uint32_t kLinuxRam = 24U << 20;
+static constexpr uint32_t kLinuxPieces = kLinuxRam / kLinuxPiece;
 static constexpr uint32_t kLinuxEntry = 2U << 20;
 static constexpr uint32_t kLinuxConsole = 0x20000, kLinuxConsoleBytes = 0x10000;
 

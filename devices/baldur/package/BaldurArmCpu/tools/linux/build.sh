@@ -6,8 +6,14 @@ src=$(realpath "${1:?Linux source tree}")
 out=$(realpath -m "${2:?output directory}")
 dir=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
+init=init.c
+if [[ -n ${BUSYBOX:-} ]]; then
+    BUSYBOX=$(realpath "$BUSYBOX")
+    test -x "$BUSYBOX"
+    init=command.c
+fi
 cd "$out"
-"${CROSS_COMPILE:-}gcc" -Os -Wall -Wextra -Werror -static -s "$dir/init.c" -o guest-init
+"${CROSS_COMPILE:-}gcc" -Os -Wall -Wextra -Werror -static -s "$dir/$init" -o guest-init
 cat > initramfs.list <<EOF
 dir /dev 0755 0 0
 dir /sys 0755 0 0
@@ -15,6 +21,20 @@ nod /dev/console 0600 0 0 c 5 1
 nod /dev/kmsg 0600 0 0 c 1 11
 file /init $out/guest-init 0755 0 0
 EOF
+if [[ $init == command.c ]]; then
+    cat >> initramfs.list <<EOF
+dir /proc 0555 0 0
+dir /tmp 1777 0 0
+dir /bin 0755 0 0
+nod /dev/null 0666 0 0 c 1 3
+nod /dev/zero 0666 0 0 c 1 5
+file /bin/busybox $BUSYBOX 0755 0 0
+EOF
+    for applet in sh awk cat cut date echo expr false grep head id ls mkdir od ps \
+                  seq sed sha256sum sleep sort tail tr true uname uniq uptime wc xargs; do
+        echo "slink /bin/$applet busybox 0777 0 0" >> initramfs.list
+    done
+fi
 build() { make -s -C "$src" O="$out" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-}" "$@"; }
 build tinyconfig
 "$src/scripts/config" --file .config \

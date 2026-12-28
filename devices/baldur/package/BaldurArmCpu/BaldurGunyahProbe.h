@@ -12,14 +12,31 @@ struct BaldurGuestRam {
 	uint8_t *data;
 	uint64_t pa;
 };
+/* The pool holds at most one whole, already reclaimed guest. The RM
+ * lock serializes this with execution and explicit release. No VMID,
+ * parcel, CPU state or content is reused when starting another guest. */
+struct BaldurLinuxPool {
+	bool enabled, full;
+	BaldurGuestRam slots[kLinuxPieces];
+
+	void set(bool on, void (*drop)(BaldurGuestRam *))
+	{
+		enabled = on;
+		if (enabled || !full) return;
+		for (auto &r : slots) { drop(&r); r = {}; }
+		full = false;
+	}
+};
+
 struct BaldurRmOps {
-	int (*transfer)(bool, uint64_t, void *, size_t, size_t *);
+	int (*transfer)(bool, uint64_t, void *, size_t, size_t *, bool);
 	int (*run)(uint64_t, uint32_t *);
 	int (*allocate)(BaldurGuestRam *, size_t);
 	void (*free)(BaldurGuestRam *);
 	void (*sync)(const void *, size_t);
 	void (*pause)(bool receive);
 	uint64_t (*nowUs)();
+	BaldurLinuxPool *pool;
 };
 
 /* One transaction at a time under gBaldurRmLock. Keep ownership and the
@@ -49,7 +66,8 @@ struct BaldurRmProbe {
 	int runRc, tx, rx;
 	uint32_t error, size, other, polls, notifications;
 	BaldurRmHeader pending;
-	uint32_t used, more, fragments;
+	uint32_t used, more, fragments, sent;
+	bool reused;
 	uint32_t phaseUs[Release + 1], prepareUs;
 	/* Only GET_HYP_RESOURCES spans multiple queue messages. */
 	uint8_t payload[4096];
@@ -81,7 +99,7 @@ struct BaldurRmProbe {
 			if (!pending.msg && (phase == WaitReset ? resetDone || resetFailed : exited))
 				return 0;
 			size_t n = 0;
-			rx = ops.transfer(false, rm.rx, bytes, sizeof(bytes), &n);
+			rx = ops.transfer(false, rm.rx, bytes, sizeof(bytes), &n, false);
 			++polls;
 			if (rx == 60) { ops.pause(true); continue; } // MSGQUEUE_EMPTY
 			if (rx || n > sizeof(bytes)) return EIO;
@@ -128,17 +146,27 @@ struct BaldurRmProbe {
 	         const void *data, size_t len)
 	{
 		if (pending.msg && pending.msg != msg) return EBUSY;
+		constexpr size_t content = 240 - sizeof(BaldurRmHeader);
+		const size_t continued = len ? (len - 1) / content : 0;
+		if (continued >= rm.tx_depth || continued > 62 ||
+		    (continued ? rm.tx_size != 240 : len + 8 > rm.tx_size)) return EINVAL;
 		if (!pending.msg) {
+			sent = used = more = error = size = 0;
+			++seq;
+		}
+		// RM RPC v1 uses the same sequence and continuation count on
+		// every packet. Resume at the first unsent byte after backpressure.
+		while (!pending.msg || sent < len) {
 			alignas(16) uint8_t request[240];
-			if (len > sizeof(request) - 8 || 8 + len > rm.tx_size) return EINVAL;
-			BaldurRmHeader h = {0x21, 1, ++seq, msg};
+			BaldurRmHeader h = {0x21, static_cast<uint8_t>((continued << 2) | (sent ? 0 : 1)), seq, msg};
+			const size_t n = len - sent > content ? content : len - sent;
 			memcpy(request, &h, 8);
-			if (len) memcpy(request + 8, data, len);
-			used = more = error = size = 0;
+			if (n) memcpy(request + 8, static_cast<const uint8_t *>(data) + sent, n);
 			size_t ignored = 0;
-			tx = ops.transfer(true, rm.tx, request, len + 8, &ignored);
+			tx = ops.transfer(true, rm.tx, request, n + 8, &ignored, sent + n == len);
 			if (tx) return EIO;
-			pending = h;
+			if (!pending.msg) pending = h;
+			sent += static_cast<uint32_t>(n);
 		}
 		return receive(ops, rm);
 	}
@@ -172,33 +200,75 @@ struct BaldurRmProbe {
 		return mode == 3 ? 0x4000 : (mode == 9 ? kLinuxRam : kBaldurGuestBytes);
 	}
 
-	// Keep all regions of this guest in one SHARE and one config handle.
-	// Linux starts exactly at the second region. The mailbox, console and
-	// DT stay in the first, as for a single contiguous guest address space.
+	BaldurGuestRam &piece(size_t i) { return i ? extra[i - 1] : ram; }
+
+	// All regions share a single parcel. The 796-byte payload fits
+	// into four queue packets, including the split 64-bit descriptors.
 	int shareRam(const BaldurRmOps &ops, const BaldurRmInfo &rm)
 	{
 		BaldurRmShare request;
 		if (!baldur_rm_share(&request, self, guest, ram.pa,
-		                     mode == 9 ? kBaldurGuestBytes : ramSize(), mode >= 4)) return EINVAL;
+		                     mode == 9 ? kLinuxPiece : ramSize(), mode >= 4)) return EINVAL;
 		if (mode != 9) return call(ops, rm, kBaldurRmShare, &request, kBaldurShareBytes);
 		constexpr size_t end = offsetof(BaldurRmShare, attributes);
 		constexpr size_t len = kBaldurShareBytes + 16 * (kLinuxPieces - 1);
-		static_assert(len + 8 <= 240 && kLinuxEntry == kBaldurGuestBytes, "RM SHARE regions");
+		static_assert(len == 796, "RM SHARE regions");
 		uint8_t packet[len] = {};
 		request.regionCount = kLinuxPieces;
 		memcpy(packet, &request, end);
 		for (size_t i = 0; i < kLinuxPieces - 1; ++i) {
-			const uint64_t range[2] = {extra[i].pa, kBaldurGuestBytes};
+			const uint64_t range[2] = {extra[i].pa, kLinuxPiece};
 			if (!range[0] || (range[0] & 0x3fff) || range[0] > UINT64_MAX - range[1]) return EINVAL;
 			memcpy(packet + end + i * sizeof(range), range, sizeof(range));
 		}
 		return call(ops, rm, kBaldurRmShare, packet, sizeof(packet));
 	}
 
+	int prepareLinux(const BaldurRmOps &ops)
+	{
+		static_assert(kLinuxRam % kLinuxPiece == 0 && kLinuxEntry % kLinuxPiece == 0 &&
+		              kLinuxConsole + kLinuxConsoleBytes <= kLinuxPiece &&
+		              kBaldurGuestDtb % kLinuxPiece == 0 && kBaldurGuestDtBytes <= kLinuxPiece,
+		              "Linux guest regions");
+		BaldurLinuxPool &pool = *ops.pool;
+		reused = pool.full;
+		if (reused) {
+			for (size_t i = 0; i < kLinuxPieces; ++i) {
+				piece(i) = pool.slots[i];
+				pool.slots[i] = {};
+			}
+			pool.full = false;
+		}
+		input = 0x59470000U | seq;
+		size_t copied = 0;
+		for (size_t i = 0; i < kLinuxPieces; ++i) {
+			auto &r = piece(i);
+			if (!reused) {
+				const int err = ops.allocate(&r, kLinuxPiece);
+				if (err) return err;
+			}
+			const size_t offset = i * kLinuxPiece;
+			const size_t left = offset < kLinuxEntry ? 0 : app->in.imageBytes - copied;
+			const size_t n = left > kLinuxPiece ? kLinuxPiece : left;
+			if (n) memcpy(r.data, app->linuxImage + copied, n);
+			memset(r.data + n, 0, kLinuxPiece - n);
+			copied += n;
+			if (!i) {
+				memcpy(r.data, kLinuxBoot, sizeof(kLinuxBoot));
+				memcpy(r.data + kBaldurGuestMailbox, &input, sizeof(input));
+			}
+			if (offset == kBaldurGuestDtb &&
+			    !baldur_guest_fdt(r.data, kBaldurGuestDtBytes, &app->in)) return EIO;
+			ops.sync(r.data, kLinuxPiece);
+		}
+		return copied == app->in.imageBytes ? 0 : EINVAL;
+	}
+
 	int prepare(const BaldurRmOps &ops)
 	{
-		const size_t bytes = mode == 9 ? kBaldurGuestBytes : ramSize();
 		if (ram.owner) return 0;
+		if (mode == 9) return prepareLinux(ops);
+		const size_t bytes = ramSize();
 		int err = ops.allocate(&ram, bytes);
 		if (err) return err;
 		memset(ram.data, 0, bytes);
@@ -206,23 +276,8 @@ struct BaldurRmProbe {
 		if (mode == 3) {
 			memcpy(ram.data, &input, sizeof(input));
 		} else {
-			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes,
-			                      mode == 9 ? &app->in : nullptr)) return EIO;
-			if (mode == 9) {
-				memcpy(ram.data, kLinuxBoot, sizeof(kLinuxBoot));
-				size_t copied = 0;
-				for (auto &r : extra) {
-					err = ops.allocate(&r, kBaldurGuestBytes);
-					if (err) return err;
-					const size_t left = app->in.imageBytes - copied;
-					const size_t n = left > kBaldurGuestBytes ? kBaldurGuestBytes : left;
-					if (n) memcpy(r.data, app->linuxImage + copied, n);
-					memset(r.data + n, 0, kBaldurGuestBytes - n);
-					ops.sync(r.data, kBaldurGuestBytes);
-					copied += n;
-				}
-				if (copied != app->in.imageBytes) return EINVAL;
-			} else if (mode == 8) baldur_vm_prepare(ram.data, app->in);
+			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
+			if (mode == 8) baldur_vm_prepare(ram.data, app->in);
 			else if (mode >= 6) baldur_guest_task(ram.data, input, mode == 7);
 			else memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
 			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
@@ -407,7 +462,7 @@ struct BaldurRmProbe {
 		if (requested < 1 || requested > 9 || !buf || !cap ||
 		    (requested >= 8) != (job != nullptr)) return EINVAL;
 		if (requested == 8 && !baldur_vm_valid(job->in)) return EINVAL;
-		if (requested == 9 && !baldur_linux_valid(*job)) return EINVAL;
+		if (requested == 9 && (!ops.pool || !baldur_linux_valid(*job))) return EINVAL;
 		if (phase != Idle && (requested != mode || app != job)) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
@@ -444,12 +499,15 @@ struct BaldurRmProbe {
 		if (phase == Idle) {
 			if (ram.owner) {
 				const uint64_t start = ops.nowUs();
-				for (auto &r : extra) {
-					if (r.owner) ops.free(&r);
+				const bool save = mode == 9 && ops.pool->enabled && !firstError &&
+				                  verified && reclaimed && released;
+				for (size_t i = 0; i < (mode == 9 ? kLinuxPieces : 1U); ++i) {
+					auto &r = piece(i);
+					if (save) ops.pool->slots[i] = r;
+					else if (r.owner) ops.free(&r);
 					r = {};
 				}
-				ops.free(&ram);
-				ram = {};
+				if (save) ops.pool->full = true;
 				phaseUs[Release] += static_cast<uint32_t>(ops.nowUs() - start);
 			}
 			rc = firstError;
@@ -484,9 +542,10 @@ struct BaldurRmProbe {
 			         (app->in.flags & BALDUR_VM_RTOS) ? " rtos=1" : "");
 		if (mode == 9 && written > 0 && static_cast<size_t>(written) < cap)
 			snprintf(buf + written, cap - written,
-			         " linux=1 regions=%u hz=%u image_bytes=%u input_bytes=%u output_bytes=%u console_bytes=%u boot_x0=%x sctlr=%x",
+			         " linux=1 regions=%u hz=%u image_bytes=%u input_bytes=%u output_bytes=%u console_bytes=%u boot_x0=%x sctlr=%x reused=%u pool_bytes=%u",
 			         kLinuxPieces, app->out.hz, app->in.imageBytes, app->in.inputBytes, app->out.outputBytes,
-			         app->consoleBytes, app->bootArg, app->sctlr);
+			         app->consoleBytes, app->bootArg, app->sctlr, reused ? 1U : 0U,
+			         ops.pool->full ? kLinuxRam : 0U);
 		if (phase == Idle) app = nullptr;
 		return rc;
 	}
