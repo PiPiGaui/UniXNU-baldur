@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) 新增 hw.baldur_rm_probe 模式 3 至 5。通过共享、初始化和内置来宾执行检查。原厂引导链、系统框架和默认 GPU 持电策略均不变。",
   "R175y (records/2026-12-27-r175y.md) Explicit hw.baldur_cam_probe=6 maps two idle buffers. Mode 7 also checks GC08A8 internal colour bars. No stream on boot and no frame export.",
   "R175x (records/2026-12-27-r175x.md) hw.baldur_rm_probe=1 asks for the current VMID. Mode 2 also allocates and returns one dynamic ID. Both require an explicit request. No device tree, boot firmware or GPU policy change.",
   "R175w (records/2026-12-27-r175w.md) No boot firmware or device-tree changes. hw.baldur_hypervisor is a read-only operation. Camera modes 4 and 5 are explicit one-shot requests. No sensor streaming or DMA on boot.",
@@ -149,6 +150,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) XNU 在 EL1 使用 Gunyah 创建普通来宾。单 vCPU 读取 CurrentEL=4 并按本轮输入运算，主机独立核对 14/14，含 SS3 后 3 次。未验证嵌套 EL2 或通用来宾系统。",
   "R175x (records/2026-12-27-r175x.md) An EL1 client can use the local Gunyah RM queues. Current VMID is 3, and the 14 dynamic allocations returned 128. No guest instructions or Hypervisor.framework operations were executed by this probe.",
   "R175w (records/2026-12-27-r175w.md) CurrentEL reads EL1 with PFR_EL2=1. SMCCC vendor ID via SMC matches Gunyah. HVC IDENTIFY reports v1, variant 0x51, API info 0x5100000000008001. No claim of EL2 ownership or host VM support.",
   "R175s (records/2026-12-27-r175s.md) SS3 0x0200c354 retains context with a 500 ms wake poll and a finite deadline. On the final kernel 56/56 calls returned inline without errors or short returns. All eight cores resumed on each of four timed wakes.",
@@ -207,6 +209,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) Gunyah RM 共享并回收 16 KiB 页与 2 MiB 来宾内存，执行后 held=0、pinned=0、pending=0。未收到回收确认时继续保留分配。",
   "R175y (records/2026-12-27-r175y.md) Camera SID 0x1c00 used Apps-SMMU bank 73, slot 113. Each of two frames used 2440 4 KiB PTEs with 120 unmapped pages before the next slot. A 6400 B trailing fill stayed intact on both. No retained mappings, GFSR=0.",
   "R175x (records/2026-12-27-r175x.md) Only the current VM information area and two queue endpoints are used. VMID release passed 14/14 cycles. No guest RAM was lent or shared.",
   "R175w (records/2026-12-27-r175w.md) Mapped the 4096-byte Gunyah info area read-only for the current VM. RM descriptor owner 3 id 0 is present. No firmware FDT handoff was needed to obtain queue geometry.",
@@ -704,6 +707,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) 接电 12 秒 SS3，24 次正常返回，8 核、SSH、内屏 165 Hz、Metal、前摄彩条与单 vCPU 来宾均恢复。",
   "R175y (records/2026-12-27-r175y.md) Six screen-off RAW10 trials took 0.39 to 0.45 s per entire probe. All eight screen-on probes took 0.23 s each, including one after SS3. Timed SS3 credited 12.007163 s with 24 normal returns and 165 Hz recovery.",
   "R175x (records/2026-12-27-r175x.md) SS3 0x0200c354 credited 12.007150 s, with 24 normal returns. All eight CPUs, 165 Hz display, Metal readback, camera receiver reset and three further RM allocation cycles passed.",
   "R175w (records/2026-12-27-r175w.md) The receiver probe saves PLL0 and the six clock roots and tracks ownership of the twelve gate enables. PON tests now exercise the VM information area descriptor parser. The 12 s SS3 test credited 12.007158 s with 24 normal returns. All eight CPUs, RM discovery, camera reset and the 165 Hz panel recovered.",
@@ -893,6 +897,7 @@ procedure = [
   "Verify boot-time kern.vt_paravirt=2 and sysctl hw.baldur_video_status / IOResources.BaldurVideoStatus, run video-probe across H.264/HEVC-8/HEVC-10 streams, and confirm concurrent hw.baldur_video_probe=2 returns EBUSY while active and READY+DEC_EXACT while idle.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) 4K AV1 在 PSC 后复用 96288768 B 规格一致的工作缓冲。8 位、10 位均通过 360 和 1800 帧强制硬解，1080p 对照各 60 帧，合计 4440/4440，零丢帧和错误。",
   "R175u (records/2026-12-27-r175u.md) Iris hardware decode passed 9 x 60 frames of 1080p AV1, VP9, HEVC and AVC, followed by 60 more 10-bit AV1 frames after sleep. No drops or errors. No AV1 quirks or video driver changes.",
   "R173 hardens BaldurIrisPhase0.cpp SMMU/MMIO accessors (rd32/wr32) to explicit non-writeback ARM64 inline asm ldr/str (W01 gate, zero writeback instructions in BaldurIrisPhase0.o) and extends shared BaldurUfsSuperExt4.c to read-only LUN 4 dsp_a/b ext4 partitions for CDSP shell loading, verified by check-baldur-r158.py ASan/UBSan and deployed live on TB323FU R173k. See records/2026-12-27-r173.md.",
   "R167 implements VideoToolbox dcap/,dca v6 capability RPC (BaldurVtCaps.h, VtHost.cpp, BaldurIrisPhase0.cpp) and exact Kaanapali VPU 4.0 VP9/AV1 buffer geometry, message-scoped 2-pass HFI frame_info() (PICTURE_NOSHOW=0x40, DATA_CORRUPT, PSC props-before-cmd), AV1 OBU classifier, and VP9 B.2.1 superframe scanner across BaldurIrisHfiGen2.{h,c}, BaldurIrisBufVpu4x.{h,c}, BaldurIrisSession.{h,c}, and BaldurIrisMedia.cpp. Live TB323FU verified dcap12(ok12:f0:h6:v0:a6) returning VTSupportedProfiles=(1,2) L153 for HEVC and Profile 0 L13 (110, 08/10) for AV1, flipping AVURLAsset isPlayableExtendedMIMEType for all hvc1.* 0->1 (and vp09 8/10-bit = 1 after supplemental registration, av01 8/10-bit = 1); video-probe-r167 --require-hardware passed 300/300 frames with 0 errors and gfsr=0x0 across H.264 1080p, HEVC 8/10-bit 1080p, VP9 Profile 0 8-bit 1080p (60/60, 0.191 s = 314 FPS), and VP9 Profile 2 10-bit P010 1080p (60/60). AV1 8/10-bit hit HFI 0x4000003 (UNSUPPORTED_SETTING on port=1) during open/start and is queued for R168 fix. See records/2026-12-26-r167.md.",
@@ -987,6 +992,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) 内屏实机通过 12 组主机测试、R173 CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、旧镜像双备份、新镜像双读回与重启 UUID 对照。",
   "R175y (records/2026-12-27-r175y.md) Boot SHA-256 1bcc2584d771366de50a5d23bf7c26e01fd23cd45dd6284bd19b19ece585f4cb, kernel UUID 6D87C818-F5CB-30F2-AEBD-A96FEC53AE47. W01, W04, VM16K and 2368 B AVB2 with three properties passed. The boot header matched and 251561 B remained. Two 96 MiB backups and two readbacks passed.",
   "R175x (records/2026-12-27-r175x.md) Boot SHA-256 762195025e95d81787b02914e259edf6e1a4b8fda90db4696cd8630b61add137, kernel UUID 38BA5263-C717-366D-B042-3B4BD3CDFC91. Six W01 objects, W04, VM16K, three AVB2 properties and 2368 B VBMeta passed. Unchanged header and 251296 B free. Two 96 MiB backups and two verified readbacks.",
   "R175w (records/2026-12-27-r175w.md) Boot SHA-256 79d79991e159d4a5859d5f65c1254b25ab3f3c1eeafa4f9e7875c80944dade2b, kernel UUID 7D8E52A7-B8BD-3713-9375-CFC15E0D5030. Six W01 object checks and W04 passed with VM16K and 2368 B three-property AVB2 metadata. Identical boot header, 255414 B remaining, two independent 96 MiB readbacks passed.",
@@ -1056,6 +1062,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R175z1 (records/2026-12-27-r175z1.md) 重启心跳校验失败时记录三副本差异、序号与保存的校验值。前一轮曾损坏，本轮通过原有多数表决恢复 seq=115。",
   "R175y (records/2026-12-27-r175y.md) The existing R159 suite checks the two RAW10 page tables including holes and duplicate mapping rejection. The camera status includes buffer completion, fault, guard and test pattern samples. A previous warm-reset heartbeat again failed checksum validation.",
   "R175x (records/2026-12-27-r175x.md) RM transactions match a sequence and message ID and retain pending requests across timeouts. Final seq=43, held=0, pending=0. Host tests covered late replies, retries and allocation rejection. The previous warm-reset heartbeat had an invalid checksum and is inconclusive.",
   "R175w (records/2026-12-27-r175w.md) The new query found TX/RX IRQs 992/993 and two 8 x 240 byte RM queues without a /hypervisor device tree node. No capability identifiers are exported. No guest was created.",

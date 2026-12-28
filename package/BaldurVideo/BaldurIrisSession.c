@@ -32,6 +32,23 @@ bool baldur_iris_list(const struct baldur_iris_dec_buf_plan *p,
 	return true;
 }
 
+uint32_t baldur_iris_keep_mask(const struct baldur_iris_int_list *active,
+                              const struct baldur_iris_int_list *next,
+                              uint32_t old_comv, uint32_t new_comv, bool reuse_work)
+{
+	uint32_t mask = 0;
+	if (!active || !next || active->count > BALDUR_IRIS_INT_BUF_CNT ||
+	    next->count > BALDUR_IRIS_INT_BUF_CNT) return 0;
+	for (uint32_t i = 0; i < active->count && i < next->count; ++i) {
+		const struct baldur_iris_int_desc *a = &active->d[i], *b = &next->d[i];
+		if (a->type != b->type || a->port != b->port || !b->bytes || a->bytes < b->bytes) continue;
+		if (a->type != BALDUR_HFI_BUF_PERSIST && (!reuse_work || a->bytes != b->bytes)) continue;
+		if (a->type == BALDUR_HFI_BUF_COMV && old_comv != new_comv) continue;
+		mask |= 1U << i;
+	}
+	return mask;
+}
+
 bool baldur_av1_scan_obus(const uint8_t *p,
                           uint32_t n,
                           bool known,
