@@ -809,6 +809,18 @@ static void cci_write(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
 static void check_raw_mapping(void) {
     static uint64_t pt[BALDUR_RAW_TABLE_BYTES / 8];
     assert(BALDUR_RAW_BYTES == 0x986700 && BALDUR_RAW_ALLOC == 0x988000);
+    uint8_t stamp[5] = {0xa5,0xa5,0xa5,0xa5,0xa5};
+    assert(!baldur_raw_row_fresh(stamp));
+    stamp[4] = 0;
+    assert(baldur_raw_row_fresh(stamp));
+    uint8_t pair[4] = {16, 16, 235, 240};
+    assert(baldur_raw_yuy_range(pair));
+    pair[2] = 236;
+    assert(!baldur_raw_yuy_range(pair));
+    pair[2] = 16; pair[1] = 241;
+    assert(!baldur_raw_yuy_range(pair));
+    assert(BALDUR_RAW_BURST >= 2 && !(BALDUR_RAW_BURST & 1));
+    assert(((2447U * BALDUR_RAW_STRIDE) & ~255U) + 512U <= BALDUR_RAW_BYTES);
     assert(!baldur_raw_pt_init(pt, 4095));
     assert(baldur_raw_pt_init(pt, 0x100000000ULL));
     assert(pt[0] == 0x100001003ULL && pt[1] == 0);
