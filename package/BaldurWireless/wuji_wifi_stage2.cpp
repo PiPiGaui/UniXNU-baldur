@@ -978,25 +978,38 @@ void stage2Worker(void *, wait_result_t) {
 		uint32_t lastLoggedBss   = 0U;
 		bool     lastAsleep      = false;
 		bool     sleepPsApplied  = false;
+		unsigned psAttempts      = 0U;
+		uint64_t nextPsMs        = 0ULL;
 
 		while (!__atomic_load_n(&gS2.stopReq, __ATOMIC_ACQUIRE)) {
 			uint64_t loopMs = nowMs();
 			const bool screenAsleep = (&baldur_screen_state != nullptr) &&
 			    ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U);
-			if (screenAsleep != lastAsleep && nw_wifi_stats.stage >= 4U) {
-				lastAsleep = screenAsleep;
-				if (wifiSleepPs != 0U && wifiPsBoot == 0U) {
-					if (screenAsleep) {
-						const int prc = nw_wifi_set_ps(1, 100);
-						sleepPsApplied = (prc == 0);
-						wuji_wifi_stage2_logf(6, "wuji: wifi: screen-off 802.11 PS ON (100ms) -> %d", prc);
-					} else if (sleepPsApplied) {
-						const int prc = nw_wifi_set_ps(0, -1);
-						sleepPsApplied = false;
-						wuji_wifi_stage2_logf(6, "wuji: wifi: screen-on 802.11 PS OFF -> %d", prc);
+			if (nw_wifi_stats.stage >= 4U) {
+				const bool edge = screenAsleep != lastAsleep;
+				if (edge) {
+					lastAsleep = screenAsleep;
+					psAttempts = 0U;
+					nextPsMs = 0ULL;
+				}
+				// Run on the existing worker. An edge supersedes any pending retry.
+				bool restored = false;
+				if (wifiSleepPs && !wifiPsBoot && screenAsleep != sleepPsApplied &&
+				    psAttempts < 3U && loopMs >= nextPsMs) {
+					const int prc = nw_wifi_set_ps(screenAsleep ? 1 : 0, screenAsleep ? 100 : -1);
+					++psAttempts;
+					wuji_wifi_stage2_logf(prc ? 4 : 6, "wuji: wifi: screen-%s 802.11 PS %s attempt=%u -> %d",
+					                      screenAsleep ? "off" : "on", screenAsleep ? "ON" : "OFF", psAttempts, prc);
+					if (!prc) {
+						sleepPsApplied = screenAsleep;
+						restored = !screenAsleep;
+					} else if (nw_wifi_ps_retryable(prc)) {
+						nextPsMs = loopMs + (psAttempts == 1U ? 250ULL : 1000ULL);
+					} else {
+						psAttempts = 3U;
 					}
 				}
-				if (!screenAsleep && gS2.netStarted) {
+				if (!screenAsleep && (edge || restored) && gS2.netStarted) {
 					wuji_wifi_net_kick_keepalive();
 				}
 			}
