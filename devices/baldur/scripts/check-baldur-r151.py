@@ -228,6 +228,14 @@ int main(void) {
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_SCREEN_OFF, busy_fps, out);
         assert(g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL &&
                out[0] <= (g.max_idx[0] * 50U) / 100U);
+        /* A stream has a finite floor while blanked, and releases it. */
+        g.cur_idx[0] = g.cur_idx[1] = 0U;
+        const uint32_t off = WUJI_THERM_VALID | WUJI_THERM_SCREEN_OFF | WUJI_THERM_ON_BATTERY;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7200, 0, 0, 500,
+                                 off | WUJI_CPU_CAMERA_CONVERT, busy_bg, out);
+        assert(out[0] == (g.max_idx[0] + 2) / 3 && out[1] == (g.max_idx[1] + 2) / 3);
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7300, 0, 0, 500, off, busy_bg, out);
+        assert(out[0] == 0U && out[1] == 0U);
         /* 5h. Legacy R160 profile flag reports mode=3 and matches R160 threshold */
         wuji_cpufreq_gov_init(&g, 3, doms, 2);
         g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
@@ -295,7 +303,8 @@ int main(void) {
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 10100, 1, 10, 1155, lpm_flags, busy_sat, out);
         assert(g.therm_tier == 2U && out[1] <= (g.max_idx[1] * 42U) / 100U);
         g.dom_temp_dc[0] = 1205; g.dom_temp_dc[1] = 1205;
-        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10150, 1, 10, 1205, lpm_flags, busy_sat, out);
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 10150, 1, 10, 1205,
+                                 lpm_flags | WUJI_CPU_CAMERA_CONVERT, busy_sat, out);
         assert(g.therm_tier == 3U && out[0] == 0U && out[1] == 0U);
     }
 
