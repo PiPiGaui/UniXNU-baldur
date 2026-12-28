@@ -475,6 +475,29 @@ baldur_a840_ifpc_pack_pwrup(
 	return 0;
 }
 
+/* Read the sampled SP and RB fields from a known-size CPU snapshot.
+ * Never use the device-provided length or an address as an MMIO target. */
+struct baldur_a840_profile {
+	uint32_t sp, sp2, rb_br, rb_bv;
+};
+
+static inline struct baldur_a840_profile
+baldur_a840_sample_profile(const uint32_t *w)
+{
+	struct baldur_a840_profile p = { 0, 0, 0, 0 };
+	for (unsigned i = 4; i < 4 + 2 * BALDUR_A840_IFPC_GLOBAL_COUNT; i += 2) {
+		if (w[i] == 0xae03u) p.sp = w[i + 1];
+		if (w[i] == 0xae09u) p.sp2 = w[i + 1];
+	}
+	const uint32_t *d = w + 4 + 2 * (BALDUR_A840_IFPC_REG_COUNT + BALDUR_A840_PWRUP_REG_COUNT);
+	for (unsigned i = 0; i < BALDUR_A840_DYN_TRIPLET_COUNT; ++i, d += 3) {
+		if (d[1] != 0x8e04u) continue;
+		if (d[0] == (1u << 12)) p.rb_br = d[2];
+		if (d[0] == (2u << 12)) p.rb_bv = d[2];
+	}
+	return p;
+}
+
 /* Compare a newly sampled image to the CP restore buffer. Never read
  * MMIO using addresses supplied by the buffer. Walk the fixed layout
  * even if a device-updated count or an aperture word is unexpected. */
