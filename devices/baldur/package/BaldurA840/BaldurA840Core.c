@@ -624,8 +624,11 @@ static struct gmu_buf gmu_bufs[] = {
 	{ "dummy", 0x60000000u, 0x4000u, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 0 },
 	{ "log", 0x60004000u, 0x4000u, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 0 },
 	{ "hfi", 0x60008000u, 0x4000u, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 0 },
+	{ "vrb", 0x6000c000u, 0x1000u, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 0 },
 	{ "debug", 0x60400000u, 0x7000u, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 0 },
 };
+#define GMU_VRB_BUF 4u
+_Static_assert(BALDUR_A840_VRB_WORDS * 4u == 0x1000u, "VRB page");
 #define GMU_NBUFS (sizeof(gmu_bufs) / sizeof(gmu_bufs[0]))
 
 static ArmSmmu4KMmio smmu_mmio;
@@ -818,6 +821,7 @@ gpu_level4a(void)
 #define GMU_GENERAL_8             0x1f9c8u
 #define GMU_GENERAL_9             0x1f9c9u
 #define GMU_GENERAL_10            0x1f9cau
+#define GMU_GENERAL_11            0x1f9cbu
 #define GMU_AO_HOST_INTR_STATUS   0x23b05u
 #define GMU_AHB_FENCE_RANGE_0     0x23b11u
 #define GBIF_CX_CONFIG            0x3c00u
@@ -981,6 +985,48 @@ gmu_hfi_init(void)
 	clean_dcache64((addr64_t)h->pa, (unsigned)h->bytes, TRUE);
 }
 
+/* GENERAL_11 points to a device-visible page, never to kernel VA.
+ * Only describe its length. GMU 0x50030021 caches the address in the
+ * second DTCM word, then publishes a boot flag in the page. */
+static bool gmu_vrb_sent;
+struct gmu_vrb_result {
+	uint32_t sent, mailbox, pointer, words, flag, ready;
+};
+
+static void
+gmu_vrb_init(void)
+{
+	const struct gmu_buf *b = &gmu_bufs[GMU_VRB_BUF];
+	uint32_t *page = (uint32_t *)b->va;
+	bzero(page, (size_t)b->bytes);
+	page[0] = BALDUR_A840_VRB_WORDS;
+	clean_dcache64((addr64_t)b->pa, (unsigned)b->bytes, TRUE);
+	__asm__ volatile("dsb sy" ::: "memory");
+	gmu_wr(GMU_GENERAL_11, (uint32_t)b->iova);
+	gmu_vrb_sent = true;
+}
+
+static struct gmu_vrb_result
+gmu_vrb_status(void)
+{
+	struct gmu_vrb_result r = {0};
+	if (!gmu_vrb_sent || gmu_rd(GMU_CORE_FW_VERSION) != BALDUR_A840_GMU_IDLE_FW) return r;
+	const struct gmu_buf *b = &gmu_bufs[GMU_VRB_BUF];
+	const volatile uint32_t *page = (const volatile uint32_t *)b->va;
+	const uint32_t addr = (uint32_t)b->iova;
+	const uint32_t mail = gmu_rd(GMU_GENERAL_11);
+	const uint32_t ptr = gmu_rd(GMU_CM3_DTCM_START + 1u);
+	flush_dcache64((addr64_t)b->pa, 128u, TRUE);
+	__asm__ volatile("dsb sy" ::: "memory");
+	r.sent = 1;
+	r.mailbox = mail == addr;
+	r.pointer = ptr == addr;
+	r.words = page[0];
+	r.flag = page[BALDUR_A840_VRB_READY];
+	r.ready = baldur_a840_vrb_ready(page, addr, mail, ptr);
+	return r;
+}
+
 static bool
 gpu_level5(void)
 {
@@ -1015,6 +1061,8 @@ gpu_level5(void)
 	rpmh_init = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
 	gmu_wr(GMU_CX_FALNEXT_INTF, 1);
 	gmu_wr(GMU_CX_FAL_INTF, 1);
+	uint32_t header[4] = {0};
+	if (fwlen >= sizeof(header)) memcpy(header, fw, sizeof(header));
 	bool loaded = gmu_fw_load(fw, fwlen);
 	kfree_data(fw, (vm_size_t)fwlen);
 	if (!loaded) {
@@ -1027,6 +1075,7 @@ gpu_level5(void)
 	gmu_wr(GMU_HFI_QTBL_INFO, 1);
 	gmu_wr(GMU_AHB_FENCE_RANGE_0, (1u << 31) | (0x32u << 18) | 0x8c0u);
 	gmu_wr(GMU_CM3_CFG, 0x4052);
+	if (gmu_boot_policy == 1 && baldur_a840_vrb_header(header)) gmu_vrb_init();
 	gmu_wr(GMU_GENERAL_10, GMU_CHIPID);
 	gmu_wr(GMU_GENERAL_8, ((uint32_t)gmu_bufs[2].iova & 0xfffff000u) |
 	    ((uint32_t)(gmu_bufs[2].bytes / 0x1000 - 1) & 0xffu));
@@ -1067,6 +1116,9 @@ gpu_level5(void)
 
 	gmu_wr(GMU_HFI_CTRL_INIT, 1);
 	r = gpu_poll(gpu_gmu, GMU_REG(GMU_HFI_CTRL_STATUS), 1, 1, 10000, &ok);
+	const struct gmu_vrb_result boot = gmu_vrb_status();
+	printf("[BALDUR-A840]: VRB ready=%u len=%u flag=%u sent=%u mail=%u ptr=%u\n",
+	    boot.ready, boot.words, boot.flag, boot.sent, boot.mailbox, boot.pointer);
 	rpmh_started = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
 	gbif_started = gpu_rd(gbif, halt);
 	printf("[BALDUR-A840]: GMU HFI ctrl status %08x %s\n", r, ok ? "READY" : "NOT READY");
@@ -7298,6 +7350,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 			sampled |= 1u << i;
 		}
 	}
+	const struct gmu_vrb_result vrb = gmu_vrb_status();
 	const uint32_t gmu_cfg = gpu_rd(gpu_cc, GPUCC_GMU_RCG + 4u);
 	const uint32_t hub_cfg = gpu_rd(gpu_cc, GPUCC_HUB_RCG + 4u);
 	const uint32_t pll_mode = gpu_rd(gpu_cc, GPUCC_PLL0);
@@ -7331,6 +7384,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "path=%u hyst=%x fence_shadow=%x need_fence=%u need_flush=%u save_list=%u range=%08x "
 	    "sub_gdsc=%08x sub_cfg=%08x misc_pwr=%08x gmu_pwr=%08x "
 	    "saved=%u complete=%u pipe_mask=%x slice_mask=%x endpoints=%x/%x final_reg=%x "
+	    "vrb=%u/%u/%u/%u/%u/%u "
 	    "init_policy=%u rpmh_boot=%x/%x/%x/%x gbif_boot=%x/%x/%x gbif_live=%x/%x "
 	    "rsc=%x busy=%x tcs_ready=%x invalid=%x "
 	    "cc_vote=%02x/%02x/%02x cc_off=%02x/%02x/%02x cx=%08x/%08x "
@@ -7350,6 +7404,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    path.sampled, path.hyst, path.fence, path.fence_next, path.flush_next, path.saved_list, path.range,
 	    sub_gdsc, sub_cfg, misc_pwr, gmu_pwr, path.entries, path.complete,
 	    path.pipes, path.slices, path.first, path.last, path.final_reg,
+	    vrb.sent, vrb.mailbox, vrb.pointer, vrb.words, vrb.flag, vrb.ready,
 	    gmu_boot_policy, rpmh_before, rpmh_init, rpmh_started, rpmh_gx,
 	    gbif_before, gbif_init, gbif_started, halt, halt_ack, rsc, busy, ready, invalid,
 	    gpu_clk_before.en & 0xffu, gpu_clk_after.en & 0xffu, live_clk.en & 0xffu,

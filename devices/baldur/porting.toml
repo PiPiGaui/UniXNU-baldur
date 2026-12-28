@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) GMU 初始化策略 1 与固件 0x50030021 启用共享寄存器页，开机仍用 200 MHz。",
   "R176y (records/2026-12-28-r176y.md) hw.baldur_gpu_ifpc 的 11、12、13 分别用于持续 475 MHz、恢复 200 MHz、测试 HFI 和 PERF。开机保留 200 MHz。",
   "R176x (records/2026-12-28-r176x.md) hw.baldur_gpu_ifpc 增加单次测频、PLL0 锁定和 475 MHz 切换三种操作，保留开机 200 MHz 配置。",
   "R176w1 (records/2026-12-28-r176w1.md) 开启 hw.baldur_vm_wake_irq，允许独立关闭唤醒中断。--poll 也停用管理队列中断。BusyBox 默认 HIGH_RES_TIMERS=1，普通 Linux.Image 默认配置不变。",
@@ -139,6 +140,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) Gen8 GENERAL_11、DTCM+4 及共享页第 18 项一致，HFI 两表确认与 TCS1 档位均匹配。",
   "R176y (records/2026-12-28-r176y.md) 重发已接受的 level=1 和 bw=0，核对应答原头。两档混合负载各 55 次取样，TCS1 与请求一致。",
   "R176x (records/2026-12-28-r176x.md) 核对原厂 canoep 设备树和 gpucc-canoe、debugcc-canoe、clk-qcom 时钟路径。原厂最低 GMU 档使用 PLL0 even 与 0x201，HUB 150 MHz。",
   "R176w1 (records/2026-12-28-r176w1.md) 按原厂 Gunyah 返回的资源索引与绝对中断号分配独占 SPI。已处理状态 8 的 x4 截止时间，实机主要出现状态 1，未见状态 8。",
@@ -190,6 +192,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) Linux 46 次全部回收，单核 16 次、双核 30 次。FreeRTOS 20 次和 EL0 任务 7 次均通过。",
   "R176y (records/2026-12-28-r176y.md) Linux 单核 16 次、双核 30 次。SS3 后双核 14 例。FreeRTOS 20 次和 EL0 任务 7 次均通过。",
   "R176x (records/2026-12-28-r176x.md) Linux 单核 8 次、双核 22 次，FreeRTOS 20 次和 EL0 任务 7 次。唤醒后双核 14 例正常退出。",
   "R176w1 (records/2026-12-28-r176w1.md) 从 RM 获取主次核代理中断 995 和 996。高精度内核下 63/64 对中断快于轮询。双核 24 次 125 微秒等待的完整请求中位数从 92323.5 降至 32763.5 微秒。物理 EL2 仍由 Gunyah 管理。",
@@ -274,6 +277,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 在 GMU 的 0x6000c000 映射独立 4 KiB 页，长度 1024 个字。Linux 内存池复用 45 次。",
   "R176y (records/2026-12-28-r176y.md) Linux 46 次退出回收，内存池复用 45 次。Metal 每轮比较 2064384 个字和 20611584 个像素。",
   "R176x (records/2026-12-28-r176x.md) 30 次 Linux 来宾均完成内存回收，Metal 每轮比较 2064384 个字和 20611584 个像素。",
   "R176w1 (records/2026-12-28-r176w1.md) 等待事件使用静态序列，次核退出后屏蔽中断再回收。86 次 Linux 回归复用 24 MiB 池，另有 20 次 FreeRTOS 和 7 次 EL0 任务，均无残留。",
@@ -385,6 +389,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 内屏 165 Hz 档实测 163.971 Hz，模式 3 记录 9/9，clean=2、post=8/8、bad=0、ur=0/0。",
   "R176y (records/2026-12-28-r176y.md) 内屏 165 Hz 档读数 163.862 Hz，模式 3 唤醒 clean=2、post=8/8、bad=0、ur=0/0。",
   "R176x (records/2026-12-28-r176x.md) SS3 后内屏 165 Hz 档读数 163.665 Hz，模式 3 唤醒 clean=2、post=8/8、bad=0、ur=0/0。",
   "R176w1 (records/2026-12-28-r176w1.md) 165 Hz 档实测 163.709 Hz，模式 3 唤醒 clean=2、post=8/8、bad=0、ur=0/0。未测光学闪烁。",
@@ -553,6 +558,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 两档和 SS3 前后 140 次读取均确认固件回写。27 轮 Metal 共享读写均通过。完整 GX 断电待验证。",
   "R176y (records/2026-12-28-r176y.md) 两档各 128 次 HFI 和 PERF。475 MHz 的组中位数分别快 13/16 和 15/16 对，Metal 耗时 P50 只快 7/16 对。总计 50 轮共享读写零差异。未验证完整 GX 断电。",
   "R176x (records/2026-12-28-r176x.md) GMU 首次实测 200007 → 475009 → 200004 kHz，32 次短时切换均恢复原配置。全程保留电源请求，未测完整 GX 断电。10 轮 Metal 共享读写零差异。",
   "R176w1 (records/2026-12-28-r176w1.md) 保持 GPU_SET，55 次 TCS1 读数与请求相符。四次 GX 停流握手通过，Metal 十轮共享读写零差异。",
@@ -839,6 +845,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 接电 SS3 12007 毫秒，24 次正常返回。保留 GPU_SET 测 PERF。未量到实际低功耗驻留。",
   "R176y (records/2026-12-28-r176y.md) 保持 GPU_SET 测 PERF。恢复 200 MHz 后接电 SS3 实睡 12007 毫秒，24 次正常返回。未测两档功耗。",
   "R176x (records/2026-12-28-r176x.md) 避开 CDSP 临时升档，APPS 对 CX、MX 的电源请求均为索引 6、档位 256，未改写。SS3 12007 毫秒，24 次返回，唤醒后 16 次计频切换正常。",
   "R176w1 (records/2026-12-28-r176w1.md) 接电 SS3 实睡 12007 毫秒，24 次正常返回。双核 Linux 在息屏和唤醒后各通过 14 例。",
@@ -1015,6 +1022,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) SS3 后前摄和后摄内部彩条各 64 帧，分别为 30.257 和 30.060 帧/秒。另一次前摄 64 帧为 30.271 帧/秒。",
   "R176y (records/2026-12-28-r176y.md) 唤醒后两路彩条各 64 帧，后摄 30.064、前摄 30.261 帧/秒。",
   "R176x (records/2026-12-28-r176x.md) SS3 唤醒后两路内部彩条各 64 帧，后摄 30.063 帧/秒、前摄 30.257 帧/秒。未测实景。",
   "R176w1 (records/2026-12-28-r176w1.md) SS3 后 S5KJNS 和 GC08A8 内部彩条各 64 帧，分别为 30.061 与 30.262 帧/秒。",
@@ -1081,6 +1089,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 两档混合负载各通过 360/360 帧 4K AV1 P010 离屏播放，分别 29.847 与 29.833 帧/秒。",
   "R176y (records/2026-12-28-r176y.md) 亮屏混合负载两档各 360/360 帧，4K AV1 P010 离屏分别 29.841 与 29.844 帧/秒。",
   "R176x (records/2026-12-28-r176x.md) 4K AV1 P010 离屏播放 360/360，29.841 帧/秒，最大间隔 96.504 毫秒。",
   "R176w1 (records/2026-12-28-r176w1.md) 4K AV1 P010 离屏 360/360，29.842 帧/秒，最大间隔 96.565 毫秒，与 Metal 和 Linux 共同运行 0.867374 秒。",
@@ -1186,6 +1195,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) 12 组与独立 CDSP、W01 六对象及 A840 497 读 263 写、W04、VM16K、三属性 AVB2 2368 字节、双备份与双回读通过。",
   "R176y (records/2026-12-28-r176y.md) 主机 12 组及 CDSP、W01 六对象和 A840 491 读 262 写、W04、VM16K、三属性 AVB2 2368 字节及 boot_b 双备份与双回读均通过。",
   "R176x (records/2026-12-28-r176x.md) 主机 12 组、单独 CDSP、W01 六对象与 A840 482 读 259 写、W04、VM16K、AVB2 三属性 2368 字节、boot_b 双备份和双读回均通过。",
   "R176w1 (records/2026-12-28-r176w1.md) R176w 和 R176w1 均通过 12 组主机测试、独立 CDSP、W01/W04、VM16K、三属性 AVB2 2368 字节及 boot_b 双备份与双回读。空目录重编高精度来宾与测试镜像一致。",
@@ -1280,6 +1290,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176z (records/2026-12-28-r176z.md) vrb 六项区分发布、寄存器、固件指针、长度、回写及联合验证。一次带宽条件变化中止配对，恢复后四对完整。",
   "R176y (records/2026-12-28-r176y.md) 使用 19.2 MHz CNTVCT 计时。HFI 中位数 62.474 至 49.115 微秒，PERF 64.375 至 13.490 微秒，含主机轮询。解锁后 15/32 次带宽读数已变为 1。",
   "R176x (records/2026-12-28-r176x.md) 新增两种门宽的硬件计频，恢复时比较选择器、分频、门控和 PLL0 配置。读数以 kHz 记录。163 次计频均恢复，1 组起始读数因日志滚动缺失。",
   "R176w1 (records/2026-12-28-r176w1.md) 按核输出边沿、唤醒、登记竞争和超时。纯轮询 14 例确认管理与两条代理中断均关闭。普通与高精度来宾共 512 次定时对照。",
