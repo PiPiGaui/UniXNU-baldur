@@ -4327,6 +4327,7 @@ enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u,
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
 static uint32_t gpu_follow_enabled;
+static uint32_t gpu_idle_filter = 1u;
 static uint32_t gpu_interactive_enabled = 1u;
 static bool gpu_touch_enabled;
 static uint64_t gpu_last_submit_abs;
@@ -4391,6 +4392,22 @@ gpu_interactive_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_interactive, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpu_interactive_control, "I", "This boot only: interactive GPU DCVS + UI DDR BW11 boost (0/1)");
+
+static int
+gpu_idle_filter_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int v = (int)__atomic_load_n(&gpu_idle_filter, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err || !changed) return err;
+	if ((unsigned)v > 1u) return EINVAL;
+	__atomic_store_n(&gpu_idle_filter, (uint32_t)v, __ATOMIC_RELEASE);
+	gpu_dcvs_wake(GPU_KICK_POWER);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_idle_filter, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_idle_filter_control, "I", "Skip sustained UI and DDR votes for isolated internal display frames (0/1)");
 
 static int
 gpu_drag_control SYSCTL_HANDLER_ARGS
@@ -6186,13 +6203,30 @@ static const uint8_t gpu_opp_bw_tuned[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 
  * update from continuous mouse/touch compositing. Use our own OPP table:
  * the initial WindowServer + rotation pair counts as one quiet update. */
 struct gpu_ui_window {
-	uint64_t last_submit, ui_until, wake_until, peak_until, display_until, panel_until;
+	uint64_t last_submit, last_display, ui_until, wake_until, peak_until, display_until, panel_until;
 	uint32_t streak;
 };
 
+/* A compositor refresh can submit once in WindowServer and once in the
+ * rotation service. Two display events within the normal UI interval
+ * are motion. Never filter direct input, apps, panel wake or queue stress. */
+static bool
+gpu_isolated_frame(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t depth,
+    uint64_t head_ns, bool heavy, bool app)
+{
+	bool motion = false;
+	if (kicks & GPU_KICK_DISPLAY) {
+		motion = ui->last_display && now - ui->last_display <= DCVS_UI_GAP_NS;
+		ui->last_display = now;
+	}
+	return !motion && !app && !heavy && depth <= 1u && head_ns < 5500ull * NSEC_PER_USEC &&
+	    !(kicks & (GPU_KICK_TOUCH | GPU_KICK_PANEL_WAKE | GPU_KICK_BACKLOG)) &&
+	    now >= ui->panel_until;
+}
+
 static uint32_t
 gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
-    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t ui_hz, uint32_t peak_hz)
+    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t ui_hz, uint32_t peak_hz, bool isolated)
 {
 	const bool battery = baldur_power_source_state && baldur_power_source_state() == 0;
 	if (submitted) {
@@ -6208,13 +6242,16 @@ gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t
 		const bool light_start = battery && !depth && !heavy &&
 		    now >= ui->ui_until && now >= ui->peak_until &&
 		    now - ui->last_submit < 2ull * DCVS_ACTIVE_MS * NSEC_PER_MSEC;
-		if (repeat && ui->streak >= (light_start ? 3u : 2u))
+		if (repeat && ui->streak >= ((light_start || isolated) ? 3u : 2u))
 			ui->ui_until = now + DCVS_UI_HOLD_NS;
 		ui->last_submit = now;
 		ui->wake_until = now + DCVS_WAKE_NS;
 	}
 	if (kicks & (GPU_KICK_TOUCH | GPU_KICK_DISPLAY)) {
-		ui->ui_until = now + DCVS_UI_HOLD_NS;
+		/* Keep the first frame warm, without extending a 160 ms boost
+		 * across slow, unrelated desktop updates. */
+		if (isolated) ui->wake_until = now + DCVS_WAKE_NS;
+		else ui->ui_until = now + DCVS_UI_HOLD_NS;
 		ui->display_until = now + DCVS_DISP_HOLD_NS;
 	}
 	/* A panel transition spans the first full compositor sampling window.
@@ -6244,7 +6281,7 @@ static uint32_t
 gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
     uint32_t depth, uint64_t head_ns, bool heavy, uint32_t peak_hz)
 {
-	return gpu_ui_floor_ex(ui, now, kicks, submitted, depth, head_ns, heavy, DCVS_UI_HZ, peak_hz);
+	return gpu_ui_floor_ex(ui, now, kicks, submitted, depth, head_ns, heavy, DCVS_UI_HZ, peak_hz, false);
 }
 
 #define UCHE_CLIENT_PF_A8XX 0x0e11u
@@ -6355,6 +6392,7 @@ struct baldur_dvfs_stats {
 	uint64_t cpu_limit_ns, gpu_limit_ns, clip_ns;
 	uint64_t samples, pending, backlog, head16, head48, failures;
 	uint64_t follow, follow_quiet, follow_empty;
+	uint64_t display_kicks, single_kicks, touch_kicks, app_batches, memlat_requests;
 	uint32_t issued, retired, depth, vote, demand, bw, cap, thermal_cap;
 	uint32_t cpu_tier, gpu_tier, source;
 	int32_t cpu_dc, gpu_dc;
@@ -6440,7 +6478,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	uint64_t under = 0;
 	const uint64_t panel = baldur_panel_swaps ? baldur_panel_swaps() : 0;
 	const uint64_t dp = baldur_dp_latches ? baldur_dp_latches(&under) : 0;
-	char text[1856];
+	char text[2048];
 	int used = snprintf(text, sizeof(text),
 	    "ready=1 stamp_us=%llu gpu_age_us=%llu elapsed_us=%llu busy_us=%llu samples=%llu pending=%llu backlog=%llu "
 	    "issued=%u retired=%u depth=%u head16=%llu head48=%llu "
@@ -6451,7 +6489,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    "cpu_tsens_us=%llu cpu_hot_dC=%d/%d cpu_hot_ch=%d/%d cpu_valid=%u/%u "
 	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
 	    "gpu_vote_mhz=%u bw_vote=%u bw_vote_kBps=%u extra_bw_us=%llu vote_errors=%llu "
-	    "follow=%llu/%llu/%llu "
+	    "follow=%llu/%llu/%llu ui_kicks=%llu/%llu/%llu app_batches=%llu ml_requests=%llu "
 	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu dsi_us=%llu dsi_frames=%u/%u dsi_epoch=%u gpu_vote_us=",
 	    s.stamp_ns / 1000ull, (now_ns - s.stamp_ns) / 1000ull, s.elapsed_ns / 1000ull, s.busy_ns / 1000ull,
 	    (unsigned long long)s.samples, (unsigned long long)s.pending, (unsigned long long)s.backlog,
@@ -6471,6 +6509,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    baldur_vote_mhz(s.demand), baldur_vote_mhz(s.thermal_cap), baldur_vote_mhz(s.cap), s.clip_ns / 1000ull,
 	    baldur_vote_mhz(s.vote), s.bw, gpu_ddr_kbps[s.bw], s.extra_bw_ns / 1000ull, (unsigned long long)s.failures,
 	    s.follow, s.follow_quiet, s.follow_empty,
+	    s.display_kicks, s.single_kicks, s.touch_kicks, s.app_batches, s.memlat_requests,
 	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under,
 	    dsi_ns / 1000ull, dsi_left, dsi_right, dsi_epoch);
 	for (uint32_t i = 0; i < NGPU; i++) {
@@ -7854,6 +7893,34 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		 * busy time must not be extrapolated into a full-speed frame. */
 		const uint64_t span = interactive ? MAX(ns, (uint64_t)NSEC_PER_MSEC) : ns;
 		const uint64_t need = busy_ns * gpu_opps[cur - 1].hz * 2 / span;
+		const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
+		const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
+		bool dp_active = false;
+		const bool legacy_ext = (&native_external_display_active &&
+		    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
+		if (bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) {
+			uint64_t dp_under = 0;
+			const uint64_t dp_now = baldur_dp_latches ? baldur_dp_latches(&dp_under) : 0;
+			if (dp_baseline && dp_now != last_dp_latches && (!panel_asleep || legacy_ext)) {
+				dp_active_until = since + 150ull * NSEC_PER_MSEC;
+			}
+			last_dp_latches = dp_now;
+			dp_baseline = true;
+			if (panel_asleep && !legacy_ext) {
+				dp_active_until = 0;
+			} else {
+				dp_active = legacy_ext || (dp_active_until != 0 && since < dp_active_until);
+			}
+		} else {
+			dp_baseline = false;
+			dp_active_until = 0;
+			dp_active = legacy_ext;
+		}
+		const uint32_t app = __atomic_load_n(&ml_app_fence, __ATOMIC_ACQUIRE);
+		const bool draw = app != ml_prev;
+		ml_prev = app;
+		const bool filter = interactive && !dp_active && !panel_asleep &&
+		    __atomic_load_n(&gpu_idle_filter, __ATOMIC_ACQUIRE);
 		uint32_t floor;
 		if (interactive) {
 			run_ns = busy_ns * 100 >= span * 45 ? run_ns + ns : 0;
@@ -7861,8 +7928,14 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			if (since - ns < ui.ui_until) ui_ns += ns;
 			if (cur_bw > gpu_opp_bw[cur - 1]) extra_bw_ns += ns;
 			const uint32_t ui_hz = (thermal.tier == 0u) ? DCVS_UI_COOL_HZ : DCVS_UI_HZ;
+			const bool isolated = filter && gpu_isolated_frame(&ui, since, kicks, depth, head_ns, heavy, draw);
+			if (!filter) ui.last_display = 0;
+			stats.display_kicks += !!(kicks & GPU_KICK_DISPLAY);
+			stats.single_kicks += isolated && (kicks & GPU_KICK_DISPLAY);
+			stats.touch_kicks += !!(kicks & GPU_KICK_TOUCH);
+			stats.app_batches += draw;
 			const uint32_t hz = gpu_ui_floor_ex(&ui, since, kicks, submitted, depth, head_ns, heavy,
-			    ui_hz, gpu_opps[top - 1].hz);
+			    ui_hz, gpu_opps[top - 1].hz, isolated);
 			floor = gpu_level_for(hz, top);
 			tick_ms = (hz > DCVS_AC_DISP_HZ) || active ? DCVS_ACTIVE_MS : DCVS_QUIET_MS;
 		} else {
@@ -7896,29 +7969,6 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		}
 		if (active) {
 			idle_since = t;
-		}
-		const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
-		const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
-		bool dp_active = false;
-		const bool legacy_ext = (&native_external_display_active &&
-		    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
-		if (bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) {
-			uint64_t dp_under = 0;
-			const uint64_t dp_now = baldur_dp_latches ? baldur_dp_latches(&dp_under) : 0;
-			if (dp_baseline && dp_now != last_dp_latches && (!panel_asleep || legacy_ext)) {
-				dp_active_until = since + 150ull * NSEC_PER_MSEC;
-			}
-			last_dp_latches = dp_now;
-			dp_baseline = true;
-			if (panel_asleep && !legacy_ext) {
-				dp_active_until = 0;
-			} else {
-				dp_active = legacy_ext || (dp_active_until != 0 && since < dp_active_until);
-			}
-		} else {
-			dp_baseline = false;
-			dp_active_until = 0;
-			dp_active = legacy_ext;
 		}
 		thermal.elapsed_ns += ns;
 		const uint32_t live_cpu = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0u;
@@ -8071,9 +8121,6 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			}
 		}
 		if (baldur_memlat_hint) {
-			const uint32_t app = __atomic_load_n(&ml_app_fence, __ATOMIC_ACQUIRE);
-			const bool draw = interactive && app != ml_prev && (since < ui.ui_until || depth > 1u);
-			ml_prev = app;
 			ml_ns += ns;
 			ml_busy += busy_ns;
 			const bool sample = ml_ns >= DCVS_ACTIVE_MS * (uint64_t)NSEC_PER_MSEC;
@@ -8084,8 +8131,13 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			    bw_cap == NBW - 1 && !vote_fused &&
 			    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE);
 			if (sample || !ok) ml_busy = ml_ns = 0;
-			if (!ok || ac || load || (interactive && depth > 1u)) baldur_memlat_hint(ok);
-			(void)draw;
+			/* Allow the shared 1.5 s floor to expire naturally on a quiet
+			 * desktop. Never cancel a still-valid ANE or CDSP request here. */
+			const bool boost = ac && (!filter || draw || since < ui.ui_until || since < ui.panel_until);
+			if (!ok || boost || load || (interactive && depth > 1u)) {
+				baldur_memlat_hint(ok);
+				stats.memlat_requests += ok;
+			}
 		}
 		stats.stamp_ns = since;
 		stats.samples++;

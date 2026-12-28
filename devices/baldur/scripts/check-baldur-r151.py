@@ -717,7 +717,8 @@ GPUSS_HOST = r"""
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define NSEC_PER_MSEC 1000000ULL
-#define GPU_KICK_POWER 1u
+#define NSEC_PER_USEC 1000ULL
+static int (*baldur_power_source_state)(void);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_PROC(...)
 #define VM_PROT_READ 1
@@ -962,6 +963,30 @@ int main(void) {
     for (int k = 0; k < 7; ++k) gpu_thermal_sample(&s, top, false, true);
     assert(s.staged && s.step >= 4u && gpu_opps[s.ceiling - 1].hz <= 826000000u);
 
+    /* A 10 Hz desktop redraw split over two submits keeps the short
+     * wake vote. The first real touch or a second fast frame gets UI. */
+    struct gpu_ui_window ui = {0};
+    const uint32_t peak = 1200000000u;
+    uint64_t now = 0;
+    for (int i = 0; i < 12; i++) {
+        now += 100 * NSEC_PER_MSEC;
+        const uint32_t k = GPU_KICK_DISPLAY | GPU_KICK_RESUME;
+        assert(gpu_isolated_frame(&ui, now, k, 1, 0, false, false));
+        assert(gpu_ui_floor_ex(&ui, now, k, 1, 1, 0, false, DCVS_UI_HZ, peak, true) == DCVS_WAKE_HZ);
+        assert(gpu_ui_floor_ex(&ui, now + 8*NSEC_PER_MSEC, 0, 1, 0, 0, false, DCVS_UI_HZ, peak, true) == DCVS_WAKE_HZ);
+        assert(gpu_ui_floor_ex(&ui, now + 64*NSEC_PER_MSEC, 0, 0, 0, 0, false, DCVS_UI_HZ, peak, true) == DCVS_AC_DISP_HZ);
+        assert(!ui.ui_until);
+    }
+    now += 16 * NSEC_PER_MSEC;
+    assert(!gpu_isolated_frame(&ui, now, GPU_KICK_DISPLAY, 0, 0, false, false));
+    assert(gpu_ui_floor(&ui, now, GPU_KICK_DISPLAY, 1, 0, 0, false, peak) == DCVS_UI_HZ);
+    assert(!gpu_isolated_frame(&ui, now, GPU_KICK_TOUCH, 0, 0, false, false));
+    assert(!gpu_isolated_frame(&ui, now, GPU_KICK_PANEL_WAKE, 0, 0, false, false));
+    assert(!gpu_isolated_frame(&ui, now, 0, 0, 0, false, true));
+    assert(!gpu_isolated_frame(&ui, now, 0, 2, 0, false, false));
+    assert(!gpu_isolated_frame(&ui, now, 0, 1, 5500*NSEC_PER_USEC, false, false));
+    assert(!gpu_isolated_frame(&ui, now, 0, 0, 0, true, false));
+    puts("PASS desktop refresh, UI input, motion and GPU queue");
     puts("PASS GPUSS+CPU-Proxy Smoothing, R169 Stepped 115..120C Ladder & TSENS5 DDR");
     return 0;
 }
@@ -2184,7 +2209,10 @@ def gpuss_source() -> str:
     core = (ROOT / "package/BaldurA840/BaldurA840Core.c").read_text(encoding="utf-8")
     a = core.index("#define GPUSS_ALL 0x7ffu")
     b = core.index("static uint32_t\ngpu_thermal_limit(", a)
-    return GPUSS_HOST + core[a:b] + GPUSS_TEST
+    kicks = core[core.index("enum { GPU_KICK_RESUME"):core.index("static uint32_t gpu_follow_enabled;")]
+    hz = core[core.index("#define DCVS_WAKE_HZ"):core.index("enum gpu_boost_reason {")]
+    ui = core[core.index("struct gpu_ui_window {"):core.index("#define UCHE_CLIENT_PF_A8XX")]
+    return GPUSS_HOST + kicks + core[a:b] + hz + ui + GPUSS_TEST
 
 
 def run_test(name: str, compiler: str, std: str, sources: list[str], extra_flags: list[str], stdin_src: str | None = None):

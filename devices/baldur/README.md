@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177h2](records/2026-12-28-r177h2.md) 修复息屏 AV1 首帧丢失和混合负载下的大缓冲分配失败。十次视频会话交付 2,664/2,664 帧，三轮视频、Metal、Linux 并发交付 1,080/1,080 帧。三轮 SS3 中，处理器子系统的休眠驻留占内核采样时间的 99.2653%。整机深睡和离电续航仍待验证。
+**最近一次真机验证**　[R177i](records/2026-12-28-r177i.md) 内屏零散更新不再反复延长 GPU 和内存加速。接电、解锁静止桌面复测，DDR 最高频驻留从 99.1172% 降至 0.1992%。移动窗口每秒交换 165.006 次，四段前台视频交付 1,444/1,444 帧。四轮休眠都恢复，一轮入睡前等待 30 秒。离电功耗未测。
+
+**R177h2 记录**　[R177h2](records/2026-12-28-r177h2.md) 修复息屏 AV1 首帧丢失和混合负载下的大缓冲分配失败。十次视频会话交付 2,664/2,664 帧，三轮视频、Metal、Linux 并发交付 1,080/1,080 帧。三轮 SS3 中，处理器子系统的休眠驻留占内核采样时间的 99.2653%。整机深睡和离电续航仍待验证。
 
 **R177g 记录**　[R177g](records/2026-12-28-r177g.md) 接入 ADSP 休眠和恢复通知。四轮定时唤醒中，八次共享内存更新与本地发送均通过。唤醒后双声道静音样本播放成功。整机深睡和离电续航仍待验证。
 
@@ -674,7 +676,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177h2](records/2026-12-28-r177h2.md) Fixed AV1 first-frame loss with the panel off and large-buffer allocation failures under concurrent load. Ten seek sessions delivered 2,664 of 2,664 frames. Three concurrent AV1, Metal and Linux runs delivered 1,080 of 1,080 frames. APSS sleep accounted for 99.2653% of the sampled kernel intervals across three SS3 trials. Full system collapse and battery savings remain unverified.
+**Last device test**　[R177i](records/2026-12-28-r177i.md) Isolated internal display updates no longer renew long GPU and memory boosts. In a plugged-in idle desktop retest, DDR residency at the highest frequency fell from 99.1172% to 0.1992%. A moving window sustained 165.006 panel swaps per second. Four foreground videos delivered 1,444 of 1,444 frames. All four sleep cycles resumed, with one 30-second delay before sleep. Battery power remains unmeasured.
+
+**R177h2 baseline**　[R177h2](records/2026-12-28-r177h2.md) Fixed AV1 first-frame loss with the panel off and large-buffer allocation failures under concurrent load. Ten seek sessions delivered 2,664 of 2,664 frames. Three concurrent AV1, Metal and Linux runs delivered 1,080 of 1,080 frames. APSS sleep accounted for 99.2653% of the sampled kernel intervals across three SS3 trials. Full system collapse and battery savings remain unverified.
 
 **R177g baseline**　[R177g](records/2026-12-28-r177g.md) The ADSP sleep and resume path is wired up. All eight shared-memory updates and local sends passed across four timed wakes. Stereo silence played after resume. Full system collapse and battery life are still unverified.
 
