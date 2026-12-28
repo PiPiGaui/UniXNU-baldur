@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) hw.baldur_rm_probe 增加模式 6，固定 EL0 运算、EL1 同步异常及虚拟定时器，模式 5 旧负载复测通过。",
   "R175z1 (records/2026-12-27-r175z1.md) 新增 hw.baldur_rm_probe 模式 3 至 5。通过共享、初始化和内置来宾执行检查。原厂引导链、系统框架和默认 GPU 持电策略均不变。",
   "R175y (records/2026-12-27-r175y.md) Explicit hw.baldur_cam_probe=6 maps two idle buffers. Mode 7 also checks GC08A8 internal colour bars. No stream on boot and no frame export.",
   "R175x (records/2026-12-27-r175x.md) hw.baldur_rm_probe=1 asks for the current VMID. Mode 2 also allocates and returns one dynamic ID. Both require an explicit request. No device tree, boot firmware or GPU policy change.",
@@ -150,6 +151,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) 单 vCPU 实机 100 轮，EL0 两次 SVC、EL1 异常返回、19.2 MHz 虚拟定时器到期状态和输出全部核对。未测试虚拟定时器中断递送或 Apple 系统框架。",
   "R175z1 (records/2026-12-27-r175z1.md) XNU 在 EL1 使用 Gunyah 创建普通来宾。单 vCPU 读取 CurrentEL=4 并按本轮输入运算，主机独立核对 14/14，含 SS3 后 3 次。未验证嵌套 EL2 或通用来宾系统。",
   "R175x (records/2026-12-27-r175x.md) An EL1 client can use the local Gunyah RM queues. Current VMID is 3, and the 14 dynamic allocations returned 128. No guest instructions or Hypervisor.framework operations were executed by this probe.",
   "R175w (records/2026-12-27-r175w.md) CurrentEL reads EL1 with PFR_EL2=1. SMCCC vendor ID via SMC matches Gunyah. HVC IDENTIFY reports v1, variant 0x51, API info 0x5100000000008001. No claim of EL2 ownership or host VM support.",
@@ -209,6 +211,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) 2 MiB 来宾内存内的输入输出各 4096 B。100 轮共 102400 字通过逐项比对，无待回收内存或 VMID。",
   "R175z1 (records/2026-12-27-r175z1.md) Gunyah RM 共享并回收 16 KiB 页与 2 MiB 来宾内存，执行后 held=0、pinned=0、pending=0。未收到回收确认时继续保留分配。",
   "R175y (records/2026-12-27-r175y.md) Camera SID 0x1c00 used Apps-SMMU bank 73, slot 113. Each of two frames used 2440 4 KiB PTEs with 120 unmapped pages before the next slot. A 6400 B trailing fill stayed intact on both. No retained mappings, GFSR=0.",
   "R175x (records/2026-12-27-r175x.md) Only the current VM information area and two queue endpoints are used. VMID release passed 14/14 cycles. No guest RAM was lent or shared.",
@@ -707,6 +710,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) AC 供电 SS3 定时 12 秒，补时 12.007146 秒，24 次正常返回。8 核、SSH、内屏 165 Hz、Metal、前摄彩条和来宾恢复。",
   "R175z1 (records/2026-12-27-r175z1.md) 接电 12 秒 SS3，24 次正常返回，8 核、SSH、内屏 165 Hz、Metal、前摄彩条与单 vCPU 来宾均恢复。",
   "R175y (records/2026-12-27-r175y.md) Six screen-off RAW10 trials took 0.39 to 0.45 s per entire probe. All eight screen-on probes took 0.23 s each, including one after SS3. Timed SS3 credited 12.007163 s with 24 normal returns and 165 Hz recovery.",
   "R175x (records/2026-12-27-r175x.md) SS3 0x0200c354 credited 12.007150 s, with 24 normal returns. All eight CPUs, 165 Hz display, Metal readback, camera receiver reset and three further RM allocation cycles passed.",
@@ -992,6 +996,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) 主机 12 组、CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、双备份与双回读均通过。最终内核中的 312 B 来宾指令与独立汇编结果逐字节一致。",
   "R175z1 (records/2026-12-27-r175z1.md) 内屏实机通过 12 组主机测试、R173 CDSP、W01 六对象、W04、VM16K、AVB2 三属性 2368 B、旧镜像双备份、新镜像双读回与重启 UUID 对照。",
   "R175y (records/2026-12-27-r175y.md) Boot SHA-256 1bcc2584d771366de50a5d23bf7c26e01fd23cd45dd6284bd19b19ece585f4cb, kernel UUID 6D87C818-F5CB-30F2-AEBD-A96FEC53AE47. W01, W04, VM16K and 2368 B AVB2 with three properties passed. The boot header matched and 251561 B remained. Two 96 MiB backups and two readbacks passed.",
   "R175x (records/2026-12-27-r175x.md) Boot SHA-256 762195025e95d81787b02914e259edf6e1a4b8fda90db4696cd8630b61add137, kernel UUID 38BA5263-C717-366D-B042-3B4BD3CDFC91. Six W01 objects, W04, VM16K, three AVB2 properties and 2368 B VBMeta passed. Unchanged header and 251296 B free. Two 96 MiB backups and two verified readbacks.",
@@ -1062,6 +1067,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176 (records/2026-12-27-r176.md) 新增 24 份分散存放的心跳头供原三份受损时逐位表决，保留原校验和 panic 优先级。同一镜像重启实测 heartbeat-spread seq=74 up_ms=136845，通过原校验。",
   "R175z1 (records/2026-12-27-r175z1.md) 重启心跳校验失败时记录三副本差异、序号与保存的校验值。前一轮曾损坏，本轮通过原有多数表决恢复 seq=115。",
   "R175y (records/2026-12-27-r175y.md) The existing R159 suite checks the two RAW10 page tables including holes and duplicate mapping rejection. The camera status includes buffer completion, fault, guard and test pattern samples. A previous warm-reset heartbeat again failed checksum validation.",
   "R175x (records/2026-12-27-r175x.md) RM transactions match a sequence and message ID and retain pending requests across timeouts. Final seq=43, held=0, pending=0. Host tests covered late replies, retries and allocation rejection. The previous warm-reset heartbeat had an invalid checksum and is inconclusive.",

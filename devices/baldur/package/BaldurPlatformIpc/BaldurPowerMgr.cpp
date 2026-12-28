@@ -251,6 +251,69 @@ static void flightWriteReplica(volatile BaldurFlightRec *rec, const BaldurFlight
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* The previous live headers can disagree after a warm reset.
+ * Spread small, alternating-polarity copies across
+ * the unused tail of each existing slot. No change to the panic layout. */
+constexpr uint32_t kLiveCopies = 8U;
+constexpr uint32_t kLiveBytes = offsetof(BaldurFlightRec, reserved);
+constexpr uint32_t kLiveBase = 0x2400U;
+constexpr uint32_t kLivePitch = 0x340U;
+static_assert(kLiveBase >= sizeof(BaldurFlightRec) &&
+              kLiveBase + (kLiveCopies - 1) * kLivePitch +
+              (kFlightRecReplicas - 1) * 0x80U + kLiveBytes <= kFlightRecSlotSize &&
+              kLiveBytes <= 0x80U,
+              "live redundancy must fit the existing recorder");
+static inline volatile uint8_t *flightLiveAt(volatile uint8_t *base, uint32_t r, uint32_t k)
+{
+	return base + r * kFlightRecStride + kLiveBase + k * kLivePitch + r * 0x80U;
+}
+static void flightStoreLive(volatile uint8_t *base, uint32_t r, const volatile BaldurFlightRec *rec)
+{
+	const auto *src = reinterpret_cast<const volatile uint8_t *>(rec);
+	uint8_t header[kLiveBytes];
+	for (uint32_t i = 0; i < kLiveBytes; ++i) header[i] = src[i];
+	for (uint32_t k = 0; k < kLiveCopies; ++k) {
+		auto *out = flightLiveAt(base, r, k);
+		uint8_t invert = (k & 1) ? 0xff : 0;
+		for (uint32_t i = 0; i < kLiveBytes; ++i) out[i] = header[i] ^ invert;
+	}
+}
+
+static bool flightRestoreLive(volatile uint8_t *base, BaldurFlightRec &prev)
+{
+	/* Reconstruct only a recognizable live header. Never overwrite a panic,
+	 * raw panic tail, or cold start with a stale heartbeat. */
+	if (prev.magic != kFlightMagicLive || prev.version != kFlightVersion ||
+	    prev.panic_flag || prev.panic_len) return false;
+	for (const auto &c : gFlightPrevCopies)
+		if (c.magic == kFlightMagicPanic || c.panic_flag == 1) return false;
+	uint8_t header[kLiveBytes];
+	constexpr unsigned count = kFlightRecReplicas * (1 + kLiveCopies);
+	static_assert(count & 1, "live vote must be odd");
+	for (uint32_t i = 0; i < kLiveBytes; ++i) {
+		uint8_t ones[8] = {};
+		auto vote = [&](uint8_t v) {
+			for (unsigned n = 0; n < 8; ++n) ones[n] += (v >> n) & 1;
+		};
+		for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+			vote(reinterpret_cast<const uint8_t *>(&gFlightPrevCopies[r])[i]);
+			for (uint32_t k = 0; k < kLiveCopies; ++k) {
+				auto *copy = flightLiveAt(base, r, k);
+				vote(copy[i] ^ ((k & 1) ? 0xff : 0));
+			}
+		}
+		header[i] = 0;
+		for (unsigned n = 0; n < 8; ++n) if (ones[n] > count / 2) header[i] |= 1U << n;
+	}
+	uint8_t saved[kLiveBytes];
+	memcpy(saved, &prev, sizeof(saved));
+	memcpy(&prev, header, sizeof(header));
+	if (prev.magic == kFlightMagicLive && !prev.panic_flag && !prev.panic_len &&
+	    flightValid(prev)) return true;
+	memcpy(&prev, saved, sizeof(saved));
+	return false;
+}
+
 static void initFlightRecorderOnce() {
 	if (gFlightRec) return;
 	IODeviceMemory *m = IODeviceMemory::withRange(kFlightRecPa, kFlightRecTotalSize);
@@ -304,6 +367,8 @@ static void initFlightRecorderOnce() {
 		} else if (bestLive >= 0) {
 			prev = gFlightPrevCopies[bestLive];
 			recoveredKind = "heartbeat";
+		} else if (flightRestoreLive(gFlightWin.va, prev)) {
+			recoveredKind = "heartbeat-spread";
 		}
 	}
 
@@ -402,7 +467,9 @@ static void initFlightRecorderOnce() {
 	prev.checksum = flightChecksumParts(prev, prev.panic_text, 0U);
 	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
 		flightWriteReplica(flightReplicaAt(gFlightWin.va, r), prev, sizeof(BaldurFlightRec));
+		flightStoreLive(gFlightWin.va, r, flightReplicaAt(gFlightWin.va, r));
 	}
+	__asm__ volatile("dsb sy" ::: "memory");
 	__atomic_store_n(&gFlightBase, gFlightWin.va, __ATOMIC_RELEASE);
 	__atomic_store_n(&gFlightRec, flightReplicaAt(gFlightWin.va, 0U), __ATOMIC_RELEASE);
 }
@@ -1182,6 +1249,7 @@ baldur_flight_record_heartbeat(uint64_t uptime_ms,
 		rec->eff_mode    = eff_mode;
 		rec->panic_len   = 0U;
 		rec->checksum    = h;
+		flightStoreLive(base, r, rec);
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
 }
@@ -1499,7 +1567,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
     "Current EL and SMCCC vendor hypervisor identity");
 
 static IOLock *gBaldurRmLock = nullptr;
-static char gBaldurRmStatus[512] = "step=idle";
+static char gBaldurRmStatus[640] = "step=idle";
 
 static int
 rm_status_read SYSCTL_HANDLER_ARGS
@@ -1521,7 +1589,7 @@ rm_probe_ctl SYSCTL_HANDLER_ARGS
 	int mode = 0;
 	int err = sysctl_handle_int(oidp, &mode, 0, req);
 	if (err || !req->newptr) return err;
-	if (mode < 1 || mode > 5) return EINVAL;
+	if (mode < 1 || mode > 6) return EINVAL;
 	IOLock *l = getAtomicLock(&gBaldurRmLock);
 	if (!l) return ENOMEM;
 	IOLockLock(l);
@@ -1535,7 +1603,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_status,
     NULL, 0, rm_status_read, "A", "Last Gunyah RM request status");
 SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 current ID, 2 dynamic ID, 3 share RAM, 4 init VM, 5 run fixed guest");
+    NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 current ID, 2 dynamic ID, 3 share RAM, 4 init VM, 5 run fixed guest, 6 EL0 task and virtual timer");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
