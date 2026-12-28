@@ -1858,6 +1858,18 @@ int main(void) {
     const unsigned ns = baldur_a840_arc_count(sec, 5);
     uint32_t vote = 0;
     assert(ns == 3 && baldur_a840_arc_count(sec, 1) == 0);
+    assert(baldur_a840_gmu_corner(pri, 3, 1, sec, ns, 2));
+    assert(!baldur_a840_gmu_corner(pri, 3, 1, sec, ns, 1));
+    assert(!baldur_a840_gmu_corner(pri, 3, 3, sec, ns, 2));
+    assert(!baldur_a840_gmu_corner(pri, 3, 0, sec, ns, ~0u));
+    assert(baldur_a840_debug_khz(4098, 16386, 0x4000) == 19200);
+    assert(baldur_a840_debug_khz(0, 16386, 0x4000) == 0);
+    assert(baldur_a840_debug_khz(71, 71, 0x4000) == 0);
+    assert(baldur_a840_debug_khz(1, 2, 0x1000) == 0);
+    assert(baldur_a840_debug_khz(1, 0x1ffffff, 0x4000) == 0);
+    assert(baldur_a840_clock_matches(baldur_a840_debug_khz(42699, 170702, 0x4000), 200000));
+    assert(baldur_a840_clock_matches(baldur_a840_debug_khz(101420, 405419, 0x4000), 475000));
+    assert(!baldur_a840_clock_matches(200000, 475000));
     assert(baldur_a840_arc_vote(0x32, pri, 3, sec, ns, &vote) && vote == 0x00400201u);
     assert(baldur_a840_arc_vote(0x80, pri, 3, sec, ns, &vote) && vote == 0x00800202u);
     assert(baldur_a840_arc_vote(0, pri, 3, sec, ns, &vote) && vote == 0);

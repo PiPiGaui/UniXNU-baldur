@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176w1](records/2026-12-28-r176w1.md) Gunyah 双核 Linux 已接入代理唤醒中断，BusyBox 默认使用高精度定时器。同一高精度来宾的 64 对试验中，63 对中断更快。双核连续等待 24 次、每次 125 微秒时，含启动与回收的往返中位数从 92.32 降至 32.76 毫秒。
+**最近一次真机验证**　[R176x](records/2026-12-28-r176x.md) A840 已实测切换到原厂 475 MHz GMU 档并恢复。接电 SS3 前 16 次、唤醒后 16 次通过。测试保持 GPU 供电，开机仍为 200 MHz，完整 GX 断电待验证。
+
+**R176w1 记录**　[R176w1](records/2026-12-28-r176w1.md) Gunyah 双核 Linux 已接入代理唤醒中断，BusyBox 默认使用高精度定时器。同一高精度来宾的 64 对试验中，63 对中断更快。双核连续等待 24 次、每次 125 微秒时，含启动与回收的往返中位数从 92.32 降至 32.76 毫秒。
 
 **R176v2 记录**　[R176v2](records/2026-12-28-r176v2.md) 后摄 S5KJNS 已支持 4080×3072 RAW10 内部彩条。17 次 CoreMedia 采集中，后摄 1734 帧合计 30.060 帧/秒，前摄 738 帧合计 30.260 帧/秒。SS3 唤醒后可切换。实景和系统相机仍待接入。
 
@@ -650,7 +652,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176w1](records/2026-12-28-r176w1.md) Gunyah Linux guests now use per-vCPU wake interrupts. BusyBox enables high-resolution timers by default. With the same high-resolution guest, interrupts won 63 of 64 pairs. For 24 waits of 125 µs on two vCPUs, median round-trip time including boot and teardown fell from 92.32 to 32.76 ms.
+**Last device test**　[R176x](records/2026-12-28-r176x.md) A840 switched the GMU to the stock 475 MHz clock and back in 16 trials before SS3 and 16 after wake. GPU power stayed on. The boot clock remains 200 MHz. Full GX power collapse is still open.
+
+**R176w1 baseline**　[R176w1](records/2026-12-28-r176w1.md) Gunyah Linux guests now use per-vCPU wake interrupts. BusyBox enables high-resolution timers by default. With the same high-resolution guest, interrupts won 63 of 64 pairs. For 24 waits of 125 µs on two vCPUs, median round-trip time including boot and teardown fell from 92.32 to 32.76 ms.
 
 **R176v2 baseline**　[R176v2](records/2026-12-28-r176v2.md) S5KJNS rear sensor bars now reach Core Media through 4080×3072 RAW10. Across 17 sessions, the rear path delivered 1,734 frames at 30.060 fps and the front path delivered 738 at 30.260 fps. Both worked after SS3. Live capture and system camera integration remain open.
 
