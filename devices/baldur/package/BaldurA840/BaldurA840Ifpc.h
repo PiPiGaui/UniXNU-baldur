@@ -2,9 +2,9 @@
  * SM8850P (Kaanapali / TB323FU) Adreno 840v2 GMU IFPC (Inter-Frame Power Collapse)
  * register tables, pwrup_reglist packer, and load-gated OOB pause policy.
  *
- * Register offsets and lists derived verbatim from torvalds/linux @ c03c1a14507d
- * (tb323fu-linux patch 0080 verified working on TB323FU with ~20% active power
- * savings and 0 GPU/GMU errors):
+ * The register packing follows the Linux A8xx CP_ME_INIT ABI. For this
+ * board the base lists and active CP slots were checked against its Gen8.2
+ * module. Optional trace and performance counter overrides are not enabled.
  *   - drivers/gpu/drm/msm/adreno/a6xx_catalog.c (a840_ifpc_reglist_regs,
  *     a840_pwrup_reglist_regs, a840_dyn_pwrup_reglist_regs)
  *   - drivers/gpu/drm/msm/adreno/a8xx_gpu.c (a8xx_patch_pwrup_reglist)
@@ -290,20 +290,28 @@ baldur_a840_minbw_payload(uint32_t policy, bool ready, bool ifpc, uint32_t rows)
 
 #define BALDUR_A840_CP_APERTURE_CNTL_HOST    0x081cu
 
-/* pwrup_reglist counts & exact byte size (2392 B <= 8192 B dedicated pwrup BO). */
-#define BALDUR_A840_IFPC_GLOBAL_COUNT        20u
-#define BALDUR_A840_IFPC_PROTECT_COUNT       64u
-#define BALDUR_A840_IFPC_REG_COUNT           (BALDUR_A840_IFPC_GLOBAL_COUNT + BALDUR_A840_IFPC_PROTECT_COUNT) /* 84 */
+/* pwrup_reglist counts & exact byte size (1748 B <= 8192 B dedicated pwrup BO). */
+#define BALDUR_A840_IFPC_GLOBAL_COUNT        17u
+#define BALDUR_A840_IFPC_PROTECT_COUNT       54u
+#define BALDUR_A840_IFPC_REG_COUNT           (BALDUR_A840_IFPC_GLOBAL_COUNT + BALDUR_A840_IFPC_PROTECT_COUNT) /* 71 */
 #define BALDUR_A840_PWRUP_FIXED_COUNT        28u
 #define BALDUR_A840_PWRUP_BICUBIC_COUNT      20u
 #define BALDUR_A840_PWRUP_REG_COUNT          (BALDUR_A840_PWRUP_FIXED_COUNT + BALDUR_A840_PWRUP_BICUBIC_COUNT) /* 48 */
-#define BALDUR_A840_DYN_ENTRY_COUNT          46u
-#define BALDUR_A840_DYN_TRIPLET_COUNT        110u
+#define BALDUR_A840_DYN_ENTRY_COUNT          31u
+#define BALDUR_A840_DYN_TRIPLET_COUNT        65u
 #define BALDUR_A840_PWRUP_HEADER_BYTES       16u
 #define BALDUR_A840_PWRUP_TOTAL_BYTES \
 	(BALDUR_A840_PWRUP_HEADER_BYTES + \
 	 (BALDUR_A840_IFPC_REG_COUNT + BALDUR_A840_PWRUP_REG_COUNT) * 8u + \
-	 BALDUR_A840_DYN_TRIPLET_COUNT * 12u) /* 16 + 1056 + 1320 = 2392 B */
+	 BALDUR_A840_DYN_TRIPLET_COUNT * 12u) /* 16 + 952 + 780 = 1748 B */
+
+/* The first 53 spans use slots 0..52. The terminal span lives at
+ * slot 63 in both the initial register programming and the restore BO. */
+static inline uint32_t
+baldur_a840_protect_reg(uint32_t index)
+{
+	return index == BALDUR_A840_IFPC_PROTECT_COUNT - 1u ? 0x088fu : 0x0850u + index;
+}
 
 static const uint32_t baldur_a840_ifpc_globals[BALDUR_A840_IFPC_GLOBAL_COUNT] = {
 	0x0440u, /* RBBM_NC_MODE_CNTL */
@@ -311,10 +319,8 @@ static const uint32_t baldur_a840_ifpc_globals[BALDUR_A840_IFPC_GLOBAL_COUNT] = 
 	0xae02u, /* SP_NC_MODE_CNTL */
 	0xae03u, /* SP_CHICKEN_BITS */
 	0xae05u, /* SP_SS_CHICKEN_BITS_0 */
-	0xae08u, /* SP_CHICKEN_BITS_1 */
 	0xae09u, /* SP_CHICKEN_BITS_2 */
 	0xae0au, /* SP_CHICKEN_BITS_3 */
-	0xae0bu, /* SP_CHICKEN_BITS_4 */
 	0xae0fu, /* SP_PERFCTR_SHADER_MASK */
 	0x0500u, /* RBBM_SLICE_PERFCTR_CNTL */
 	0x058fu, /* RBBM_SLICE_INTERFACE_HANG_INT_CNTL */
@@ -325,7 +331,6 @@ static const uint32_t baldur_a840_ifpc_globals[BALDUR_A840_IFPC_GLOBAL_COUNT] = 
 	0xae12u, /* SP_HLSQ_LPAC_GMEM_RANGE_MIN lo */
 	0xae13u, /* SP_HLSQ_LPAC_GMEM_RANGE_MIN hi */
 	0x08b6u, /* CP_INTERRUPT_STATUS_MASK_GLOBAL */
-	0x0460u, /* RBBM_PERFCTR_CNTL */
 };
 
 static const uint32_t baldur_a840_pwrup_fixed[BALDUR_A840_PWRUP_FIXED_COUNT] = {
@@ -385,29 +390,14 @@ static const struct baldur_a840_dyn_reg baldur_a840_dyn_regs[BALDUR_A840_DYN_ENT
 	{ 0x08b4u, 0xfeu }, /* CP_HW_FAULT_STATUS_MASK_PIPE */
 	{ 0x08b8u, 0xfeu }, /* CP_INTERRUPT_STATUS_MASK_PIPE */
 	{ 0x084eu, 0x0eu }, /* CP_PROTECT_CNTL_PIPE */
-	{ 0x08a0u, 0x0eu }, /* CP_PROTECT_PIPE(0) */
-	{ 0x08a1u, 0x0eu }, /* CP_PROTECT_PIPE(1) */
-	{ 0x08a2u, 0x0eu }, /* CP_PROTECT_PIPE(2) */
-	{ 0x08a3u, 0x0eu }, /* CP_PROTECT_PIPE(3) */
-	{ 0x08a4u, 0x0eu }, /* CP_PROTECT_PIPE(4) */
-	{ 0x08a5u, 0x0eu }, /* CP_PROTECT_PIPE(5) */
-	{ 0x08a6u, 0x0eu }, /* CP_PROTECT_PIPE(6) */
-	{ 0x08a7u, 0x0eu }, /* CP_PROTECT_PIPE(7) */
-	{ 0x08a8u, 0x0eu }, /* CP_PROTECT_PIPE(8) */
-	{ 0x08a9u, 0x0eu }, /* CP_PROTECT_PIPE(9) */
-	{ 0x08aau, 0x0eu }, /* CP_PROTECT_PIPE(10) */
-	{ 0x08abu, 0x0eu }, /* CP_PROTECT_PIPE(11) */
-	{ 0x08acu, 0x0eu }, /* CP_PROTECT_PIPE(12) */
-	{ 0x08adu, 0x0eu }, /* CP_PROTECT_PIPE(13) */
-	{ 0x08aeu, 0x0eu }, /* CP_PROTECT_PIPE(14) */
 	{ 0x08afu, 0x0eu }, /* CP_PROTECT_PIPE(15) */
 	{ 0x8e09u, 0x02u }, /* RB_GC_GMEM_PROTECT */
 	{ 0x8e0au, 0x02u }, /* RB_LPAC_GMEM_PROTECT */
 	{ 0x8e50u, 0x02u }, /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_EN */
 };
 
-/* Pack A840 CP_ME_INIT pwrup_reglist into `out` (at least 2392 B, 4-byte aligned).
- * Matches Linux a8xx_patch_pwrup_reglist(): reads live GX state with aperture=0
+/* Pack A840 CP_ME_INIT pwrup_reglist into `out` (at least 1748 B, 4-byte aligned).
+ * Reads live GX state with aperture=0
  * for ifpc/pwrup lists and (pipe<<12)|(first_slice<<16) for dynamic triplets,
  * then writes pipe<<12 (broadcast across active slices) into triplet word[0]. */
 static inline int
@@ -435,14 +425,14 @@ baldur_a840_ifpc_pack_pwrup(
 	uint32_t *cur = w + 4;
 	write_gpu(ctx, BALDUR_A840_CP_APERTURE_CNTL_HOST, 0u);
 
-	/* 1. ifpc_reglist (20 globals + 64 CP_PROTECT_GLOBAL 0x0850..0x088f = 84 pairs) */
+	/* 1. IFPC-only pairs, including the non-contiguous final protection slot. */
 	for (uint32_t i = 0; i < BALDUR_A840_IFPC_GLOBAL_COUNT; ++i) {
 		const uint32_t reg = baldur_a840_ifpc_globals[i];
 		*cur++ = reg;
 		*cur++ = read_gpu(ctx, reg);
 	}
 	for (uint32_t i = 0; i < BALDUR_A840_IFPC_PROTECT_COUNT; ++i) {
-		const uint32_t reg = 0x0850u + i;
+		const uint32_t reg = baldur_a840_protect_reg(i);
 		*cur++ = reg;
 		*cur++ = read_gpu(ctx, reg);
 	}
@@ -459,7 +449,7 @@ baldur_a840_ifpc_pack_pwrup(
 		*cur++ = read_gpu(ctx, reg);
 	}
 
-	/* 3. dynamic_reglist (110 triplets grouped by pipe_id 1..7, matching Linux outer loop) */
+	/* 3. dynamic_reglist (65 triplets grouped by pipe_id 1..7, matching Linux outer loop) */
 	uint32_t dyn_count = 0u;
 	for (uint32_t pipe = 1u; pipe <= 7u; ++pipe) {
 		const uint32_t pbit = 1u << pipe;

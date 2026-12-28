@@ -1955,8 +1955,9 @@ int main(void) {
     assert(BALDUR_A840_GMU_OOB_PERF_SET_REQ == (1u << 28));
     assert(BALDUR_A840_GMU_OOB_PERF_SET_ACK == (1u << 30));
     assert(BALDUR_A840_GMU_OOB_PERF_SET_CLR == (1u << 29));
-    assert(BALDUR_A840_DYN_TRIPLET_COUNT == 110u);
-    assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 2392u);
+    assert(BALDUR_A840_IFPC_GLOBAL_COUNT == 17u && BALDUR_A840_IFPC_PROTECT_COUNT == 54u);
+    assert(BALDUR_A840_DYN_ENTRY_COUNT == 31u && BALDUR_A840_DYN_TRIPLET_COUNT == 65u);
+    assert(BALDUR_A840_PWRUP_TOTAL_BYTES == 1748u);
     assert(BALDUR_A840_PWRUP_TOTAL_BYTES <= 0x2000u);
     assert(BALDUR_A840_GMU_IDLE_PAIR_BASE == 0x1c400u + (0x10007f98u - 0x10004000u) / 4u);
     struct baldur_a840_idle_sample sample = {0};
@@ -2068,34 +2069,46 @@ int main(void) {
     size_t written = 0;
 
     /* Reject undersized buffer cleanly */
-    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x7u, buf, 2391u, &written) == -1);
+    assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x7u, buf, BALDUR_A840_PWRUP_TOTAL_BYTES - 1u, &written) == -1);
 
     /* Pack with slice_mask=0x6 (first active slice = 1) */
     assert(baldur_a840_ifpc_pack_pwrup(mock_rd, mock_wr, &g, 0x6u, buf, sizeof(buf), &written) == 0);
     assert(written == BALDUR_A840_PWRUP_TOTAL_BYTES);
     assert(g.aperture == 0u);
-    assert(g.reads == 84u + 48u + 110u);
+    assert(g.reads == 71u + 48u + 65u);
 
     const uint32_t *w = (const uint32_t *)(const void *)buf;
     assert(w[0] == 0u && w[1] == 0u && w[2] == 0u);
-    assert(w[3] == (84u | (48u << 8) | (110u << 16)));
+    assert(w[3] == 0x00413047u);
     /* First IFPC entry (0x0440) and last CP_PROTECT_GLOBAL (0x088f) */
     assert(w[4] == 0x0440u && w[5] == (0xA0000000u ^ 0x0440u));
-    assert(w[4 + 83 * 2] == 0x088fu && w[4 + 83 * 2 + 1] == (0xA0000000u ^ 0x088fu));
+    assert(w[4 + 70 * 2] == 0x088fu && w[4 + 70 * 2 + 1] == (0xA0000000u ^ 0x088fu));
+    assert(w[4 + 16 * 2] == 0x08b6u);
+    for (unsigned i = 0; i < 53; ++i)
+        assert(w[4 + (17 + i) * 2] == 0x0850u + i);
     /* First pwrup fixed (0xae6b) and last bicubic (0xb619) */
-    const uint32_t *pw = w + 4 + 84 * 2;
+    const uint32_t *pw = w + 4 + 71 * 2;
     assert(pw[0] == 0xae6bu && pw[47 * 2] == 0xb619u);
     /* Dynamic triplets: word[0] MUST be (pipe << 12) WITHOUT slice bit; value read WITH slice 1 (1<<16) */
     const uint32_t *dyn = pw + 48 * 2;
     assert(dyn[0] == (1u << 12) && dyn[1] == 0x8600u);
     assert(dyn[2] == (0xA0000000u ^ ((1u << 12) | (1u << 16)) ^ 0x8600u));
-    /* Verify CP_PROTECT_PIPE(0..15) are all included for PIPE_BR (1), PIPE_BV (2), PIPE_LPAC (3) */
-    unsigned prot_pipe_hits = 0;
+    /* Only slot 15 is implemented in the per-pipe restore list. */
+    const unsigned expected[] = {0, 31, 22, 4, 2, 2, 2, 2};
+    unsigned counts[8] = {0}, terminal[8] = {0}, prev = 0;
     for (unsigned t = 0; t < BALDUR_A840_DYN_TRIPLET_COUNT; ++t) {
-        const uint32_t reg = dyn[t * 3 + 1];
-        if (reg >= 0x08a0u && reg <= 0x08afu) ++prot_pipe_hits;
+        const uint32_t pipe = dyn[t * 3] >> 12, reg = dyn[t * 3 + 1];
+        assert(pipe >= 1 && pipe <= 7 && pipe >= prev && dyn[t * 3] == pipe << 12);
+        assert(dyn[t * 3 + 2] == (0xA0000000u ^ (pipe << 12) ^ (1u << 16) ^ reg));
+        assert(reg < 0x08a0u || reg >= 0x08afu);
+        if (reg == 0x08afu) ++terminal[pipe];
+        ++counts[pipe];
+        prev = pipe;
     }
-    assert(prot_pipe_hits == 16u * 3u);
+    for (unsigned i = 1; i <= 7; ++i) {
+        assert(counts[i] == expected[i]);
+        assert(terminal[i] == (i <= 3 ? 1u : 0u));
+    }
     /* Tail bytes untouched */
     assert(buf[BALDUR_A840_PWRUP_TOTAL_BYTES] == 0xCCu);
 
@@ -2104,10 +2117,10 @@ int main(void) {
     struct baldur_a840_reg_delta diff = baldur_a840_ifpc_diff(w, live);
     assert(!diff.layout && !diff.reg && !diff.values[0] && !diff.values[1] && !diff.values[2]);
     live[3] = 0xffffffff;
-    live[4 + 2*84] ^= 8;
-    live[4 + 2*(84+48)] ^= 0x1000;
+    live[4 + 2*71] ^= 8;
+    live[4 + 2*(71+48)] ^= 0x1000;
     live[5] ^= 4;
-    live[5 + 2*84] ^= 1;
+    live[5 + 2*71] ^= 1;
     live[sizeof(live)/4-1] ^= 2;
     diff = baldur_a840_ifpc_diff(w, live);
     assert(diff.layout == 3 && diff.reg == 0x440 && diff.saved == w[5] && diff.live == live[5]);
@@ -2121,7 +2134,7 @@ int main(void) {
     assert(baldur_a840_ifpc_should_pause(1u, 0u, false, false, 100u, 500u, true));   /* <150ms quiet stays paused */
     assert(!baldur_a840_ifpc_should_pause(1u, 0u, false, false, 150u, 500u, true));  /* >=150ms quiet resumes IFPC */
 
-    puts("PASS R173 A840 GMU IFPC+HWCG offsets, OOB_PERFCOUNTER_SET, 84/48/110 pwrup_reglist (2392 B), and load-gate policy");
+    puts("PASS R173 A840 GMU IFPC+HWCG offsets, OOB_PERFCOUNTER_SET, 71/48/65 pwrup_reglist (1748 B), and load-gate policy");
     return 0;
 }
 """
@@ -2348,7 +2361,7 @@ def main():
         stdin_src=TOUCH_TEST,
     )
 
-    # 8. R172 Adreno 840 GMU IFPC offsets, 84/48/65 pwrup_reglist packer, and load-gate policy
+    # 8. R172 Adreno 840 GMU IFPC offsets, 71/48/65 pwrup_reglist packer, and load-gate policy
     run_test(
         "a840_ifpc",
         "cc",
