@@ -678,6 +678,43 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
         rearm();
         assert(strstr(summary, trial ? "prev=corrupt" : "prev=heartbeat-spread seq=1 up_ms=300000"));
     }
+    /* A complementary but stale first pair used to hide later stages. */
+    for (unsigned i = 0; i < kFlightRecReplicas; ++i) {
+        auto *r = flightReplicaAt(flight.buf.data(),i);
+        r->reserved[0] = i ? 0xa8403007 : 0xa8403003;
+        r->reserved[1] = ~r->reserved[0];
+    }
+    rearm();
+    assert(gPrevTrace.tag == 0xa8403007 && !gPrevTrace.window);
+    for (auto s : kPhaseOrder) assert(baldur_ifpc_mark(0xa8403000 | s));
+    auto *base = flight.buf.data();
+    gpuPhaseAt(base, 0, 8)->tag ^= 4;
+    gpuPhaseAt(base, 1, 8)->tick ^= 16;
+    gpuPhaseAt(base, 2, 8)->window ^= 32;
+    baldur_flight_record_heartbeat(312000ULL, 440, 410, 384, 768, 1200, 0, 0, 4300, -120, 0, 1);
+    // A reset lost stages 2, 8 and 6 and bit 30 of the primary heartbeat magic.
+    GpuTrace before;
+    gpuTraceRead(base, before);
+    for (unsigned r = 0; r < kFlightRecReplicas; ++r) {
+        flightReplicaAt(base,r)->magic ^= 0x40000000u;
+        for (unsigned k = 0; k <= 3; ++k)
+            for (unsigned stage : {2u,3u,7u}) gpuPhaseAt(base,r,stage,k)->tick ^= 8u;
+    }
+    rearm();
+    assert(strstr(summary,"prev=heartbeat-spread"));
+    assert(!memcmp(before.tick,gPrevTrace.tick,sizeof(before.tick)));
+    assert(gPrevTrace.tag == 0xa8403007 && gPrevTrace.window == 1 && gPrevTrace.mask == 0x1ff);
+    assert(strstr(summary, "ifpc=a8403007"));
+    for (auto s : kPhaseOrder) assert(baldur_ifpc_mark(0xa8403000 | s));
+    for (unsigned i = 0; i < 5; ++i) assert(baldur_ifpc_mark(0xa8403000 | kPhaseOrder[i]));
+    for (unsigned k = 0; k <= kLiveCopies; ++k) {
+        gpuPhaseAt(base,0,4,k)->check ^= 1;
+        gpuPhaseAt(base,1,4,k)->check ^= 1;
+    }
+    rearm();
+    assert(gPrevTrace.tag == 0xa8403008 && gPrevTrace.window == 2 && gPrevTrace.mask == 15);
+    rearm();
+    assert(!gPrevTrace.tag && !gPrevTrace.window);
 }
 
 /* Use the kernel state machine with a scripted RM queue. Delays span

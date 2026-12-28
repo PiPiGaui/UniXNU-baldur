@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176j](records/2026-12-27-r176j.md) 原厂 Gunyah 已在 Y700 启动独立的 FreeRTOS 来宾。100 轮实测共 934 次定时中断，781110 字节输出全部相符，12 次原 EL0 任务回归通过。物理 EL2 由 Gunyah 管理。
+**最近一次真机验证**　[R176k1](records/2026-12-27-r176k1.md) A840 三个分区在 SS3 前后共核对 2904 个恢复值，全部一致。正常重启后九个阶段时间戳完整保留，普通心跳头仍有损坏。GX 完整断电待验。
+
+**R176j 记录**　[R176j](records/2026-12-27-r176j.md) 原厂 Gunyah 已在 Y700 启动独立的 FreeRTOS 来宾。100 轮实测共 934 次定时中断，781110 字节输出全部相符，12 次原 EL0 任务回归通过。物理 EL2 由 Gunyah 管理。
 
 **R176i 记录**　[R176i](records/2026-12-27-r176i.md) 前摄彩条单次取流已到 900 帧，7 组 2507 帧合计 30.262 帧/秒。阻塞恢复、SS3、Metal 与 12 次来宾任务通过。A840 完整断电和系统相机仍待验证。
 
@@ -624,7 +626,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176j](records/2026-12-27-r176j.md) FreeRTOS booted as a guest under stock Gunyah on the Y700. Across 100 runs the timer fired 934 times, all 781,110 output bytes matched and 12 EL0 regressions passed. Gunyah owns physical EL2.
+**Last device test**　[R176k1](records/2026-12-27-r176k1.md) All 2,904 A840 restore values matched across three slices before and after SS3. All nine phase timestamps survived a normal restart. The separate heartbeat header was corrupt. GX power collapse remains unverified.
+
+**R176j baseline**　[R176j](records/2026-12-27-r176j.md) FreeRTOS booted as a guest under stock Gunyah on the Y700. Across 100 runs the timer fired 934 times, all 781,110 output bytes matched and 12 EL0 regressions passed. Gunyah owns physical EL2.
 
 **R176i baseline**　[R176i](records/2026-12-27-r176i.md) The front sensor test pattern reached 900 frames per session, with 2,507 frames at 30.262 fps overall. Queue overrun recovery, SS3, Metal and 12 guest runs passed. Full GX power collapse and system camera integration remain open.
 

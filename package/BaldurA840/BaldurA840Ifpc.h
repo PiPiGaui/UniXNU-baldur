@@ -6,7 +6,7 @@
  * (tb323fu-linux patch 0080 verified working on TB323FU with ~20% active power
  * savings and 0 GPU/GMU errors):
  *   - drivers/gpu/drm/msm/adreno/a6xx_catalog.c (a840_ifpc_reglist_regs,
- *     a8xx_pwrup_reglist_regs, a8xx_dyn_pwrup_reglist_regs)
+ *     a840_pwrup_reglist_regs, a840_dyn_pwrup_reglist_regs)
  *   - drivers/gpu/drm/msm/adreno/a8xx_gpu.c (a8xx_patch_pwrup_reglist)
  *   - drivers/gpu/drm/msm/registers/adreno/{a6xx.xml,a6xx_gmu.xml} (A8XX)
  */
@@ -258,7 +258,7 @@ static const struct baldur_a840_dyn_reg baldur_a840_dyn_regs[BALDUR_A840_DYN_ENT
 	{ 0x8e50u, 0x02u }, /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_EN */
 };
 
-/* Pack A840 CP_ME_INIT pwrup_reglist into `out` (at least 1852 B, 4-byte aligned).
+/* Pack A840 CP_ME_INIT pwrup_reglist into `out` (at least 2392 B, 4-byte aligned).
  * Matches Linux a8xx_patch_pwrup_reglist(): reads live GX state with aperture=0
  * for ifpc/pwrup lists and (pipe<<12)|(first_slice<<16) for dynamic triplets,
  * then writes pipe<<12 (broadcast across active slices) into triplet word[0]. */
@@ -311,7 +311,7 @@ baldur_a840_ifpc_pack_pwrup(
 		*cur++ = read_gpu(ctx, reg);
 	}
 
-	/* 3. dynamic_reglist (65 triplets grouped by pipe_id 1..7, matching Linux outer loop) */
+	/* 3. dynamic_reglist (110 triplets grouped by pipe_id 1..7, matching Linux outer loop) */
 	uint32_t dyn_count = 0u;
 	for (uint32_t pipe = 1u; pipe <= 7u; ++pipe) {
 		const uint32_t pbit = 1u << pipe;
@@ -335,6 +335,48 @@ baldur_a840_ifpc_pack_pwrup(
 	}
 	if (written_out) *written_out = total;
 	return 0;
+}
+
+/* Compare a newly sampled image to the CP restore buffer. Never read
+ * MMIO using addresses supplied by the buffer. Walk the fixed layout
+ * even if a device-updated count or an aperture word is unexpected. */
+struct baldur_a840_reg_delta {
+	uint32_t layout, values[3];
+	uint32_t aperture, reg, saved, live;
+};
+
+static inline struct baldur_a840_reg_delta
+baldur_a840_ifpc_diff(const uint32_t *saved, const uint32_t *live)
+{
+	struct baldur_a840_reg_delta d = {0};
+	d.layout = saved[3] != live[3];
+	uint32_t pos = 4;
+	const uint32_t counts[] = {BALDUR_A840_IFPC_REG_COUNT, BALDUR_A840_PWRUP_REG_COUNT,
+	                           BALDUR_A840_DYN_TRIPLET_COUNT};
+	for (unsigned group = 0; group < 3; ++group) {
+		for (unsigned i = 0; i < counts[group]; ++i) {
+			uint32_t aperture = 0;
+			if (group == 2) {
+				aperture = live[pos];
+				d.layout += saved[pos] != aperture;
+				++pos;
+			}
+			const uint32_t reg = live[pos];
+			d.layout += saved[pos] != reg;
+			++pos;
+			if (saved[pos] != live[pos]) {
+				if (!d.reg) {
+					d.aperture = aperture;
+					d.reg = reg;
+					d.saved = saved[pos];
+					d.live = live[pos];
+				}
+				++d.values[group];
+			}
+			++pos;
+		}
+	}
+	return d;
 }
 
 /* Load-gated OOB pause decision: hold OOB_GPU_SET during sustained active rendering

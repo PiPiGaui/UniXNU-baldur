@@ -280,39 +280,128 @@ static void flightStoreLive(volatile uint8_t *base, uint32_t r, const volatile B
 	}
 }
 
+/* The primary three words can share a bit error. Vote the three
+ * originals and the 24 staggered copies, undoing their encoding first. */
+template <typename CopyAt>
+static void flightSpreadVote(uint8_t *out, size_t len, CopyAt copyAt)
+{
+	constexpr unsigned count = kFlightRecReplicas * (1 + kLiveCopies);
+	static_assert(count & 1, "live vote must be odd");
+	const volatile uint8_t *src[count];
+	uint8_t invert[count];
+	unsigned n = 0;
+	for (unsigned r = 0; r < kFlightRecReplicas; ++r) {
+		for (unsigned k = 0; k <= kLiveCopies; ++k) {
+			src[n] = copyAt(r, k);
+			invert[n++] = k && !(k & 1) ? 0xff : 0;
+		}
+	}
+	for (size_t i = 0; i < len; ++i) {
+		uint8_t ones[8] = {};
+		for (unsigned j = 0; j < count; ++j) {
+			const uint8_t v = src[j][i] ^ invert[j];
+			for (unsigned bit = 0; bit < 8; ++bit) ones[bit] += (v >> bit) & 1;
+		}
+		out[i] = 0;
+		for (unsigned bit = 0; bit < 8; ++bit) if (ones[bit] > count / 2) out[i] |= 1U << bit;
+	}
+}
+
 static bool flightRestoreLive(volatile uint8_t *base, BaldurFlightRec &prev)
 {
-	/* Reconstruct only a recognizable live header. Never overwrite a panic,
-	 * raw panic tail, or cold start with a stale heartbeat. */
-	if (prev.magic != kFlightMagicLive || prev.version != kFlightVersion ||
+	/* A warm reboot changed 424c4652 to 024c4652 in the primary
+	 * majority. Allow a near match only for attempting reconstruction.
+	 * The result must still pass the complete live checksum. */
+	if (__builtin_popcount(prev.magic ^ kFlightMagicLive) > 2 ||
+	    __builtin_popcount(prev.version ^ kFlightVersion) > 1 ||
 	    prev.panic_flag || prev.panic_len) return false;
 	for (const auto &c : gFlightPrevCopies)
 		if (c.magic == kFlightMagicPanic || c.panic_flag == 1) return false;
 	uint8_t header[kLiveBytes];
-	constexpr unsigned count = kFlightRecReplicas * (1 + kLiveCopies);
-	static_assert(count & 1, "live vote must be odd");
-	for (uint32_t i = 0; i < kLiveBytes; ++i) {
-		uint8_t ones[8] = {};
-		auto vote = [&](uint8_t v) {
-			for (unsigned n = 0; n < 8; ++n) ones[n] += (v >> n) & 1;
-		};
-		for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
-			vote(reinterpret_cast<const uint8_t *>(&gFlightPrevCopies[r])[i]);
-			for (uint32_t k = 0; k < kLiveCopies; ++k) {
-				auto *copy = flightLiveAt(base, r, k);
-				vote(copy[i] ^ ((k & 1) ? 0xff : 0));
-			}
-		}
-		header[i] = 0;
-		for (unsigned n = 0; n < 8; ++n) if (ones[n] > count / 2) header[i] |= 1U << n;
-	}
+	flightSpreadVote(header, sizeof(header), [&](unsigned r, unsigned k) -> const volatile uint8_t * {
+		return k ? flightLiveAt(base, r, k - 1) : reinterpret_cast<const uint8_t *>(&gFlightPrevCopies[r]);
+	});
 	uint8_t saved[kLiveBytes];
 	memcpy(saved, &prev, sizeof(saved));
 	memcpy(&prev, header, sizeof(header));
-	if (prev.magic == kFlightMagicLive && !prev.panic_flag && !prev.panic_len &&
+	if (prev.magic == kFlightMagicLive && prev.version == kFlightVersion && !prev.panic_flag && !prev.panic_len &&
 	    flightValid(prev)) return true;
 	memcpy(&prev, saved, sizeof(saved));
 	return false;
+}
+
+/* IFPC labels are not monotonically numbered: stage 8 follows 2.
+ * Keep one entry per stage, apart from the heartbeat and panic data.
+ * Each GPU window is serialized by gpu_oob_lock. A reset while updating
+ * one stage leaves its predecessor intact. */
+constexpr uint32_t kPhaseBase = 0x2100;
+constexpr uint32_t kPhaseOrder[] = {0, 1, 2, 8, 3, 4, 5, 6, 7};
+constexpr unsigned kPhaseCount = sizeof(kPhaseOrder) / sizeof(kPhaseOrder[0]);
+struct GpuPhase {
+	uint32_t window, tag, tick, check;
+};
+struct GpuTrace {
+	uint32_t window, tag, mask, tick[kPhaseCount], pair[kFlightRecReplicas];
+};
+static_assert(kFlightRecReplicas == 3 && kPhaseBase >= sizeof(BaldurFlightRec) &&
+              kPhaseCount * sizeof(GpuPhase) <= 0x100 &&
+              kPhaseBase + 0x100 * kFlightRecReplicas <= kLiveBase, "IFPC slot overlap");
+
+static GpuTrace gPrevTrace;
+static uint32_t gGpuWindow;
+// A second region fits between each heartbeat copy and the next.
+// Keep the primary positions separate from the 24 shadow copies.
+constexpr unsigned kPhaseOffset = 0x100;
+constexpr unsigned kPhaseEnd = kPhaseOffset + kPhaseCount * sizeof(GpuPhase);
+static_assert(kPhaseOffset >= kLiveBytes && kPhaseEnd <= kLivePitch &&
+              kLiveBase + (kLiveCopies - 1) * kLivePitch +
+              (kFlightRecReplicas - 1) * 0x80U + kPhaseEnd <= kFlightRecSlotSize, "IFPC shadow overlap");
+static volatile GpuPhase *gpuPhaseAt(volatile uint8_t *base, unsigned r, unsigned i, unsigned k = 0)
+{
+	auto *addr = k ? flightLiveAt(base, r, k - 1) + kPhaseOffset :
+	                 base + r * kFlightRecStride + kPhaseBase + r * 0x100;
+	return reinterpret_cast<volatile GpuPhase *>(addr) + i;
+}
+static uint32_t gpuPhaseCheck(uint32_t window, uint32_t tag, uint32_t tick)
+{
+	return ~(window * 16777619u + (tag ^ (tick << 8 | tick >> 24)));
+}
+static bool gpuTag(uint32_t word)
+{
+	return (word & 0xfff80000U) == 0xa8400000U && (word & 15) <= 8;
+}
+static void gpuTraceRead(volatile uint8_t *base, GpuTrace &out)
+{
+	out = {};
+	for (unsigned r = 0; r < kFlightRecReplicas; ++r) {
+		const auto &rec = *flightReplicaAt(base, r);
+		const uint32_t tag = rec.reserved[0];
+		if (gpuTag(tag) && rec.reserved[1] == ~tag) out.pair[r] = tag;
+	}
+	for (unsigned i = 0; i < kPhaseCount; ++i) {
+		GpuPhase v;
+		flightSpreadVote(reinterpret_cast<uint8_t *>(&v), sizeof(v), [&](unsigned r, unsigned k) {
+			return reinterpret_cast<const volatile uint8_t *>(gpuPhaseAt(base, r, i, k));
+		});
+		const uint32_t window = v.window, tag = v.tag, tick = v.tick, check = v.check;
+		if (!window || window < out.window || !gpuTag(tag) || (tag & 15) != kPhaseOrder[i] ||
+		    check != gpuPhaseCheck(window, tag, tick)) continue;
+		if (out.window != window) {
+			out.window = window;
+			out.mask = 0;
+			memset(out.tick, 0, sizeof(out.tick));
+		}
+		out.tag = tag;
+		out.mask |= 1U << i;
+		out.tick[i] = tick;
+	}
+	// Older kernels only left complemented pairs. Never pick the
+	// first pair if two replicas disagree with it.
+	if (!out.window) {
+		const auto *p = out.pair;
+		if (p[0] && (p[0] == p[1] || p[0] == p[2])) out.tag = p[0];
+		else if (p[1] == p[2]) out.tag = p[1];
+	}
 }
 
 static void initFlightRecorderOnce() {
@@ -373,16 +462,8 @@ static void initFlightRecorderOnce() {
 		}
 	}
 
-	/* The IFPC pair is written independently of panic_text and its checksum.
-	 * Recover it even when the panic tail was torn by the warm reset. */
-	uint32_t ifpc = 0;
-	for (const auto &copy : gFlightPrevCopies) {
-		if (copy.reserved[1] == ~copy.reserved[0] &&
-		    (copy.reserved[0] & 0xfff80000u) == 0xa8400000u) {
-			ifpc = copy.reserved[0];
-			break;
-		}
-	}
+	gpuTraceRead(gFlightWin.va, gPrevTrace);
+	const uint32_t ifpc = gPrevTrace.tag;
 	const uint32_t mag = prev.magic;
 	const uint32_t ver = prev.version;
 	const bool maybePanic = (mag == kFlightMagicPanic) || (__builtin_popcount(mag ^ kFlightMagicPanic) <= 4) ||
@@ -458,7 +539,7 @@ static void initFlightRecorderOnce() {
 		    prev.panic_len <= kFlightPanicCap ? flightChecksumParts(prev, prev.panic_text, prev.panic_len) : 0U,
 		    prev.panic_len, ifpc);
 	} else {
-		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x", mag);
+		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x ifpc=%08x", mag, ifpc);
 	}
 
 	/* Arm all 3 live replicas atomically with a valid initial checksum (BSS scratch, never stack). */
@@ -467,10 +548,14 @@ static void initFlightRecorderOnce() {
 	prev.version = kFlightVersion;
 	prev.checksum = flightChecksumParts(prev, prev.panic_text, 0U);
 	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		for (unsigned i = 0; i < kPhaseCount; ++i)
+			for (unsigned k = 0; k <= kLiveCopies; ++k)
+				gpuPhaseAt(gFlightWin.va, r, i, k)->window = k && !(k & 1) ? ~0U : 0;
 		flightWriteReplica(flightReplicaAt(gFlightWin.va, r), prev, sizeof(BaldurFlightRec));
 		flightStoreLive(gFlightWin.va, r, flightReplicaAt(gFlightWin.va, r));
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
+	gGpuWindow = 0;
 	__atomic_store_n(&gFlightBase, gFlightWin.va, __ATOMIC_RELEASE);
 	__atomic_store_n(&gFlightRec, flightReplicaAt(gFlightWin.va, 0U), __ATOMIC_RELEASE);
 }
@@ -1120,8 +1205,25 @@ bool readSmemPon403(uint32_t *lo, uint32_t *hi, uint32_t *szOut, const char **sr
 extern "C" int baldur_ifpc_mark(uint32_t word)
 {
 	auto *base = __atomic_load_n(&gFlightBase, __ATOMIC_ACQUIRE);
-	if (!base) return 0;
+	if (!base || !gpuTag(word)) return 0;
+	unsigned i = 0;
+	while (i < kPhaseCount && kPhaseOrder[i] != (word & 15)) ++i;
+	if (i == kPhaseCount) return 0;
+	if (!i) ++gGpuWindow;
+	if (!gGpuWindow) return 0;
+	uint64_t stamp;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(stamp) :: "memory");
+	const uint32_t tick = (uint32_t)stamp;
+	const uint32_t check = gpuPhaseCheck(gGpuWindow, word, tick);
 	for (uint32_t r = 0; r < kFlightRecReplicas; ++r) {
+		for (unsigned k = 0; k <= kLiveCopies; ++k) {
+			auto *p = gpuPhaseAt(base, r, i, k);
+			const uint32_t inv = k && !(k & 1) ? ~0U : 0;
+			p->window = gGpuWindow ^ inv;
+			p->tag = word ^ inv;
+			p->tick = tick ^ inv;
+			p->check = check ^ inv;
+		}
 		auto *rec = flightReplicaAt(base, r);
 		rec->reserved[0] = word;
 		rec->reserved[1] = ~word;
@@ -1314,6 +1416,33 @@ baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring
 }
 
 #ifdef KERNEL
+static int
+baldur_ifpc_trace_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	auto *base = __atomic_load_n(&gFlightBase, __ATOMIC_ACQUIRE);
+	if (!base) return ENXIO;
+	GpuTrace current;
+	gpuTraceRead(base, current);
+	uint64_t hz;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+	char text[576];
+	size_t used = 0;
+	for (unsigned i = 0; i < 2; ++i) {
+		const auto &v = i ? current : gPrevTrace;
+		const auto *t = v.tick;
+		const int n = snprintf(text + used, sizeof(text) - used,
+		    "%s=%08x window=%u mask=%x pairs=%08x/%08x/%08x hz=%u ticks=%x/%x/%x/%x/%x/%x/%x/%x/%x",
+		    i ? " live" : "prev", v.tag, v.window, v.mask, v.pair[0], v.pair[1], v.pair[2],
+		    (uint32_t)hz, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]);
+		if (n < 0 || (size_t)n >= sizeof(text) - used) return EOVERFLOW;
+		used += (size_t)n;
+	}
+	return SYSCTL_OUT(req, text, used + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_ifpc_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, baldur_ifpc_trace_read, "A", "Previous and live IFPC window in stage order 0/1/2/8/3/4/5/6/7");
+
 static int
 baldur_last_flight_read SYSCTL_HANDLER_ARGS
 {
