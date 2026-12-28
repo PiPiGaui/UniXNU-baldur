@@ -560,8 +560,15 @@ struct BaldurVmJob {
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {
-	const uint32_t known = BALDUR_VM_PAGED | BALDUR_VM_POLL | BALDUR_VM_SEGMENTS | BALDUR_VM_NO_FLOOR;
-	if ((in.flags & BALDUR_VM_SEGMENTS) && !(in.flags & BALDUR_VM_PAGED)) return false;
+	const uint32_t known = BALDUR_VM_PAGED | BALDUR_VM_POLL | BALDUR_VM_SEGMENTS |
+	                       BALDUR_VM_NO_FLOOR | BALDUR_VM_RTOS;
+	const bool os = (in.flags & BALDUR_VM_RTOS) != 0;
+	const bool tagged = in.imageBytes >= 8 && !memcmp(in.image, BALDUR_VM_RTOS_TAG, 8);
+	if (os != tagged) return false;
+	if (os) {
+		if (!(in.flags & BALDUR_VM_SEGMENTS) || (in.flags & BALDUR_VM_PAGED) ||
+		    in.imageBytes < 12) return false;
+	} else if ((in.flags & BALDUR_VM_SEGMENTS) && !(in.flags & BALDUR_VM_PAGED)) return false;
 	return in.version == BALDUR_VM_ABI && !(in.flags & ~known) &&
 	       in.imageBytes >= 4U &&
 	       in.imageBytes <= BALDUR_VM_IMAGE && in.inputBytes <= BALDUR_VM_IO;
@@ -620,6 +627,16 @@ static inline void baldur_vm_pages(uint8_t *data, bool segments)
 
 static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
 {
+	memcpy(data + kAppText, in.image, in.imageBytes);
+	memcpy(data + kAppInput, in.input, in.inputBytes);
+	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
+	if (in.flags & BALDUR_VM_RTOS) {
+		// RM starts at the parcel base. Branch directly to the guest OS
+		// without installing the EL0 monitor, vectors or stage-1 tables.
+		const uint32_t branch = 0x14000000U | (kAppText >> 2);
+		memcpy(data, &branch, sizeof(branch));
+		return;
+	}
 	memcpy(data, kAppMonitor, sizeof(kAppMonitor));
 	for (uint32_t i = 0; i < 16; ++i) {
 		const uint32_t pc = kGuestVector + 128 * i;
@@ -627,9 +644,6 @@ static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
 		const uint32_t insn = 0x14000000U | (((target - pc) >> 2) & 0x03ffffffU);
 		memcpy(data + pc, &insn, sizeof(insn));
 	}
-	memcpy(data + kAppText, in.image, in.imageBytes);
-	memcpy(data + kAppInput, in.input, in.inputBytes);
-	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
 	const uint32_t paged = in.flags & BALDUR_VM_PAGED;
 	memcpy(data + kBaldurGuestMailbox + 48, &paged, sizeof(paged));
 	if (paged) baldur_vm_pages(data, (in.flags & BALDUR_VM_SEGMENTS) != 0);
@@ -641,11 +655,21 @@ static inline bool baldur_vm_result(BaldurVmJob &job, const uint32_t *box, uint3
 	job.sctlr = box[13];
 	if (box[12] != (job.in.flags & BALDUR_VM_PAGED) ||
 	    ((job.in.flags & BALDUR_VM_PAGED) && (job.sctlr & 0x1005U) != 0x1005U)) return false;
-	if (box[0] != input || box[1] != 4 || !box[3] || box[7] != 0 ||
-	    box[8] != job.in.inputBytes || box[9] != ~input ||
-	    !(box[10] & 2U) || !(box[11] & (1U << 27)) ||
-	    n > BALDUR_VM_IO || (reason && n)) return false;
-	switch (reason) {
+	if (box[0] != input || box[1] != 4 || !box[3] || box[8] != job.in.inputBytes ||
+	    box[9] != ~input || n > BALDUR_VM_IO || (reason && n)) return false;
+	const bool gic = (box[10] & 2U) && (box[11] & (1U << 27));
+	if (job.in.flags & BALDUR_VM_RTOS) {
+		// Failures before the scheduler starts can originate at EL1h,
+		// before the virtual GIC has been configured.
+		if (reason == BALDUR_VM_EXCEPTION) {
+			if ((box[7] != 4 && box[7] != 5) || !detail) return false;
+		} else {
+			const uint32_t irqs = detail >> 16, wakes = (detail >> 8) & 255U, blocks = detail & 255U;
+			if (reason != BALDUR_VM_RETURNED || box[7] != 4 || !gic ||
+			    !box[5] || !blocks || irqs < wakes || wakes < blocks) return false;
+		}
+	} else if (box[7] || !gic) return false;
+	else switch (reason) {
 	case BALDUR_VM_RETURNED:
 	case BALDUR_VM_OVERFLOW:
 		if (detail != 0x5600176dU) return false;

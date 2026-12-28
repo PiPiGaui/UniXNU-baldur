@@ -40,7 +40,7 @@ static int read_image(FILE *file, struct BaldurVmRequest *req)
 	uint8_t magic[4];
 	if (fread(magic, 1, 4, file) != 4 || fseek(file, 0, SEEK_SET)) return 0;
 	if (memcmp(magic, "\177ELF", 4)) {
-		if (!memcmp(magic, "\xcf\xfa\xed\xfe", 4)) return 0;
+		if ((req->flags & BALDUR_VM_RTOS) || !memcmp(magic, "\xcf\xfa\xed\xfe", 4)) return 0;
 		req->imageBytes = read_all(file, req->image, sizeof(req->image));
 		return req->imageBytes >= 4;
 	}
@@ -65,7 +65,11 @@ static int read_image(FILE *file, struct BaldurVmRequest *req)
 		// the gap between segments and BSS beyond the file-backed data.
 		if (p->file) req->imageBytes = off + (uint32_t)p->file;
 	}
-	req->flags |= BALDUR_VM_PAGED | BALDUR_VM_SEGMENTS;
+	const int rtos = (req->flags & BALDUR_VM_RTOS) != 0;
+	if (rtos != (ph[0].file >= 8 && !memcmp(req->image, BALDUR_VM_RTOS_TAG, 8))) return 0;
+	if (rtos && ph[0].file < 12) return 0;
+	req->flags |= BALDUR_VM_SEGMENTS;
+	if (!rtos) req->flags |= BALDUR_VM_PAGED;
 	return 1;
 }
 
@@ -75,12 +79,13 @@ int main(int argc, char **argv)
 	int arg = 1;
 	for (; arg < argc; ++arg) {
 		if (!strcmp(argv[arg], "--paged")) flags |= BALDUR_VM_PAGED;
+		else if (!strcmp(argv[arg], "--rtos")) flags |= BALDUR_VM_RTOS;
 		else if (!strcmp(argv[arg], "--poll")) flags |= BALDUR_VM_POLL;
 		else if (!strcmp(argv[arg], "--no-floor")) flags |= BALDUR_VM_NO_FLOOR;
 		else break;
 	}
-	if (arg + 1 != argc) {
-		fprintf(stderr, "Usage: %s [--paged] [--poll] [--no-floor] guest.bin|guest.elf <input >output\n", argv[0]);
+	if (arg + 1 != argc || ((flags & BALDUR_VM_RTOS) && (flags & BALDUR_VM_PAGED))) {
+		fprintf(stderr, "Usage: %s [--paged|--rtos] [--poll] [--no-floor] guest.bin|guest.elf <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;
@@ -93,7 +98,7 @@ int main(int argc, char **argv)
 	const int valid = read_image(image, &request);
 	fclose(image);
 	if (!valid) {
-		fprintf(stderr, "Expected a flat AArch64 image or a static ELF linked with guest-paged.ld\n");
+		fprintf(stderr, "Expected a flat AArch64 image or a static ELF linked with guest-paged.ld (use --rtos for BRT1)\n");
 		return 2;
 	}
 	request.inputBytes = read_all(stdin, request.input, sizeof(request.input));
@@ -104,15 +109,20 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	uint64_t end = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+	const int os = (flags & BALDUR_VM_RTOS) != 0;
 	if (length != sizeof(reply) || reply.version != BALDUR_VM_ABI ||
-	    reply.outputBytes > BALDUR_VM_IO || reply.currentEL != 4 || reply.origin || !reply.hz) {
+	    reply.outputBytes > BALDUR_VM_IO || reply.currentEL != 4 || !reply.hz ||
+	    (os ? !(reply.origin == 4 || (reply.reason == BALDUR_VM_EXCEPTION && reply.origin == 5)) :
+	          reply.origin != 0)) {
 		fprintf(stderr, "Invalid guest reply\n");
 		return 1;
 	}
-	fprintf(stderr, "guest_el=1 task_el=0 reason=%u detail=%08x input=%u output=%u hz=%u ticks=%u host_us=%llu\n",
-	    reply.reason, reply.detail, request.inputBytes, reply.outputBytes, reply.hz, reply.ticks,
+	fprintf(stderr, "guest_el=1 task_el=%u reason=%u detail=%08x input=%u output=%u hz=%u ticks=%u host_us=%llu\n",
+	    reply.origin >> 2, reply.reason, reply.detail, request.inputBytes, reply.outputBytes, reply.hz, reply.ticks,
 	    (unsigned long long)((end - start) / 1000U));
 	if (reply.reason) return 3;
+	if (os) fprintf(stderr, "rtos irqs=%u wakes=%u blocks=%u\n",
+	                reply.detail >> 16, reply.detail >> 8 & 255U, reply.detail & 255U);
 	if (fwrite(reply.output, 1, reply.outputBytes, stdout) != reply.outputBytes || fflush(stdout)) {
 		perror("stdout");
 		return 1;

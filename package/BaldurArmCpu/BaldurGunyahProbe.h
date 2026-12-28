@@ -421,11 +421,12 @@ struct BaldurRmProbe {
 			         irq.hz, irq.ctl, irq.ticks, irq.iar, irq.count, irq.origin, irq.gicd, irq.enable);
 		if (mode == 8 && written > 0 && static_cast<size_t>(written) < cap)
 			snprintf(buf + written, cap - written,
-			         " hz=%u ticks=%u reason=%u detail=%x origin=%x image_bytes=%u input_bytes=%u output_bytes=%u paged=%u sctlr=%x segments=%u",
+			         " hz=%u ticks=%u reason=%u detail=%x origin=%x image_bytes=%u input_bytes=%u output_bytes=%u paged=%u sctlr=%x segments=%u%s",
 			         app->out.hz, app->out.ticks, app->out.reason, app->out.detail, app->out.origin,
 			         app->in.imageBytes, app->in.inputBytes, app->out.outputBytes,
 			         app->in.flags & BALDUR_VM_PAGED, app->sctlr,
-			         (app->in.flags & BALDUR_VM_SEGMENTS) ? 1U : 0U);
+			         (app->in.flags & BALDUR_VM_SEGMENTS) ? 1U : 0U,
+			         (app->in.flags & BALDUR_VM_RTOS) ? " rtos=1" : "");
 		if (phase == Idle) app = nullptr;
 		return rc;
 	}
