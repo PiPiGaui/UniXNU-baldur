@@ -205,13 +205,15 @@ static bool verifyOne(const Clip *clip, OSType format, CVPixelBufferRef buf, CMT
     return r.decoded == 1 && !r.errors && !r.badPTS && !r.badY && !r.badUV;
 }
 
-// A direct mid-GOP AVPlayer seek may acknowledge the request but return
-// the next sync sample. Start at the preceding keyframe and play forward.
-// A completed seek alone never counts as a match.
-static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput *output, const Clip *clip, OSType format)
+// 'locate' plays forward from a keyframe. 'direct' and 'all' request the
+// exact non-sync sample while paused. A completion alone never counts.
+static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput *output,
+                   const Clip *clip, OSType format, const char *action)
 {
     const int targets[] = {17, 259, 61, 359, 123, 59, 197, 1, 311, 119, 241, 178};
-    const int total = sizeof(targets) / sizeof(*targets);
+    const bool direct = strcmp(action, "locate") != 0;
+    const bool all = !strcmp(action, "all");
+    const int total = all ? Frames - Frames / GOP : (int)(sizeof(targets) / sizeof(*targets));
     int good = 0, cancelled = 0;
     // Allow both player and output to start before the first discontinuity.
     [player playImmediatelyAtRate:1];
@@ -225,8 +227,10 @@ static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput
         }
     }
     [player pause];
-    for (int n = 0; n < total; ++n) {
-        int target = targets[n];
+    for (int n = 0; n < total; ++n) @autoreleasepool {
+        // 137 is coprime to 354. Skip the six keyframes.
+        const int slot = (16 + n * 137) % total;
+        int target = all ? slot + 1 + slot / (GOP - 1) : targets[n];
         CFArrayRef a = CMSampleBufferGetSampleAttachmentsArray(clip->samples[target], false);
         if (!a || !CFArrayGetCount(a) ||
             CFDictionaryGetValue(CFArrayGetValueAtIndex(a, 0), kCMSampleAttachmentKey_NotSync) != kCFBooleanTrue)
@@ -242,18 +246,18 @@ static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput
             }];
             [item cancelPendingSeeks];
         }
-        CMTime key = CMTimeMake(target - target % GOP, 30);
+        CMTime key = direct ? time : CMTimeMake(target - target % GOP, 30);
         [player seekToTime:key toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
        completionHandler:^(BOOL ok) {
             dispatch_async(dispatch_get_main_queue(), ^{ complete = ok; });
         }];
         while ((complete < 0 || previous < 0) && now() - begin < 5) pump();
         if (complete != 1 || previous < 0) return false;
-        [player playImmediatelyAtRate:1];
+        if (!direct) [player playImmediatelyAtRate:1];
         CMTime actual = kCMTimeInvalid;
         CVPixelBufferRef buf = NULL;
         while (!buf && now() - begin < 5) {
-            CMTime cursor = player.currentTime;
+            CMTime cursor = direct ? time : player.currentTime;
             if ([output hasNewPixelBufferForItemTime:cursor])
                 buf = [output copyPixelBufferForItemTime:cursor itemTimeForDisplay:&actual];
             if (buf && (!CMTIME_IS_NUMERIC(actual) || CMTimeCompare(actual,time))) {
@@ -264,7 +268,8 @@ static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput
         }
         [player pause];
         double elapsed = now() - begin;
-        printf("key=%d ", target - target % GOP);
+        if (direct) printf("request=%d ", target);
+        else printf("key=%d ", target - target % GOP);
         if (n >= total / 2 && previous == 0) ++cancelled;
         bool ok = verifyOne(clip, format, buf, actual, target);
         if (buf) CFRelease(buf);
@@ -274,7 +279,7 @@ static bool locate(AVPlayer *player, AVPlayerItem *item, AVPlayerItemVideoOutput
         if (!ok) break;
         ++good;
     }
-    printf("test=locate verified=%d/%d cancelled=%d/%d\n", good, total, cancelled, total / 2);
+    printf("test=%s verified=%d/%d cancelled=%d/%d\n", action, good, total, cancelled, total / 2);
     return good == total && cancelled == total / 2;
 }
 
@@ -332,8 +337,9 @@ static bool play(AVPlayer *player, AVPlayerItemVideoOutput *output, const Clip *
     return count == clip->count && !invalid && checked == 3;
 }
 
-static bool playerTest(const char *path, const Clip *clip, OSType format, bool playback)
+static bool playerTest(const char *path, const Clip *clip, OSType format, const char *action)
 {
+    const bool playback = !strcmp(action, "play");
     NSURL *url = [NSURL fileURLWithPath:@(path)];
     AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
     AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
@@ -357,7 +363,7 @@ static bool playerTest(const char *path, const Clip *clip, OSType format, bool p
         if (initial) CFRelease(initial);
     }
     bool ok = item.status == AVPlayerItemStatusReadyToPlay &&
-              (playback ? play(player, output, clip, format) : locate(player, item, output, clip, format));
+              (playback ? play(player, output, clip, format) : locate(player, item, output, clip, format, action));
     if (!ok) fprintf(stderr, "player=%ld error=%ld\n", (long)item.status, (long)item.error.code);
     [player pause];
     [item cancelPendingSeeks];
@@ -370,9 +376,10 @@ int main(int argc, const char *argv[])
 {
     @autoreleasepool {
         if (argc != 6 || (strcmp(argv[1], "seek") && strcmp(argv[1], "resize") &&
-                          strcmp(argv[1], "locate") && strcmp(argv[1], "play")) ||
+                          strcmp(argv[1], "locate") && strcmp(argv[1], "play") &&
+                          strcmp(argv[1], "direct") && strcmp(argv[1], "all")) ||
             (strcmp(argv[2], "8") && strcmp(argv[2], "10"))) {
-            fprintf(stderr, "usage: baldur-av1-probe seek|resize|locate|play 8|10 1080p.mp4 4k.mp4 reference.crc\n");
+            fprintf(stderr, "usage: baldur-av1-probe seek|resize|locate|play|direct|all 8|10 1080p.mp4 4k.mp4 reference.crc\n");
             return 2;
         }
         setbuf(stdout, NULL);
@@ -385,9 +392,9 @@ int main(int argc, const char *argv[])
         if (ok) {
             OSType format = !strcmp(argv[2], "8") ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :
                                                      kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-            if (!strcmp(argv[1], "locate") || !strcmp(argv[1], "play"))
-                ok = playerTest(argv[4], &large, format, !strcmp(argv[1], "play"));
-            else ok = run(&small, &large, format, !strcmp(argv[1], "resize"));
+            if (!strcmp(argv[1], "seek") || !strcmp(argv[1], "resize"))
+                ok = run(&small, &large, format, !strcmp(argv[1], "resize"));
+            else ok = playerTest(argv[4], &large, format, argv[1]);
         } else fprintf(stderr, "invalid AV1 clip, timing, sync sample or reference\n");
         for (int i = 0; i < small.count; ++i) if (small.samples[i]) CFRelease(small.samples[i]);
         for (int i = 0; i < large.count; ++i) if (large.samples[i]) CFRelease(large.samples[i]);
