@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176o](records/2026-12-27-r176o.md) A840 已按原厂顺序请求六路时钟，常开域门控参数读回正确。连续三轮接电 SS3 共 72 次返回无误，14 轮 Metal 共享读写无差异。GX 完整断电待验。
+**最近一次真机验证**　[R176p1](records/2026-12-27-r176p1.md) Y700 通过原厂 Gunyah 实跑 Linux 6.12.41，100 次启动、子进程校验、关机和内存回收均通过，主机往返中位数 34.829 毫秒。来宾单核 EL1，物理 EL2 仍属 Gunyah。
+
+**R176o 记录**　[R176o](records/2026-12-27-r176o.md) A840 已按原厂顺序请求六路时钟，常开域门控参数读回正确。连续三轮接电 SS3 共 72 次返回无误，14 轮 Metal 共享读写无差异。GX 完整断电待验。
 
 **R176n 记录**　[R176n](records/2026-12-27-r176n.md) 正常重启后，主心跳标志丢失四位仍恢复成功。两轮 GPU 阶段时间戳共 18/18 一致。八路时钟中，CXO_AON 与 AHB 的使能位仍读为 0。
 
@@ -634,7 +636,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176o](records/2026-12-27-r176o.md) The A840 driver now follows the six stock GPUCC requests. AO gating values read back correctly. Three AC-powered sleep cycles returned 72 times without error and all 14 Metal shared-memory runs matched. Full GX collapse remains unverified.
+**Last device test**　[R176p1](records/2026-12-27-r176p1.md) The Y700 booted Linux 6.12.41 under stock Gunyah. All 100 runs passed the child process checksum, shutdown and memory reclamation tests. Median host round trip was 34.829 ms. Linux runs at EL1 on one vCPU. Gunyah retains EL2.
+
+**R176o baseline**　[R176o](records/2026-12-27-r176o.md) The A840 driver now follows the six stock GPUCC requests. AO gating values read back correctly. Three AC-powered sleep cycles returned 72 times without error and all 14 Metal shared-memory runs matched. Full GX collapse remains unverified.
 
 **R176n baseline**　[R176n](records/2026-12-27-r176n.md) Recovered a heartbeat after four bits of its primary marker were lost. All 18 GPU timestamps matched across two restarts. CXO_AON and AHB still read back with their enable bits clear.
 

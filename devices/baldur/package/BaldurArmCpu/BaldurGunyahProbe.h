@@ -34,6 +34,7 @@ struct BaldurRmProbe {
 	int mode;
 	uint16_t seq, self, guest;
 	BaldurGuestRam ram;
+	BaldurGuestRam extra[kLinuxPieces - 1];
 	uint32_t handle, input;
 	uint64_t vcpu;
 	bool shared, running, resetNeeded, exited, resetDone, resetFailed;
@@ -128,7 +129,7 @@ struct BaldurRmProbe {
 	{
 		if (pending.msg && pending.msg != msg) return EBUSY;
 		if (!pending.msg) {
-			alignas(16) uint8_t request[64];
+			alignas(16) uint8_t request[240];
 			if (len > sizeof(request) - 8 || 8 + len > rm.tx_size) return EINVAL;
 			BaldurRmHeader h = {0x21, 1, ++seq, msg};
 			memcpy(request, &h, 8);
@@ -166,9 +167,37 @@ struct BaldurRmProbe {
 		return matches == 1 && vcpu != UINT64_MAX;
 	}
 
+	uint32_t ramSize() const
+	{
+		return mode == 3 ? 0x4000 : (mode == 9 ? kLinuxRam : kBaldurGuestBytes);
+	}
+
+	// Keep all regions of this guest in one SHARE and one config handle.
+	// Linux starts exactly at the second region. The mailbox, console and
+	// DT stay in the first, as for a single contiguous guest address space.
+	int shareRam(const BaldurRmOps &ops, const BaldurRmInfo &rm)
+	{
+		BaldurRmShare request;
+		if (!baldur_rm_share(&request, self, guest, ram.pa,
+		                     mode == 9 ? kBaldurGuestBytes : ramSize(), mode >= 4)) return EINVAL;
+		if (mode != 9) return call(ops, rm, kBaldurRmShare, &request, kBaldurShareBytes);
+		constexpr size_t end = offsetof(BaldurRmShare, attributes);
+		constexpr size_t len = kBaldurShareBytes + 16 * (kLinuxPieces - 1);
+		static_assert(len + 8 <= 240 && kLinuxEntry == kBaldurGuestBytes, "RM SHARE regions");
+		uint8_t packet[len] = {};
+		request.regionCount = kLinuxPieces;
+		memcpy(packet, &request, end);
+		for (size_t i = 0; i < kLinuxPieces - 1; ++i) {
+			const uint64_t range[2] = {extra[i].pa, kBaldurGuestBytes};
+			if (!range[0] || (range[0] & 0x3fff) || range[0] > UINT64_MAX - range[1]) return EINVAL;
+			memcpy(packet + end + i * sizeof(range), range, sizeof(range));
+		}
+		return call(ops, rm, kBaldurRmShare, packet, sizeof(packet));
+	}
+
 	int prepare(const BaldurRmOps &ops)
 	{
-		const size_t bytes = mode == 3 ? 0x4000 : kBaldurGuestBytes;
+		const size_t bytes = mode == 9 ? kBaldurGuestBytes : ramSize();
 		if (ram.owner) return 0;
 		int err = ops.allocate(&ram, bytes);
 		if (err) return err;
@@ -177,8 +206,23 @@ struct BaldurRmProbe {
 		if (mode == 3) {
 			memcpy(ram.data, &input, sizeof(input));
 		} else {
-			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
-			if (mode == 8) baldur_vm_prepare(ram.data, app->in);
+			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes,
+			                      mode == 9 ? &app->in : nullptr)) return EIO;
+			if (mode == 9) {
+				memcpy(ram.data, kLinuxBoot, sizeof(kLinuxBoot));
+				size_t copied = 0;
+				for (auto &r : extra) {
+					err = ops.allocate(&r, kBaldurGuestBytes);
+					if (err) return err;
+					const size_t left = app->in.imageBytes - copied;
+					const size_t n = left > kBaldurGuestBytes ? kBaldurGuestBytes : left;
+					if (n) memcpy(r.data, app->linuxImage + copied, n);
+					memset(r.data + n, 0, kBaldurGuestBytes - n);
+					ops.sync(r.data, kBaldurGuestBytes);
+					copied += n;
+				}
+				if (copied != app->in.imageBytes) return EINVAL;
+			} else if (mode == 8) baldur_vm_prepare(ram.data, app->in);
 			else if (mode >= 6) baldur_guest_task(ram.data, input, mode == 7);
 			else memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
 			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
@@ -201,7 +245,11 @@ struct BaldurRmProbe {
 			ops.sync(ram.data + kGuestOutput, kGuestWords * sizeof(uint32_t));
 			result = task.check(ram.data, box, input);
 		} else if (mode == 7) result = irq.check(box, input);
-		else if (mode == 8) {
+		else if (mode == 9) {
+			auto console = ram.data + kLinuxConsole;
+			ops.sync(console, kLinuxConsoleBytes);
+			result = !firstError && baldur_linux_result(*app, box, console, exitType);
+		} else if (mode == 8) {
 			result = !firstError && baldur_vm_result(*app, box, input);
 			if (result && app->out.outputBytes) {
 				ops.sync(ram.data + kAppOutput, app->out.outputBytes);
@@ -254,14 +302,11 @@ struct BaldurRmProbe {
 			prepareUs += static_cast<uint32_t>(ops.nowUs() - start);
 			if (rc) return rc;
 			*where = "share";
-			const uint32_t len = mode == 3 ? 0x4000 : kBaldurGuestBytes;
-			BaldurRmShare request;
-			if (!baldur_rm_share(&request, self, guest, ram.pa, len, mode >= 4)) return EINVAL;
-			rc = call(ops, rm, kBaldurRmShare, &request, kBaldurShareBytes);
+			rc = shareRam(ops, rm);
 			if (!rc) {
 				handle = word();
 				shared = true;
-				sharedBytes = len;
+				sharedBytes = ramSize();
 				phase = mode == 3 ? Reclaim : Configure;
 			}
 			break;
@@ -294,9 +339,12 @@ struct BaldurRmProbe {
 			rc = rpc(kBaldurRmStart);
 			if (!rc) { started = 1; running = true; phase = Run; }
 			break;
-		case Run:
+		case Run: {
 			*where = "vcpu";
-			for (; runs < (mode == 8 ? 1024U : 64U);) {
+			const uint64_t begin = mode == 9 ? ops.nowUs() : 0;
+			const uint32_t limit = mode == 9 ? 65536U : (mode == 8 ? 1024U : 64U);
+			while (runs < limit) {
+				if (mode == 9 && ops.nowUs() - begin >= 5000000U) break;
 				++runs;
 				runRc = ops.run(vcpu, &runState);
 				if (runRc) return EIO;
@@ -305,6 +353,7 @@ struct BaldurRmProbe {
 				if (runState) ops.pause(false);
 			}
 			return ETIMEDOUT;
+		}
 		case WaitExit:
 		case WaitStop:
 			*where = "wait-exit";
@@ -355,8 +404,10 @@ struct BaldurRmProbe {
 	int execute(const BaldurRmOps &ops, const BaldurRmInfo &rm, int requested,
 	            char *buf, size_t cap, BaldurVmJob *job = nullptr)
 	{
-		if (requested < 1 || requested > 8 || !buf || !cap ||
-		    (requested == 8) != (job != nullptr) || (job && !baldur_vm_valid(job->in))) return EINVAL;
+		if (requested < 1 || requested > 9 || !buf || !cap ||
+		    (requested >= 8) != (job != nullptr)) return EINVAL;
+		if (requested == 8 && !baldur_vm_valid(job->in)) return EINVAL;
+		if (requested == 9 && !baldur_linux_valid(*job)) return EINVAL;
 		if (phase != Idle && (requested != mode || app != job)) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
@@ -366,7 +417,7 @@ struct BaldurRmProbe {
 			app = job;
 			if (app) {
 				memset(&app->out, 0, sizeof(app->out));
-				app->sctlr = 0;
+				app->sctlr = app->bootArg = app->consoleBytes = 0;
 			}
 			phase = Query;
 		}
@@ -393,6 +444,10 @@ struct BaldurRmProbe {
 		if (phase == Idle) {
 			if (ram.owner) {
 				const uint64_t start = ops.nowUs();
+				for (auto &r : extra) {
+					if (r.owner) ops.free(&r);
+					r = {};
+				}
 				ops.free(&ram);
 				ram = {};
 				phaseUs[Release] += static_cast<uint32_t>(ops.nowUs() - start);
@@ -427,6 +482,11 @@ struct BaldurRmProbe {
 			         app->in.flags & BALDUR_VM_PAGED, app->sctlr,
 			         (app->in.flags & BALDUR_VM_SEGMENTS) ? 1U : 0U,
 			         (app->in.flags & BALDUR_VM_RTOS) ? " rtos=1" : "");
+		if (mode == 9 && written > 0 && static_cast<size_t>(written) < cap)
+			snprintf(buf + written, cap - written,
+			         " linux=1 regions=%u hz=%u image_bytes=%u input_bytes=%u output_bytes=%u console_bytes=%u boot_x0=%x sctlr=%x",
+			         kLinuxPieces, app->out.hz, app->in.imageBytes, app->in.inputBytes, app->out.outputBytes,
+			         app->consoleBytes, app->bootArg, app->sctlr);
 		if (phase == Idle) app = nullptr;
 		return rc;
 	}

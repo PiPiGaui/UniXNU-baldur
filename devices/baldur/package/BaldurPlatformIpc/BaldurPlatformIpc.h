@@ -203,6 +203,8 @@ struct BaldurVmRequest;
 struct BaldurVmReply;
 int      baldur_vm_run(const struct BaldurVmRequest *in, struct BaldurVmReply *out,
                        char *buf, size_t cap);
+int      baldur_linux_run(uint8_t **packet, size_t bytes, struct BaldurVmReply *out,
+                          char *buf, size_t cap);
 bool     baldur_poweroff_ready(void);
 int      baldur_power_mode_get(void); /* 0=auto, 1=low power, 2=high power */
 

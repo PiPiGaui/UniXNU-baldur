@@ -14,12 +14,18 @@ static constexpr size_t kBaldurGuestDtb = 0x100000;
 static constexpr uint32_t kBaldurGuestBase = 0x80000000U;
 static constexpr size_t kBaldurGuestDtBytes = 0x10000;
 
+/* Twelve host extents share one 24 MiB contiguous IPA range. */
+static constexpr uint32_t kLinuxPieces = 12;
+static constexpr uint32_t kLinuxRam = kLinuxPieces * kBaldurGuestBytes;
+static constexpr uint32_t kLinuxEntry = 2U << 20;
+static constexpr uint32_t kLinuxConsole = 0x20000, kLinuxConsoleBytes = 0x10000;
+
 static inline bool
-baldur_guest_fdt(uint8_t *dt, size_t bytes)
+baldur_guest_fdt(uint8_t *dt, size_t bytes, const BaldurVmRequest *boot = nullptr)
 {
 	if (!dt || bytes < kBaldurGuestDtBytes) return false;
 	const uint32_t names = 0x1000;
-	const uint32_t start = 56; // header + empty reserve map
+	const uint32_t start = boot ? 88 : 56; // header, reservations, zero terminator
 	uint32_t cursor = start, next = names;
 	bool ok = true;
 	auto be = [&](uint32_t offset, uint32_t n) {
@@ -51,10 +57,40 @@ baldur_guest_fdt(uint8_t *dt, size_t bytes)
 	auto cell = [&](const char *key, uint32_t value) { prop(key, 4); word(value); };
 	auto pair = [&](const char *key, uint32_t value) { prop(key, 8); word(0); word(value); };
 	memset(dt, 0, kBaldurGuestDtBytes);
+	// The loader and log are internal buffers within guest RAM. A static
+	// /reserved-memory child instead describes an independent RM parcel.
+	if (boot) {
+		be(44, kBaldurGuestBase); be(52, 0x10000);
+		be(60, kBaldurGuestBase + kLinuxConsole); be(68, kLinuxConsoleBytes);
+	}
 	node("");
 	cell("#address-cells", 2); cell("#size-cells", 2);
 	string("compatible", "linux,dummy-virt"); cell("interrupt-parent", 1);
-	node("chosen"); close();
+	node("chosen");
+	if (boot) {
+		string("bootargs", "rdinit=/init panic=1 loglevel=7 ramoops.mem_address=0x80020000 "
+		                  "ramoops.mem_size=65536 ramoops.console_size=65536 ramoops.record_size=0 "
+		                  "ramoops.pmsg_size=0 ramoops.ftrace_size=0");
+		const size_t n = boot->inputBytes;
+		if (n > BALDUR_LINUX_INPUT) return false;
+		if (n) {
+			prop("baldur,input", static_cast<uint32_t>(n));
+			if (n > names - cursor) return false;
+			memcpy(dt + cursor, boot->input, n);
+			cursor += (n + 3) & ~3U;
+		}
+	}
+	close();
+	if (boot) {
+		node("timer");
+		string("compatible", "arm,armv8-timer");
+		prop("always-on", 0);
+		prop("interrupts", 48);
+		// Architected PPIs. Gunyah supplies the virtual timer on INTID 27.
+		const uint32_t ppis[] = {13, 14, 11, 10};
+		for (auto ppi : ppis) { word(1); word(ppi); word(4); }
+		close();
+	}
 	node("cpus");
 	cell("#address-cells", 1); cell("#size-cells", 0);
 	node("cpu@0");
@@ -77,7 +113,7 @@ baldur_guest_fdt(uint8_t *dt, size_t bytes)
 	node("gunyah-vm-config");
 	string("image-name", "baldur-test"); string("os-type", "linux");
 	node("memory"); cell("#address-cells", 2); cell("#size-cells", 2);
-	pair("base-address", kBaldurGuestBase); pair("size-max", kBaldurGuestBytes);
+	pair("base-address", kBaldurGuestBase); pair("size-max", boot ? kLinuxRam : kBaldurGuestBytes);
 	close();
 	node("interrupts"); cell("config", 1); close();
 	node("vcpus"); string("affinity", "proxy"); close();
@@ -556,7 +592,84 @@ struct BaldurVmJob {
 	BaldurVmRequest in;
 	BaldurVmReply out;
 	uint32_t sctlr;
+	const uint8_t *linuxImage; // kernel-owned until RM is idle
+	uint32_t bootArg, consoleBytes;
 };
+
+/* Linux boot protocol, arm64 4 KiB, zero text offset, relocatable physical
+ * placement at +2 MiB. Image includes its own initramfs. */
+static inline bool baldur_linux_valid(const BaldurVmJob &job)
+{
+	const auto &in = job.in;
+	if (!job.linuxImage || in.version != BALDUR_VM_ABI ||
+	    in.inputBytes > BALDUR_LINUX_INPUT || in.imageBytes < 64 ||
+	    in.imageBytes > BALDUR_LINUX_IMAGE || (in.flags & ~(BALDUR_VM_POLL | BALDUR_VM_NO_FLOOR)))
+		return false;
+	uint64_t header[3];
+	memcpy(header, job.linuxImage + 8, sizeof(header));
+	return !memcmp(job.linuxImage + 56, "ARM\x64", 4) && !header[0] &&
+	       header[1] >= in.imageBytes && header[1] <= kLinuxRam - kLinuxEntry &&
+	       header[2] == 0xa;
+}
+
+/* RM enters at the RAM base. Preserve its x0 and the actual EL in the
+ * reserved page, then enter Linux with the configured in-place FDT. */
+static constexpr uint32_t kLinuxBoot[] = {
+	0xd5034fdf, // msr daifset,#0xf
+	0xd2b00004, // mov x4,#0x80000000
+	0x91401085, // add x5,x4,#0x4000
+	0xd5384246, // mrs x6,CurrentEL
+	0xb90004a6, // str w6,[x5,#4]
+	0xf90008a0, // str x0,[x5,#16]
+	0xd53be006, // mrs x6,cntfrq_el0
+	0xb9000ca6, // str w6,[x5,#12]
+	0xd5381006, // mrs x6,sctlr_el1
+	0xb90018a6, // str w6,[x5,#24]
+	0x91440080, // add x0,x4,#0x100000
+	0xb9400006, // ldr w6,[x0]
+	0xb90008a6, // str w6,[x5,#8]
+	0xaa1f03e1, // mov x1,xzr
+	0xaa1f03e2, // mov x2,xzr
+	0xaa1f03e3, // mov x3,xzr
+	0x91480084, // add x4,x4,#0x200000
+	0xd5033f9f, // dsb sy
+	0xd5033fdf, // isb
+	0xd61f0080, // br x4
+};
+static_assert(kBaldurGuestBase == 0x80000000 && kBaldurGuestMailbox == 0x4000 &&
+              kBaldurGuestDtb == 0x100000 && kLinuxEntry == 0x200000 &&
+              kLinuxConsole == 0x20000 && kLinuxConsoleBytes == 65536 &&
+              kLinuxConsole + kLinuxConsoleBytes <= kBaldurGuestDtb &&
+              kBaldurGuestDtb + kBaldurGuestDtBytes <= kLinuxEntry, "Linux guest layout");
+
+/* Linux persistent_ram_buffer with ECC off. Only read after RECLAIM.
+ * Preserve the newest bytes even when the console has wrapped. */
+static inline bool baldur_linux_result(BaldurVmJob &job, const uint32_t *box,
+                                       const uint8_t *console, uint32_t exitType)
+{
+	job.bootArg = box[4];
+	job.sctlr = box[6];
+	auto &out = job.out;
+	out.version = BALDUR_VM_ABI;
+	out.currentEL = box[1];
+	out.hz = box[3];
+	out.origin = 4;
+	out.detail = exitType;
+	uint32_t h[3];
+	memcpy(h, console, sizeof(h));
+	const uint32_t cap = kLinuxConsoleBytes - sizeof(h);
+	const uint32_t start = h[1], len = h[2];
+	job.consoleBytes = len;
+	if (box[2] != 0xedfe0dd0u || !box[3] || h[0] != 0x43474244 ||
+	    !len || len > cap || start >= cap || (len < cap && start != len)) return false;
+	const uint32_t n = len < BALDUR_VM_IO ? len : BALDUR_VM_IO;
+	const uint32_t pos = (cap + start - n) % cap;
+	const uint32_t first = n < cap - pos ? n : cap - pos;
+	memcpy(out.output, console + sizeof(h) + pos, first);
+	memcpy(out.output + first, console + sizeof(h), n - first);
+	out.outputBytes = n;
+	return true;
+}
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {

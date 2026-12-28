@@ -21,6 +21,16 @@
 #define BALDUR_VM_IO 16384U
 #define BALDUR_VM_CTL "hw.baldur_vm_run"
 
+/* Separate variable-length request. The flat little-endian arm64 Image
+ * immediately follows the header. The reply contains the console tail. */
+#define BALDUR_LINUX_CTL "hw.baldur_vm_linux"
+#define BALDUR_LINUX_INPUT 1024U
+#define BALDUR_LINUX_IMAGE (8U << 20)
+struct BaldurLinuxRequest {
+	uint32_t version, imageBytes, inputBytes, flags;
+	uint8_t input[BALDUR_LINUX_INPUT];
+};
+
 enum {
 	BALDUR_VM_RETURNED = 0, BALDUR_VM_TIMER = 1,
 	BALDUR_VM_EXCEPTION = 2, BALDUR_VM_OVERFLOW = 3

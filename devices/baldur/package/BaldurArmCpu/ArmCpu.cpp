@@ -1125,6 +1125,43 @@ extern "C" int baldur_vm_run (const BaldurVmRequest *in, BaldurVmReply *out, cha
   return rc;
 }
 
+// A pending operation owns the original request until VMID release. The
+// same lock as baldur_vm_run serializes its lifetime and exact retries.
+extern "C" int baldur_linux_run (uint8_t **packet, size_t bytes, BaldurVmReply *out,
+                                  char *b, size_t cap)
+{
+  static BaldurVmJob job;
+  static uint8_t *saved;
+  if (!packet || !*packet || !out || !b || !cap || bytes < sizeof (BaldurLinuxRequest)) return EINVAL;
+  const auto &in = *reinterpret_cast<const BaldurLinuxRequest *> (*packet);
+  if (in.imageBytes != bytes - sizeof (in) || in.inputBytes > BALDUR_LINUX_INPUT) return EINVAL;
+  if (rmProbe.phase != BaldurRmProbe::Idle) {
+    if (rmProbe.mode != 9 || !saved || job.in.imageBytes != in.imageBytes ||
+        memcmp (saved, *packet, bytes)) return EBUSY;
+  } else {
+    job.in.version = in.version;
+    job.in.flags = in.flags;
+    job.in.inputBytes = in.inputBytes;
+    job.in.imageBytes = in.imageBytes;
+    memcpy (job.in.input, in.input, in.inputBytes);
+    job.linuxImage = *packet + sizeof (in);
+    if (!baldur_linux_valid (job)) {
+      memset (&job, 0, sizeof (job));
+      return EINVAL;
+    }
+    saved = *packet;
+    *packet = nullptr;
+  }
+  const int rc = rmInvoke (9, b, cap, &job);
+  if (rmProbe.phase == BaldurRmProbe::Idle) {
+    if (!rc) memcpy (out, &job.out, sizeof (*out));
+    IOFreeData (saved, bytes);
+    saved = nullptr;
+    memset (&job, 0, sizeof (job));
+  }
+  return rc;
+}
+
 extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));
 
 static uint32_t c4Ready;
