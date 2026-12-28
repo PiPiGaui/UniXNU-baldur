@@ -77,6 +77,8 @@ Use trusted freestanding programs only. By default the monitor and program share
 
 With `--paged`, the monitor enables stage 1 translation, instruction cache and data cache for the guest. It uses 4 KiB guest pages on the 16 KiB XNU host. The EL0 program and return stub are read-only and executable. The input is read-only. Use the 64 KiB stack and output buffer for writable data. Writable globals and BSS are unsupported. The monitor and its mailbox are privileged, and the page tables have no guest virtual mapping. The driver checks the actual M, C and I bits reported in `hw.baldur_rm_status`.
 
+The driver takes the RX interrupt number from the Gunyah information area and requests an edge-triggered route. Only the caller reads queue messages. A sequence check closes the gap between an empty receive and blocking. A 1 ms timeout keeps the timed retry path available. The optional `--poll` flag selects the old fixed 1 ms wait per empty receive for that request, with either guest memory mode. It does not detach an already registered interrupt. The diagnostic reports `rx_intid` (zero for polling), route, delivered edges, blocking attempts, changes before blocking and timeout counts.
+
 For a second example, compile `guest-filter.c` using the same commands in place of `guest-hello.c`. It processes a grayscale image with 128 pixels per row and up to 128 rows.
 
 SPDX-License-Identifier: BSD-2-Clause-Patent (see `LICENSE`).

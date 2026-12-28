@@ -687,7 +687,7 @@ static BaldurRmProbe probe;
 static const BaldurRmInfo queues = {992,993,8,240,8,240,14,15};
 static uint8_t memory[kBaldurGuestBytes];
 static BaldurRmHeader req;
-static unsigned allocations, shares, resets, releases, delay, fragment;
+static unsigned allocations, shares, resets, releases, delay, fragment, rxWaits;
 static bool denied, failReclaim, failInit, isShared, alive, inUse;
 static bool damageWord, wrongOrigin, timerEarly;
 static bool wrongIrq;
@@ -844,13 +844,14 @@ static void unpin(BaldurGuestRam *) {
     inUse = false;
 }
 static void check() {
-    const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},[](){}};
+    const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
+                             [](bool receive) {if (receive) ++rxWaits;}};
     char status[512];
     auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
     assert(!test(1) && !allocations);
     assert(!test(2) && allocations == 1 && releases == 1);
     delay = 500;
-    assert(test(3) == ETIMEDOUT && inUse && isShared);
+    assert(test(3) == ETIMEDOUT && inUse && isShared && rxWaits == 500);
     assert(test(2) == EBUSY && test(1) == EBUSY);
     failReclaim = true;
     assert(test(3) == EIO && inUse && isShared && shares == 1);
@@ -883,8 +884,12 @@ static void check() {
     memcpy(job.in.input, "input",5);
     auto app = [&]() {return probe.execute(ops,queues,8,status,sizeof(status),&job);};
     assert(!app() && probe.verified && job.out.outputBytes == 6 && !memcmp(job.out.output,"result",6));
-    job.in.flags = 2;
+    job.in.flags = 4;
     assert(app() == EINVAL && allocations == releases);
+    job.in.flags = BALDUR_VM_POLL;
+    assert(!app() && probe.verified && !job.sctlr && strstr(status,"paged=0"));
+    job.in.flags = BALDUR_VM_PAGED | BALDUR_VM_POLL;
+    assert(!app() && probe.verified && job.sctlr == 0x1005 && strstr(status,"paged=1"));
     job.in.flags = BALDUR_VM_PAGED;
     assert(!app() && probe.verified && job.sctlr == 0x1005 && strstr(status,"paged=1 sctlr=1005"));
     damageWord = true;

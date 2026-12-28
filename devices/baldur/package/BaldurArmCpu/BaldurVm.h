@@ -8,6 +8,7 @@
  * EL0 using the stock Gunyah hypervisor. No host or VM pointers in the ABI. */
 #define BALDUR_VM_ABI 1U
 #define BALDUR_VM_PAGED 1U
+#define BALDUR_VM_POLL 2U  /* host only, use the original timed RX polling */
 #define BALDUR_VM_IMAGE 32768U
 #define BALDUR_VM_IO 16384U
 #define BALDUR_VM_CTL "hw.baldur_vm_run"

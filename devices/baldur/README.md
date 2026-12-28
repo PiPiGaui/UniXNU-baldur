@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176e](records/2026-12-27-r176e.md) Gunyah 来宾已支持分页和缓存。同一程序的 50 对图像输出全部相符，主机往返中位耗时由 22.587 ms 降至 13.257 ms。A840 持电时 12 次 GX 停流握手通过，完整断电待解。
+**最近一次真机验证**　[R176f](records/2026-12-27-r176f.md) Gunyah 资源管理器收包改用中断。相同分页程序 50 对测试中，主机往返中位耗时从 13.012 ms 降到 2.372 ms，49 对更快，100 份输出全部相符。A840 保持供电。
+
+**R176e 记录**　[R176e](records/2026-12-27-r176e.md) Gunyah 来宾已支持分页和缓存。同一程序的 50 对图像输出全部相符，主机往返中位耗时由 22.587 ms 降至 13.257 ms。A840 持电时 12 次 GX 停流握手通过，完整断电待解。
 
 **R176d 记录**　[R176d](records/2026-12-27-r176d.md) Y700 已能从命令行提交独立 AArch64 来宾程序。原厂 Gunyah 虚拟机内完成中文回传和 128×128 灰度图处理各 50 次，结果逐字节相符。XNU 仍在 EL1，未接通苹果 Hypervisor.framework。
 
@@ -614,7 +616,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176e](records/2026-12-27-r176e.md) Gunyah guest paging and caches reduced median host round trips from 22.587 ms to 13.257 ms in 50 paired image tests. All outputs matched. Twelve GX traffic halt handshakes passed with power held. GX collapse remains open.
+**Last device test**　[R176f](records/2026-12-27-r176f.md) Interrupt-driven Gunyah RM receive reduced median host round trips from 13.012 ms to 2.372 ms for the same paged program. It won 49 of 50 pairs and all outputs matched. A840 power remains held.
+
+**R176e baseline**　[R176e](records/2026-12-27-r176e.md) Gunyah guest paging and caches reduced median host round trips from 22.587 ms to 13.257 ms in 50 paired image tests. All outputs matched. Twelve GX traffic halt handshakes passed with power held. GX collapse remains open.
 
 **R176d baseline**　[R176d](records/2026-12-27-r176d.md) The Y700 now runs separate AArch64 programs in a Gunyah VM from a macOS command line. Fifty UTF-8 responses and fifty 128×128 grayscale filter outputs passed byte comparisons across SS3. XNU runs at EL1. Hypervisor.framework remains unavailable.
 

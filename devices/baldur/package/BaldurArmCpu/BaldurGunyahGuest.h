@@ -560,7 +560,7 @@ struct BaldurVmJob {
 
 static inline bool baldur_vm_valid(const BaldurVmRequest &in)
 {
-	return in.version == BALDUR_VM_ABI && !(in.flags & ~BALDUR_VM_PAGED) &&
+	return in.version == BALDUR_VM_ABI && !(in.flags & ~(BALDUR_VM_PAGED | BALDUR_VM_POLL)) &&
 	       in.imageBytes >= 4U &&
 	       in.imageBytes <= BALDUR_VM_IMAGE && in.inputBytes <= BALDUR_VM_IO;
 }
@@ -616,15 +616,16 @@ static inline void baldur_vm_prepare(uint8_t *data, const BaldurVmRequest &in)
 	memcpy(data + kAppText, in.image, in.imageBytes);
 	memcpy(data + kAppInput, in.input, in.inputBytes);
 	memcpy(data + kBaldurGuestMailbox + 32, &in.inputBytes, sizeof(in.inputBytes));
-	memcpy(data + kBaldurGuestMailbox + 48, &in.flags, sizeof(in.flags));
-	if (in.flags & BALDUR_VM_PAGED) baldur_vm_pages(data);
+	const uint32_t paged = in.flags & BALDUR_VM_PAGED;
+	memcpy(data + kBaldurGuestMailbox + 48, &paged, sizeof(paged));
+	if (paged) baldur_vm_pages(data);
 }
 
 static inline bool baldur_vm_result(BaldurVmJob &job, const uint32_t *box, uint32_t input)
 {
 	const uint32_t n = box[2], reason = box[4], detail = box[6];
 	job.sctlr = box[13];
-	if (box[12] != job.in.flags ||
+	if (box[12] != (job.in.flags & BALDUR_VM_PAGED) ||
 	    ((job.in.flags & BALDUR_VM_PAGED) && (job.sctlr & 0x1005U) != 0x1005U)) return false;
 	if (box[0] != input || box[1] != 4 || !box[3] || box[7] != 0 ||
 	    box[8] != job.in.inputBytes || box[9] != ~input ||
