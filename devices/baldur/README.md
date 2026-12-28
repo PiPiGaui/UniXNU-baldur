@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177j](records/2026-12-28-r177j.md) 把板级停机移到内核休眠通知阶段，移除多余应答。常规与快速连续休眠共八轮，均恢复八核和内屏。快速复测命中一次 30.005 秒延迟，确认系统在等待已退出的 netbiosd。注销处理仍待修复。
+**最近一次真机验证**　[R177k](records/2026-12-28-r177k.md) 修复应用注销后系统仍等满 30 秒的问题。双进程提前注销时，桌面进入后台从 30.005 秒缩至 1.102 秒。连续复测中，netbiosd 注销后 2.328 ms 完成这一阶段。15 次请求中 13 次睡眠恢复、2 次提前取消。蓝牙等待和整机功耗仍待查。
+
+**R177j 记录**　[R177j](records/2026-12-28-r177j.md) 把板级停机移到内核休眠通知阶段，移除多余应答。常规与快速连续休眠共八轮，均恢复八核和内屏。快速复测命中一次 30.005 秒延迟，确认系统在等待已退出的 netbiosd。注销处理仍待修复。
 
 **R177i 记录**　[R177i](records/2026-12-28-r177i.md) 内屏零散更新不再反复延长 GPU 和内存加速。接电、解锁静止桌面复测，DDR 最高频驻留从 99.1172% 降至 0.1992%。移动窗口每秒交换 165.006 次，四段前台视频交付 1,444/1,444 帧。四轮休眠都恢复，一轮入睡前等待 30 秒。离电功耗未测。
 
@@ -678,7 +680,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177j](records/2026-12-28-r177j.md) Moved board quiescence to the kernel sleep notification and removed redundant replies. Eight sleep cycles resumed with all cores and the panel online. A rapid repeat exposed a 30.005-second wait for a netbiosd process that had already exited. Pending requests for removed clients still need cleanup.
+**Last device test**　[R177k](records/2026-12-28-r177k.md) Removed a stale sleep request when its app unsubscribes. The two-client test took 1.102 s to enter dark wake, down from 30.005 s. In a live trial, that stage finished 2.328 ms after netbiosd unsubscribed. Of 15 requests, 13 reached sleep and resumed, and two were cancelled earlier. Bluetooth latency and battery use remain open.
+
+**R177j baseline**　[R177j](records/2026-12-28-r177j.md) Moved board quiescence to the kernel sleep notification and removed redundant replies. Eight sleep cycles resumed with all cores and the panel online. A rapid repeat exposed a 30.005-second wait for a netbiosd process that had already exited. Pending requests for removed clients still need cleanup.
 
 **R177i baseline**　[R177i](records/2026-12-28-r177i.md) Isolated internal display updates no longer renew long GPU and memory boosts. In a plugged-in idle desktop retest, DDR residency at the highest frequency fell from 99.1172% to 0.1992%. A moving window sustained 165.006 panel swaps per second. Four foreground videos delivered 1,444 of 1,444 frames. All four sleep cycles resumed, with one 30-second delay before sleep. Battery power remains unmeasured.
 

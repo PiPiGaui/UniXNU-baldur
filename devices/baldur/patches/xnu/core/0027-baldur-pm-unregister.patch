@@ -1,0 +1,111 @@
+Subject: [PATCH] baldur: retire the exact app sleep slot on interest removal
+
+The registered client list can change while PM waits for SystemWillSleep.
+After an ordinary app subscription is removed, retire only its outstanding
+slot in the current full-to-dark transaction, on the PM reply queue.
+Live clients retain their original timers and cancellation rights.
+
+diff --git a/iokit/IOKit/IOService.h b/iokit/IOKit/IOService.h
+--- a/iokit/IOKit/IOService.h
++++ b/iokit/IOKit/IOService.h
+@@ -2405,4 +2405,5 @@
+
+ 	friend class IOUserServer;
++	friend class IOPMServiceInterestNotifier;
+ #endif /* XNU_KERNEL_PRIVATE */
+ };
+diff --git a/iokit/Kernel/IOServicePMPrivate.h b/iokit/Kernel/IOServicePMPrivate.h
+--- a/iokit/Kernel/IOServicePMPrivate.h
++++ b/iokit/Kernel/IOServicePMPrivate.h
+@@ -71,5 +71,6 @@
+ 	kIOPMRequestTypeInterestChanged             = 0x85,
+ 	kIOPMRequestTypeIdleCancel                  = 0x86,
+-	kIOPMRequestTypeChildNotifyDelayCancel      = 0x87
++	kIOPMRequestTypeChildNotifyDelayCancel      = 0x87,
++	kIOPMRequestTypeAppInterestRemoved          = 0x88
+ };
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -7330,4 +7330,8 @@
+ 	friend class IOPMrootDomain;
+ 	OSDeclareDefaultStructors(IOPMServiceInterestNotifier);
++public:
++	virtual void remove() APPLE_KEXT_OVERRIDE;
++private:
++	bool legacyApp;
+
+ protected:
+@@ -7347,4 +7351,27 @@
+ OSDefineMetaClassAndStructors(IOPMServiceInterestNotifier, _IOServiceInterestNotifier)
+
++void
++IOPMServiceInterestNotifier::remove()
++{
++	if (!legacyApp || !gRootDomain || !gIOPMWorkLoop) {
++		_IOServiceInterestNotifier::remove();
++		return;
++	}
++
++	// remove() consumes the caller's reference. Keep the exact subscription
++	// alive through the reply queue, after unlink and callback drain. There
++	// is no synchronous cross-call from the notifier lock into the PM gate.
++	retain();
++	_IOServiceInterestNotifier::remove();
++	IOPMRequest *request = IOService::acquirePMRequest(gRootDomain,
++	    kIOPMRequestTypeAppInterestRemoved);
++	if (!request) {
++		release();
++		return;
++	}
++	request->fArg0 = this;
++	IOService::submitPMRequest(request);
++}
++
+ OSSharedPtr<IONotifier>
+ IOPMrootDomain::registerInterest(
+@@ -7373,4 +7400,7 @@
+ 	}
+
++	// Capability interests share the app list but have their own protocol.
++	notifier->legacyApp = !isSystemCapabilityClient && typeOfInterest &&
++	    typeOfInterest->isEqualTo(gIOAppPowerStateInterest);
+ 	if (notifier->init()) {
+ 		rc  = super::registerInterestForNotifier(notifier, typeOfInterest, handler, target, ref);
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -8617,4 +8617,32 @@
+ 		break;
+
++	case kIOPMRequestTypeAppInterestRemoved: {
++		OSObject *client = (OSObject *)request->fArg0;
++		// A withdrawn subscription cannot reply to SystemWillSleep. Match
++		// the retained object in this round only. A restarted process or a
++		// later registration (even with the same PID) is a different object.
++		if (IS_ROOT_DOMAIN && fMachineState == kIOPM_SyncTellPriorityClientsPowerDown &&
++		    fOutOfBandParameter == kNotifyApps && fNotifyClientArray && fResponseArray) {
++			unsigned i = fNotifyClientArray->getNextIndexOfObject(client, 0);
++			if (i < fResponseArray->getCount()) {
++				OSObject *pending = fResponseArray->getObject(i);
++				if (OSDynamicCast(OSNumber, pending) || pending == kOSBooleanFalse) {
++					fResponseArray->replaceObject(i, kOSBooleanTrue);
++					bool done = checkForDone();
++					IOLog("BALDUR-PM: sleep detach serial=%u slot=%u done=%u client=%s\n",
++					    (unsigned)fSerialNumber, i, (unsigned)done,
++					    getPMRootDomain()->getNotificationClientName(client));
++					if (done) {
++						stop_ack_timer();
++						cleanClientResponses(false);
++						more = true;
++					}
++				}
++			}
++		}
++		client->release();
++		break;
++	}
++
+ 	case kIOPMRequestTypeAckPowerChange:
+ 		more = handleAcknowledgePowerChange( request );
