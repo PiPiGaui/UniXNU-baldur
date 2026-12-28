@@ -171,8 +171,13 @@ static void sampleRsc(SleepRsc &r)
 	}
 }
 
+static void preparePeerMap();
+static void resolveSleepPeers();
+static void sampleSleepPeers(bool entering);
+
 void baldurSleepBoardPrepare(void)
 {
+	sampleSleepPeers(true);
 	sampleRsc(gRsc.pre);
 	gWakeHw.lastWakeSrc = 0;
 	gWakeHw.polls = gWakeHw.failures = 0;
@@ -191,6 +196,7 @@ void baldurSleepBoardPrepare(void)
 
 void baldurSleepBoardRestore(void)
 {
+	sampleSleepPeers(false);
 	sampleRsc(gRsc.post);
 }
 
@@ -257,6 +263,7 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 	case kIOMessageSystemWillSleep:
 		__atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
 		__atomic_fetch_add(&gWillSleepCount, 1U, __ATOMIC_RELAXED);
+		resolveSleepPeers();
 		notifyAdsp(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(true);
@@ -264,8 +271,8 @@ IOReturn baldurSleepWakeInterest(void *target, void *refCon, UInt32 messageType,
 		acknowledgeSleepWakeNotification(messageArgument);
 		return kIOReturnSuccess;
 	case kIOMessageSystemHasPoweredOn:
+		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELEASE);
 		__atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
-		__atomic_fetch_add(&gDidWakeCount, 1U, __ATOMIC_RELAXED);
 		notifyAdsp(true);
 		if (baldur_a840_sleep_quiesce) baldur_a840_sleep_quiesce(false);
 		if (baldur_dpu_sleep_quiesce) baldur_dpu_sleep_quiesce(false);
@@ -326,6 +333,7 @@ void prepareWakePollHardware(void)
 void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
 {
 	prepareWakePollHardware();
+	preparePeerMap();
 	prepareRsc();
 	if (!gSleepNotifier) {
 		gSleepNotifier = registerSleepWakeInterest(&baldurSleepWakeInterest, nullptr, nullptr);
@@ -515,6 +523,93 @@ static int readSleepRecord(const SleepStatsView &ram, uint32_t off, RpmhSleepCou
 	return 0;
 }
 
+/* The sleep window excludes powerd's DarkWake hold and userspace resume.
+ * Map once on the startup worker. Resolve SMEM items in the PM thread
+ * before each cycle, never in the IRQ-masked board callbacks. */
+/* Keep ISB and MRS on separate lines in Darwin arm64 assembly. */
+static inline uint64_t sleepSampleTick()
+{
+	uint64_t value;
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value) :: "memory");
+	return value;
+}
+
+struct PeerWindow {
+	const char *name;
+	uint16_t host, item;
+	uint32_t off;
+	int lookup;
+	BaldurSleepSample before, after;
+};
+static PeerWindow gSleepPeers[] = {
+	{"apss", QCOM_SMEM_HOST_GLOBAL, 631, 0, ENODATA, {}, {}}, {"adsp", 2, 606, 0, ENODATA, {}, {}},
+	{"cdsp", 5, 607, 0, ENODATA, {}, {}}, {"soccp", 19, 607, 0, ENODATA, {}, {}},
+};
+static IOMemoryMap *gPeerMap;
+static volatile uint8_t *gPeerBase;
+
+static void preparePeerMap()
+{
+	if (gPeerMap) return;
+	SleepStatsView ram;
+	if (!ram.open(BALDUR_SMEM_PA, BALDUR_SMEM_SIZE, kIOMapWriteCombineCache)) return;
+	gPeerMap = ram.mapping;
+	ram.mapping = nullptr;
+	__atomic_store_n(&gPeerBase, ram.p, __ATOMIC_RELEASE);
+}
+
+static void resolveSleepPeers()
+{
+	const QcomSmem smem = {__atomic_load_n(&gPeerBase, __ATOMIC_ACQUIRE), (uint32_t)BALDUR_SMEM_SIZE};
+	for (PeerWindow &peer : gSleepPeers) {
+		peer.lookup = smem.base ? baldur_sleep_item(smem, peer.host, peer.item, peer.off) : ENXIO;
+		peer.before.when = peer.after.when = 0;
+	}
+}
+
+static void sampleSleepPeers(bool entering)
+{
+	SleepStatsView ram;
+	ram.p = __atomic_load_n(&gPeerBase, __ATOMIC_ACQUIRE);
+	for (PeerWindow &peer : gSleepPeers) {
+		BaldurSleepSample &s = entering ? peer.before : peer.after;
+		s.rc = ram.p ? peer.lookup : ENXIO;
+		if (s.rc) continue;
+		s.rc = readSleepRecord(ram, peer.off, s.record);
+		s.when = sleepSampleTick();
+	}
+}
+
+static int
+sleep_window_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[640] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (baldur_system_is_sleeping()) return EBUSY;
+	const uint32_t wake = __atomic_load_n(&gDidWakeCount, __ATOMIC_ACQUIRE);
+	int n = snprintf(buf, sizeof(buf), "wake=%u hz=%llu", wake, (unsigned long long)gCntFrqHz);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	for (const PeerWindow &peer : gSleepPeers) {
+		const BaldurSleepSample &a = peer.before, &b = peer.after;
+		uint64_t ticks = 0;
+		const bool valid = wake && baldur_sleep_diff(a, b, ticks);
+		const int rc = valid ? 0 : (!wake ? ENODATA : (a.rc ? a.rc : (b.rc ? b.rc : EAGAIN)));
+		const int k = snprintf(buf + n, sizeof(buf) - n, " %s=%d/%u/%u/%u/%llu/%llu",
+		    peer.name, rc, valid && a.record.entry > a.record.exit ? 1U : 0U,
+		    valid && b.record.entry > b.record.exit ? 1U : 0U,
+		    valid ? b.record.count - a.record.count : 0U, (unsigned long long)ticks,
+		    (unsigned long long)(valid ? b.when - a.when : 0));
+		if (k < 0 || (size_t)k >= sizeof(buf) - n) return EOVERFLOW;
+		n += k;
+	}
+	if (baldur_system_is_sleeping() ||
+	    __atomic_load_n(&gDidWakeCount, __ATOMIC_ACQUIRE) != wake) return EAGAIN;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_window, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_window_read, "A", "Sleep peers: rc/open before/open after/count delta/asleep ticks/window ticks");
+
 static int rpmhSleepCounters(RpmhSleepCounter (&out)[3])
 {
 	SleepStatsView ram;
@@ -562,6 +657,59 @@ sleep_subsystems_read SYSCTL_HANDLER_ARGS
 }
 
 static uint32_t sleepVoteBusy;
+
+/* qcom_stats.ko updates the 16-byte DDR rows on a freqsync request.
+ * Do this only on demand, never in a board suspend/resume hook. Keep
+ * the raw tag even for a row we don't recognize. */
+static int
+sleep_ddr_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[1152] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (baldur_system_is_sleeping()) return EBUSY;
+	SleepStatsView ram;
+	if (!ram.open(0x0c3f0000ULL, 0x400)) return ENXIO;
+	const uint32_t magic = mmioRd32(ram.p, kBaldurDdrStats);
+	const uint32_t count = mmioRd32(ram.p, kBaldurDdrStats + 4);
+	if (!baldur_vote_offset(magic, count)) return ENODATA;
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&sleepVoteBusy, &expected, 1U, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return EBUSY;
+	struct Row { uint32_t tag, count; uint64_t ticks; };
+	Row rows[kBaldurDdrRows] = {};
+	uint64_t begin, end;
+	begin = sleepSampleTick();
+	int rc = baldur_system_is_sleeping() ? EBUSY : 0;
+	if (!rc && baldur_aoss_qmp_send_msg("{class: ddr, action: freqsync}", 250U)) rc = EIO;
+	for (uint32_t i = 0; i < count && !rc; ++i) {
+		const uint32_t off = kBaldurDdrStats + 8 + i * 16;
+		Row &r = rows[i];
+		r.tag = mmioRd32(ram.p, off);
+		r.count = mmioRd32(ram.p, off + 4);
+		r.ticks = ram.read64(off + 8);
+		if (r.tag != mmioRd32(ram.p, off) || r.count != mmioRd32(ram.p, off + 4) ||
+		    r.ticks != ram.read64(off + 8)) rc = EAGAIN;
+	}
+	if (!rc && (magic != mmioRd32(ram.p, kBaldurDdrStats) ||
+	    count != mmioRd32(ram.p, kBaldurDdrStats + 4))) rc = EAGAIN;
+	end = sleepSampleTick();
+	__atomic_store_n(&sleepVoteBusy, 0U, __ATOMIC_RELEASE);
+	if (rc) return rc;
+	int n = snprintf(buf, sizeof(buf), "n=%u hz=%llu begin=%llu end=%llu", count,
+	    (unsigned long long)gCntFrqHz, (unsigned long long)begin, (unsigned long long)end);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	for (uint32_t i = 0; i < count; ++i) {
+		const Row &r = rows[i];
+		const int k = snprintf(buf + n, sizeof(buf) - n, " r%u=%08x/%u/%llu",
+		    i, r.tag, r.count, (unsigned long long)r.ticks);
+		if (k < 0 || (size_t)k >= sizeof(buf) - n) return EOVERFLOW;
+		n += k;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_ddr, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_ddr_read, "A", "AOP freqsync DDR rows: raw tag/count/duration");
 
 struct AopVotes {
 	uint32_t magic, count, off;

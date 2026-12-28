@@ -419,6 +419,31 @@ static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
         assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 607, off) == QcomSmemMissing);
         build_global_smem(mem, 0x434F5424U, 0x54525024U, 0xA5A5U, 631U, 24U, record);
         assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 631, off) == QcomSmemCorrupt);
+        /* No transition across the window, then exit and re-entry. */
+        BaldurSleepSample a = {{1, 4, 90, 80, 50}, 100, 0};
+        BaldurSleepSample b = {a.record, 220, 0};
+        uint64_t ticks = 0;
+        assert(baldur_sleep_diff(a, b, ticks) && ticks == 120);
+        b.record = {1, 4, 90, 130, 90};
+        assert(baldur_sleep_diff(a, b, ticks) && ticks == 30);
+        b.record = {1, 5, 200, 130, 90};
+        assert(baldur_sleep_diff(a, b, ticks) && ticks == 50);
+        a.record = {1, 4, 40, 90, 50};
+        b.record = a.record;
+        assert(baldur_sleep_diff(a, b, ticks) && !ticks);
+        b.record = {1, 5, 200, 90, 50};
+        assert(baldur_sleep_diff(a, b, ticks) && ticks == 20);
+        b.record.entry = 221;
+        assert(!baldur_sleep_diff(a, b, ticks));
+        b.record = {1, 1, 0, 0, 0};
+        assert(!baldur_sleep_diff(a, b, ticks));
+        b.record = {1, 5, 200, 0, UINT64_MAX};
+        assert(!baldur_sleep_diff(a, b, ticks));
+        b.record = {1, 5, 190, 188, 169};
+        assert(!baldur_sleep_diff(a, b, ticks));
+        b.record = a.record;
+        b.rc = -1;
+        assert(!baldur_sleep_diff(a, b, ticks));
         /* Boot-held power, unrelated RESIN, sticky latch and lost samples. */
         BaldurPonPoll key = {true, false};
         assert(key.sample(true, 0x80, true, 0x80) == 0 && key.held);
@@ -437,6 +462,10 @@ static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
         assert(!baldur_rsc_commands(0x40500, cfg + (1U << 27)));
         assert(!baldur_vote_offset(0, 10) && !baldur_vote_offset(0xa1157a75U, 0));
         assert(!baldur_vote_offset(0xa1157a75U, 21));
+        for (uint32_t i = 1; i <= kBaldurDdrRows; i++) {
+            assert(baldur_vote_offset(0xa1157a75U, i) == 0xc0 + 16*i);
+            assert(0xc0 + i*16 + kBaldurDdrWords*4 <= 0x400);
+        }
         assert(baldur_vote_offset(0xa1157a75U, 20) == 0x200);
     }
     /* 1. Tight ASan heap buffer tests on qcom_smem_partition / qcom_smem_find directly */

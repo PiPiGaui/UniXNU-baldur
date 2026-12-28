@@ -73,6 +73,7 @@ extern volatile uint32_t vt_host_unknown;
 extern volatile uint32_t vt_host_last_unknown;
 extern volatile uint32_t vt_host_frames_in;
 extern volatile uint32_t vt_host_frames_out;
+extern volatile uint32_t vt_host_frames_dropped, vt_setup_last_us, vt_setup_av1_rearm;
 extern volatile uint32_t vt_host_errors;
 extern volatile uint32_t vt_host_error_stage;
 extern volatile uint32_t vt_av1_finish, vt_av1_drain, vt_av1_continue;
@@ -391,16 +392,24 @@ bool sessAllocBuf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *out)
 	auto *v = static_cast<VideoProbeState *>(ctx);
 	if (!v || !v->mmuInited || !out || bytes == 0U) return false;
 	memset(out, 0, sizeof(*out));
+	if (bytes > UINT32_MAX - 4095U) return false;
 	const uint32_t page4kCnt = (bytes + 4095U) / 4096U;
 	const uint64_t allocBytes = ((uint64_t)page4kCnt * 4096ULL + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
 	const uint64_t kPhys40 = ((UINT64_C(1) << 40) - 1ULL) & ~(uint64_t)PAGE_MASK;
-	IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-	    kernel_task,
-	    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
-	    allocBytes, kPhys40);
+	/* Reserve large session buffers in IOKit's pageable map, then wire
+	 * before walking the physical segments. Keeping every DPB in
+	 * KMEM_DATA_SHARED can leave no kernel VA for a simultaneous guest.
+	 * The small control allocations and the page tables stay unchanged. */
+	const IOOptionBits flags = static_cast<IOOptionBits>(kIODirectionInOut) |
+	    static_cast<IOOptionBits>(kIOMemoryMapperNone);
+	const bool usePageable = allocBytes >= (1ULL << 20);
+	IOBufferMemoryDescriptor *d = usePageable ?
+	    IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	        flags | static_cast<IOOptionBits>(kIOMemoryPageable), allocBytes, PAGE_SIZE) :
+	    IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, flags, allocBytes, kPhys40);
 	if (!d || d->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-		IOLog("baldur-iris: allocation fail bytes=%u descriptor=%u live=%u pages=%u\n",
-		      bytes, d ? 1U : 0U, v->mmu.active_maps, v->mmu.active_pages);
+		IOLog("baldur-iris: allocation fail bytes=%u descriptor=%u live=%u pages=%u pageable=%u\n",
+		      bytes, d ? 1U : 0U, v->mmu.active_maps, v->mmu.active_pages, usePageable ? 1U : 0U);
 		if (d) d->release();
 		return false;
 	}
@@ -420,6 +429,7 @@ bool sessAllocBuf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *out)
 		if (!pa || (pa & 0xFFFULL) != 0ULL || segLen < 4096U) break;
 		const uint64_t rem = mapBytes - off;
 		uint64_t take = ((uint64_t)segLen < rem ? (uint64_t)segLen : rem) & ~0xFFFULL;
+		if (pa >= (1ULL << 40) || take > (1ULL << 40) - pa) break;
 		for (uint64_t p = 0ULL; p < take && idx < page4kCnt; p += 4096ULL, ++idx) {
 			frames[idx] = pa + p;
 		}
@@ -1599,7 +1609,7 @@ baldur_video_format_status(char *dst, size_t cap)
 	const uint32_t liveSe  = v ? (v->hfi.sys_error ? 1U : 0U) : 0U;
 	const uint32_t liveFsr = (v && v->smmuArmed && v->cbVa) ? rd32(v->cbVa, 0x58U) : 0U;
 	int n = snprintf(dst, cap,
-	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/dcap%u(ok%u:f%u:h%u:v%u:a%u)/unk%u(0x%x)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/av1fin%u:%u:%u/av1wait%u:%u:%u/de='%s'",
+	                 "%s vt=st%u/s%u(live%u)/in%u/out%u/err%u(%u:%d)/dcop%u('%s')/dcap%u(ok%u:f%u:h%u:v%u:a%u)/unk%u(0x%x)/m%u:%u:%u:%u/me%u(0x%x)/l%u:%u:%u:%x/av1fin%u:%u:%u/av1wait%u:%u:%u/setup_us%u:rearm%u:drop%u/de='%s'",
 	                 gStatusSnap,
 	                 (unsigned)__atomic_load_n(&vt_paravirt_stage, __ATOMIC_ACQUIRE),
 	                 (unsigned)vt_host_sessions,
@@ -1635,6 +1645,9 @@ baldur_video_format_status(char *dst, size_t cap)
 	                 (unsigned)__atomic_load_n(&vt_av1_armed, __ATOMIC_RELAXED),
 	                 (unsigned)__atomic_load_n(&vt_av1_late, __ATOMIC_RELAXED),
 	                 (unsigned)__atomic_load_n(&vt_av1_progress, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_setup_last_us, __ATOMIC_RELAXED),
+	                 (unsigned)__atomic_load_n(&vt_setup_av1_rearm, __ATOMIC_RELAXED),
+	                 (unsigned)vt_host_frames_dropped,
 	                 (v && v->hfi.dbg_err_msg[0]) ? v->hfi.dbg_err_msg : "");
 	if (n < 0) return 0U;
 	return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1U;

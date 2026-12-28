@@ -68,6 +68,8 @@ volatile uint32_t vt_host_dcop_miss;
 volatile uint32_t vt_av1_finish, vt_av1_drain, vt_av1_continue;
 // Grace windows started, starts past the former dfin deadline, and restarts on progress.
 volatile uint32_t vt_av1_armed, vt_av1_late, vt_av1_progress;
+volatile uint32_t vt_setup_last_us, vt_setup_av1_rearm;
+void baldur_cpufreq_video_setup(bool active) __attribute__((weak_import));
 char vt_host_last_dcop[48];
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
@@ -952,7 +954,14 @@ bool setUpDirect(Session *s) {
 }
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
+struct VideoSetupScope {
+    VideoSetupScope() { if (baldur_cpufreq_video_setup) baldur_cpufreq_video_setup(true); }
+    ~VideoSetupScope() { if (baldur_cpufreq_video_setup) baldur_cpufreq_video_setup(false); }
+};
+
 bool setUpCapture(Session *s) {
+    VideoSetupScope setup;
+    const uint64_t start = mach_absolute_time();
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
     int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
@@ -981,7 +990,20 @@ bool setUpCapture(Session *s) {
     uint32_t type = TypeCaptureMplane;
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) { failed(53, r); return false; }
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+    __atomic_store_n(&vt_setup_last_us, uint32_t(ns / 1000), __ATOMIC_RELAXED);
+    IOLockLock(s->lock);
     s->captureStreaming = true;
+    // A poster-frame finish can arrive before CAPTURE STREAMON. The
+    // worker cannot service the frame while wiring its surfaces. Give
+    // it one normal finish interval from this successful transition.
+    if (s->codec == cc("av01") && s->decodeOrder && !s->statOut && s->finishWanted && s->pendingFrames) {
+        clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+        s->pendingAtDeadline = s->pendingFrames;
+        __atomic_fetch_add(&vt_setup_av1_rearm, 1U, __ATOMIC_RELAXED);
+    }
+    IOLockUnlock(s->lock);
     IOLog("vt: capture %ux%u stride %u, %u buffers%s\n", s->captureWidth, s->captureHeight, s->captureStride, s->captureCount,
           s->captureP010 ? ", P010" : "");
     return true;
@@ -2236,6 +2258,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     if (d.codec == cc("vp09") && !vp9Offered()) return -12906;
     if (d.codec == cc("av01") && !av1Offered()) return -12906;
     if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
+    VideoSetupScope setup;
     if (!parameterSets(s, d)) {
         trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
               d.codec, d.extensionsSize, s->parameterSetsSize, s->parameterSetsCapacity);
