@@ -114,4 +114,147 @@ static inline uint32_t baldur_guest_expected(uint32_t input)
 	return input ^ ((input >> 13) | (input << 19));
 }
 
+/* Mode 6 uses the same 2 MiB parcel. The extra guest remains fixed.
+ * At EL1 poll the masked virtual timer with a finite count, then ERET
+ * to EL0. Transform 1024 words, enter EL1 twice via SVC, return to EL0
+ * once and finally power off. No host data selects a PC or instruction.
+ * Bits 4:0 of SPSR_EL1 identify the originating exception level.
+ * Assembled using clang -target arm64-apple-macos13. Labels are local. */
+static constexpr uint32_t kBaldurGuestTask[] = {
+	0x14000003U, // b entry
+	0x14000034U, // b svc_handler
+	0x14000047U, // b poweroff
+	// entry
+	0x10000009U, // adr x9,.
+	0xd1003129U, // sub x9,x9,#12
+	0x91200130U, // add x16,x9,#2048
+	0xd518c010U, // msr vbar_el1,x16
+	0xd5034fdfU, // msr daifset,#15
+	0xd5033fdfU, // isb
+	0x91401129U, // add x9,x9,#4,lsl #12
+	0xd538424aU, // mrs x10,CurrentEL
+	0xb900052aU, // str w10,[x9,#4]
+	0xd53be00cU, // mrs x12,cntfrq_el0
+	0xb9000d2cU, // str w12,[x9,#12]
+	0xd5033fdfU, // isb
+	0xd53be04dU, // mrs x13,cntvct_el0
+	0x914005aeU, // add x14,x13,#1,lsl #12
+	0xd51be34eU, // msr cntv_cval_el0,x14
+	0x5280006cU, // mov w12,#3
+	0xd51be32cU, // msr cntv_ctl_el0,x12
+	0xd5033fdfU, // isb
+	0x52a0008fU, // mov w15,#0x40000
+	// poll_timer
+	0xd53be32cU, // mrs x12,cntv_ctl_el0
+	0x3710006cU, // tbnz w12,#2,timer_done
+	0x710005efU, // subs w15,w15,#1
+	0x54ffffa1U, // b.ne poll_timer
+	// timer_done
+	0xd51be33fU, // msr cntv_ctl_el0,xzr
+	0xd5033fdfU, // isb
+	0xd53be04eU, // mrs x14,cntvct_el0
+	0xcb0d01ceU, // sub x14,x14,x13
+	0xb900112cU, // str w12,[x9,#16]
+	0xb900152eU, // str w14,[x9,#20]
+	0xd280780cU, // mov x12,#0x3c0
+	0xd518400cU, // msr spsr_el1,x12
+	0x1000006cU, // adr x12,user
+	0xd518402cU, // msr elr_el1,x12
+	0xd69f03e0U, // eret
+	// user
+	0x91400520U, // add x0,x9,#1,lsl #12
+	0x91400921U, // add x1,x9,#2,lsl #12
+	0x52808002U, // mov w2,#1024
+	0x528000e3U, // mov w3,#7
+	0x52800544U, // mov w4,#42
+	0x5280000bU, // mov w11,#0
+	// loop
+	0xb8404405U, // ldr w5,[x0],#4
+	0x1b0310a5U, // madd w5,w5,w3,w4
+	0xb8004425U, // str w5,[x1],#4
+	0x0b05016bU, // add w11,w11,w5
+	0x71000442U, // subs w2,w2,#1
+	0x54ffff61U, // b.ne loop
+	0xd402ec01U, // svc #0x1760
+	0x1101916bU, // add w11,w11,#100
+	0xd402ec21U, // svc #0x1761
+	0x14000015U, // b poweroff
+	// svc_handler
+	0xd538520cU, // mrs x12,esr_el1
+	0xd538400dU, // mrs x13,spsr_el1
+	0x120011adU, // and w13,w13,#31
+	0x12003d8eU, // and w14,w12,#0xffff
+	0x5282ec0fU, // mov w15,#0x1760
+	0x6b0f01dfU, // cmp w14,w15
+	0x54000081U, // b.ne finish
+	0x2903352cU, // stp w12,w13,[x9,#24]
+	0x1100056bU, // add w11,w11,#1
+	0xd69f03e0U, // eret
+	// finish
+	0x2904352cU, // stp w12,w13,[x9,#32]
+	0xb900092bU, // str w11,[x9,#8]
+	0x91400920U, // add x0,x9,#2,lsl #12
+	0x91400401U, // add x1,x0,#1,lsl #12
+	// flush
+	0xd50b7e20U, // dc civac,x0
+	0x91010000U, // add x0,x0,#64
+	0xeb01001fU, // cmp x0,x1
+	0x54ffffa3U, // b.lo flush
+	0xd50b7e29U, // dc civac,x9
+	0xd5033f9fU, // dsb sy
+	// poweroff
+	0x52800100U, // mov w0,#8
+	0x72b08000U, // movk w0,#0x8400,lsl #16
+	0xd4000002U, // hvc #0
+	0xd503207fU, // wfi
+	0x17ffffffU, // b .-4
+};
+
+static constexpr uint32_t kGuestVector = 0x800;
+static constexpr uint32_t kGuestInput = kBaldurGuestMailbox + 0x1000;
+static constexpr uint32_t kGuestOutput = kBaldurGuestMailbox + 0x2000;
+static constexpr uint32_t kGuestWords = 1024;
+static_assert(sizeof(kBaldurGuestTask) <= kGuestVector &&
+              kGuestVector + 0x800 <= kBaldurGuestMailbox &&
+              kGuestOutput + 4 * kGuestWords <= kBaldurGuestDtb, "guest layout");
+
+static inline void baldur_guest_task(uint8_t *data, uint32_t input)
+{
+	memcpy(data, kBaldurGuestTask, sizeof(kBaldurGuestTask));
+	// Lower-EL AArch64 sync (offset 0x400) dispatches to the SVC handler.
+	// All other exceptions take the fixed shutdown path and fail verification.
+	for (uint32_t i = 0; i < 16; ++i) {
+		const uint32_t pc = kGuestVector + 128 * i;
+		const uint32_t target = i == 8 ? 4 : 8;
+		const uint32_t insn = 0x14000000U | (((target - pc) >> 2) & 0x03ffffffU);
+		memcpy(data + pc, &insn, sizeof(insn));
+	}
+	for (uint32_t i = 0; i < kGuestWords; ++i) {
+		uint32_t v = input + i * 3U;
+		memcpy(data + kGuestInput + 4 * i, &v, sizeof(v));
+	}
+}
+
+struct BaldurGuestResult {
+	uint32_t hz, ctl, ticks, svc1, origin1, svc2, origin2, matches;
+	bool check(const uint8_t *data, const uint32_t *box, uint32_t input)
+	{
+		hz = box[3]; ctl = box[4]; ticks = box[5];
+		svc1 = box[6]; origin1 = box[7]; svc2 = box[8]; origin2 = box[9];
+		matches = 0;
+		uint32_t expected = 0;
+		for (uint32_t i = 0; i < kGuestWords; ++i) {
+			uint32_t v;
+			memcpy(&v, data + kGuestOutput + 4 * i, sizeof(v));
+			const uint32_t word = (input + i * 3U) * 7U + 42U;
+			expected += word;
+			if (v == word) ++matches;
+		}
+		// EL1 adds 1 before ERET. The resumed EL0 context adds 100.
+		return matches == kGuestWords && box[2] == expected + 101U &&
+		       hz && (ctl & 7U) == 7U && ticks >= 4096 &&
+		       svc1 == 0x56001760 && svc2 == 0x56001761 && !origin1 && !origin2;
+	}
+};
+
 #endif

@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175z1](records/2026-12-27-r175z1.md) Gunyah 在 Y700 上实际运行了 14 次内置单核 EL1 来宾，含 SS3 唤醒后 3 次。结果和资源回收均通过。4K AV1 8 位、10 位各完成 360 帧和 1800 帧硬解，零丢帧。Hypervisor.framework 仍未可用。
+**最近一次真机验证**　[R176](records/2026-12-27-r176.md) Y700 的 Gunyah 内置来宾通过 100/100 轮用户态计算和虚拟定时器检查，其中 49 轮在 SS3 后完成。每轮核对 1024 字、两次系统调用和资源回收。物理 EL2 仍由 Gunyah 管理。
+
+**R175z1 记录**　[R175z1](records/2026-12-27-r175z1.md) Gunyah 在 Y700 上实际运行了 14 次内置单核 EL1 来宾，含 SS3 唤醒后 3 次。结果和资源回收均通过。4K AV1 8 位、10 位各完成 360 帧和 1800 帧硬解，零丢帧。Hypervisor.framework 仍未可用。
 
 **R175y 记录**　[R175y](records/2026-12-27-r175y.md) Y700 前摄传感器内置彩条通过 14/14 次 RAW10 取流检查，覆盖亮屏、熄屏与 SS3 恢复。实景、后摄和 macOS 相机应用尚未验收。
 
@@ -602,7 +604,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175z1](records/2026-12-27-r175z1.md) Gunyah ran the built-in single-vCPU EL1 guest 14 times on Y700, including three runs after SS3. All results and resource releases passed. Hardware AV1 decoding finished both 360- and 1800-frame 4K clips at 8 and 10 bits without drops. Hypervisor.framework remains unavailable.
+**Last device test**　[R176](records/2026-12-27-r176.md) The built-in Gunyah guest passed 100 EL0 workload and virtual timer tests on Y700, including 49 after SS3. Each run checked 1024 words, two system calls and resource release. Gunyah retains physical EL2.
+
+**R175z1 baseline**　[R175z1](records/2026-12-27-r175z1.md) Gunyah ran the built-in single-vCPU EL1 guest 14 times on Y700, including three runs after SS3. All results and resource releases passed. Hardware AV1 decoding finished both 360- and 1800-frame 4K clips at 8 and 10 bits without drops. Hypervisor.framework remains unavailable.
 
 **R175y baseline**　[R175y](records/2026-12-27-r175y.md) The Y700 front sensor produced RAW10 test bars in 14/14 trials with the display on, off and after SS3. Live scenes, the rear camera and macOS camera apps remain untested.
 

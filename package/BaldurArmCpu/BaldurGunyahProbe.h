@@ -41,6 +41,7 @@ struct BaldurRmProbe {
 	uint32_t firstRmError;
 	uint32_t sharedBytes, reclaimed, released, resourceCount, started;
 	uint32_t runs, runState, exitType, vmStatus, el, value, verified;
+	BaldurGuestResult task;
 	int runRc, tx, rx;
 	uint32_t error, size, other, polls, notifications;
 	BaldurRmHeader pending;
@@ -173,7 +174,8 @@ struct BaldurRmProbe {
 			memcpy(ram.data, &input, sizeof(input));
 		} else {
 			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
-			memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
+			if (mode == 6) baldur_guest_task(ram.data, input);
+			else memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
 			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
 		}
 		ops.sync(ram.data, bytes);
@@ -183,15 +185,20 @@ struct BaldurRmProbe {
 	void verify(const BaldurRmOps &ops)
 	{
 		// Do not touch the parcel between SHARE and acknowledged RECLAIM.
-		uint32_t box[3];
+		uint32_t box[10];
 		auto p = ram.data + (mode == 3 ? 0 : kBaldurGuestMailbox);
 		ops.sync(p, sizeof(box));
 		memcpy(box, p, sizeof(box));
 		el = box[1];
 		value = box[2];
-		verified = !firstError && box[0] == input && (mode != 5 ?
+		bool result = value == baldur_guest_expected(input);
+		if (mode == 6) {
+			ops.sync(ram.data + kGuestOutput, kGuestWords * sizeof(uint32_t));
+			result = task.check(ram.data, box, input);
+		}
+		verified = !firstError && box[0] == input && (mode < 5 ?
 		           el == 0 && value == 0 : started && runs && exited &&
-		           el == 4 && value == baldur_guest_expected(input));
+		           el == 4 && result);
 	}
 
 	Phase cleanup() const
@@ -265,7 +272,7 @@ struct BaldurRmProbe {
 			rc = rpc(kBaldurRmResources);
 			if (!rc) {
 				if (!findVcpu()) return ENODEV;
-				phase = mode == 5 ? Start : Reset;
+				phase = mode >= 5 ? Start : Reset;
 			}
 			break;
 		case Start:
@@ -334,7 +341,7 @@ struct BaldurRmProbe {
 	int execute(const BaldurRmOps &ops, const BaldurRmInfo &rm, int requested,
 	            char *buf, size_t cap)
 	{
-		if (requested < 1 || requested > 5 || !buf || !cap) return EINVAL;
+		if (requested < 1 || requested > 6 || !buf || !cap) return EINVAL;
 		if (phase != Idle && requested != mode) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
@@ -370,7 +377,7 @@ struct BaldurRmProbe {
 			vcpu = 0;
 			handle = 0;
 		}
-		snprintf(buf, cap, "mode=%d step=%s rc=%d self=%u guest=%u released=%u held=%u seq=%u pending=%x "
+		int written = snprintf(buf, cap, "mode=%d step=%s rc=%d self=%u guest=%u released=%u held=%u seq=%u pending=%x "
 		         "tx_rc=%d rx_rc=%d rm_error=%x bytes=%u other=%u polls=%u shared=%u reclaimed=%u "
 		         "pinned=%u resources=%u started=%u runs=%u run_rc=%d state=%x notices=%u status=%u "
 		         "exited=%u exit_type=%u reset=%u input=%x current_el=%x output=%x verified=%u",
@@ -378,6 +385,10 @@ struct BaldurRmProbe {
 		         tx, rx, error, size, other, polls, sharedBytes, reclaimed, ram.owner ? 1U : 0U,
 		         resourceCount, started, runs, runRc, runState, notifications, vmStatus,
 		         exited ? 1U : 0U, exitType, resetDone ? 1U : 0U, input, el, value, verified);
+		if (mode == 6 && written > 0 && static_cast<size_t>(written) < cap)
+			snprintf(buf + written, cap - written, " hz=%u ctl=%x ticks=%u svc=%x/%x origin=%x/%x words=%u",
+			         task.hz, task.ctl, task.ticks, task.svc1, task.svc2,
+			         task.origin1, task.origin2, task.matches);
 		return rc;
 	}
 };

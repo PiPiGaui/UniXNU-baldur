@@ -656,6 +656,28 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
     assert(baldur_get_last_flight(summary, sizeof(summary)) > 0);
     assert(strstr(summary, "prev=panic-raw") != nullptr);
     assert(strstr(summary, "pc=0xfffffe00deadbeef") != nullptr);
+
+    auto rearm = [&]() {
+        gFlightRec = nullptr;
+        gFlightBase = nullptr;
+        if (gFlightWin.map) { gFlightWin.map->release(); gFlightWin.map = nullptr; }
+        gFlightWin.va = nullptr;
+        initFlightRecorderOnce();
+        assert(baldur_get_last_flight(summary, sizeof(summary)) > 0);
+    };
+    /* Correlated errors defeat the original 2-of-3 vote. */
+    for (unsigned trial = 0; trial < 2; ++trial) {
+        baldur_flight_record_heartbeat(300000ULL, 440, 410, 384, 768, 1200, 0, 0, 4300, -120, 0, 1);
+        for (unsigned r = 0; r < kFlightRecReplicas; ++r) {
+            flight.buf[r * kFlightRecStride + offsetof(BaldurFlightRec, seq)] ^= 0x20;
+            for (unsigned k = 0; k < kLiveCopies; ++k) {
+                auto *p = flightLiveAt(flight.buf.data(), r, k);
+                if (k < 2 || trial) p[offsetof(BaldurFlightRec, seq)] ^= 0x20;
+            }
+        }
+        rearm();
+        assert(strstr(summary, trial ? "prev=corrupt" : "prev=heartbeat-spread seq=1 up_ms=300000"));
+    }
 }
 
 /* Use the kernel state machine with a scripted RM queue. Delays span
@@ -667,6 +689,7 @@ static uint8_t memory[kBaldurGuestBytes];
 static BaldurRmHeader req;
 static unsigned allocations, shares, resets, releases, delay, fragment;
 static bool denied, failReclaim, failInit, isShared, alive, inUse;
+static bool damageWord, wrongOrigin, timerEarly;
 static uint32_t notification;
 
 static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received) {
@@ -749,6 +772,27 @@ static int run(uint64_t cap, uint32_t *state) {
     memcpy(&word,memory+kBaldurGuestMailbox,4);
     uint32_t out[] = {4, word ^ (word >> 13) ^ (word << 19)};
     memcpy(memory+kBaldurGuestMailbox+4,out,sizeof(out));
+    if (probe.mode == 6) {
+        assert(!memcmp(memory,kBaldurGuestTask,sizeof(kBaldurGuestTask)));
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint32_t insn, pc = 0x800 + 128*i;
+            memcpy(&insn,memory+pc,4);
+            assert((insn >> 26) == 5 && ((pc + (insn << 2)) & 0xfffffff) == (i == 8 ? 4 : 8));
+        }
+        uint32_t sum = 101;
+        for (uint32_t i = 0; i < 1024; ++i) {
+            uint32_t v;
+            memcpy(&v,memory+0x5000+4*i,4);
+            assert(v == word + i*3);
+            v = v*7+42;
+            sum += v;
+            memcpy(memory+0x6000+4*i,&v,4);
+        }
+        uint32_t result[] = {sum,19200000,7,timerEarly ? 4095U : 4103U,
+                             0x56001760,0,0x56001761,wrongOrigin ? 5U : 0U};
+        memcpy(memory+0x4008,result,sizeof(result));
+        if (damageWord) memory[0x6fff] ^= 0x80;
+    }
     *state = 0x100;
     notification = kBaldurRmExited;
     return 0;
@@ -785,6 +829,13 @@ static void check() {
     assert(!test(4) && probe.resourceCount == 6 && probe.verified && !probe.runs);
     assert(!test(5) && probe.verified && probe.runs == 1 && probe.el == 4 && probe.exited);
     assert(resets == 3 && !inUse && releases == allocations);
+    assert(!test(6) && probe.verified && strstr(status,"origin=0/0 words=1024"));
+    for (bool *fault : {&damageWord, &wrongOrigin, &timerEarly}) {
+        *fault = true;
+        assert(test(6) == EIO && !probe.verified && !inUse && !isShared && releases == allocations);
+        *fault = false;
+    }
+    assert(test(7) == EINVAL && allocations == releases);
     puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
 }
 } // namespace RmTest
