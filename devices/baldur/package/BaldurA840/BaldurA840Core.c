@@ -6878,7 +6878,7 @@ static int
 cam_status_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	char text[512];
+	char text[896];
 	size_t n = baldur_cam_format_status
 	    ? baldur_cam_format_status(text, sizeof(text))
 	    : (size_t)snprintf(text, sizeof(text), "unavailable");
@@ -6899,7 +6899,7 @@ cam_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_cam_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset)");
+    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 colour bars)");
 
 static int
 video_status_read SYSCTL_HANDLER_ARGS

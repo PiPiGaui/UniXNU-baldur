@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175x](records/2026-12-27-r175x.md) Y700 已从 Gunyah 资源管理器读到本机 VMID 3。动态分配和归还来宾 ID 通过 14/14 次，含 SS3 恢复后 3 次。尚未运行来宾指令。
+**最近一次真机验证**　[R175y](records/2026-12-27-r175y.md) Y700 前摄传感器内置彩条通过 14/14 次 RAW10 取流检查，覆盖亮屏、熄屏与 SS3 恢复。实景、后摄和 macOS 相机应用尚未验收。
+
+**R175x 记录**　[R175x](records/2026-12-27-r175x.md) Y700 已从 Gunyah 资源管理器读到本机 VMID 3。动态分配和归还来宾 ID 通过 14/14 次，含 SS3 恢复后 3 次。尚未运行来宾指令。
 
 **R175w 记录**　[R175w](records/2026-12-27-r175w.md) Y700 上的 XNU 已实测运行在 EL1，识别出 Gunyah v1 和资源管理器的收发队列，尚未启动来宾。前摄接收端时钟、硬件版本读取和 CSID 复位应答通过，尚未采集图像。
 
@@ -598,7 +600,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175x](records/2026-12-27-r175x.md) Y700 queried VMID 3 from the Gunyah resource manager. All 14 guest ID allocation and release cycles passed, including three after SS3. Guest execution remains untested.
+**Last device test**　[R175y](records/2026-12-27-r175y.md) The Y700 front sensor produced RAW10 test bars in 14/14 trials with the display on, off and after SS3. Live scenes, the rear camera and macOS camera apps remain untested.
+
+**R175x baseline**　[R175x](records/2026-12-27-r175x.md) Y700 queried VMID 3 from the Gunyah resource manager. All 14 guest ID allocation and release cycles passed, including three after SS3. Guest execution remains untested.
 
 **R175w baseline**　[R175w](records/2026-12-27-r175w.md) On Y700, XNU reported EL1 and discovered Gunyah v1 with resource manager queues. No guest has been launched. The front receiver clocks, hardware revision reads and CSID reset passed. Image capture is pending.
 

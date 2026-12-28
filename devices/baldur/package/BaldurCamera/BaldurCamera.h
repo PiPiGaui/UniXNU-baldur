@@ -49,7 +49,8 @@ void baldur_virtual_uvc_start(void);
 /* Strictly read-only Phase-0 camera census (SPMI Observer + cmd-db + TLMM + GCC, zero writes). */
 size_t baldur_cam_run_phase0_census(char *dst, size_t cap);
 
-/* GC08A8 one-shot: ID at 100/400 kHz (1/2), standby (3), receiver clocks (4), CSID reset (5). */
+/* GC08A8 one-shot: ID at 100/400 kHz (1/2), standby (3), receiver clocks (4),
+ * CSID reset (5), idle DMA mapping (6), internal RAW10 colour bars (7). */
 int    baldur_cam_trigger_probe(int mode);
 size_t baldur_cam_format_status(char *dst, size_t cap);
 

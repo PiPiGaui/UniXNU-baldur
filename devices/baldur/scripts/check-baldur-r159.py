@@ -739,6 +739,7 @@ CAM_CLOCK_TEST_SRC = r"""
 #include <string.h>
 #include "BaldurCamClock.h"
 #include "BaldurGc08a8.h"
+#include "BaldurCamRaw.h"
 
 static struct {
     uint8_t bytes[65536];
@@ -795,6 +796,29 @@ static void cci_write(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
         }
     }
     sensor.n = 0;
+}
+
+static void check_raw_mapping(void) {
+    static uint64_t pt[BALDUR_RAW_TABLE_BYTES / 8];
+    assert(BALDUR_RAW_BYTES == 0x986700 && BALDUR_RAW_ALLOC == 0x988000);
+    assert(!baldur_raw_pt_init(pt, 4095));
+    assert(baldur_raw_pt_init(pt, 0x100000000ULL));
+    assert(pt[0] == 0x100001003ULL && pt[1] == 0);
+    assert(!pt[512 + 383] && !pt[512 + 394]);
+    for (unsigned i = 0; i < 10; ++i)
+        assert(pt[512 + 384 + i] == 0x100002003ULL + 4096 * i);
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        unsigned base = 1024 + slot * 2560;
+        for (unsigned i = 0; i < 2440; ++i) {
+            uint64_t pa = 0x200000000ULL + slot * 0x2000000 + i * 8192;
+            assert(baldur_raw_pt_map(pt, slot, i * 4096, pa));
+            assert(pt[base + i] == (pa | (3ULL << 53) | 0xf47));
+        }
+        for (unsigned i = 2440; i < 2560; ++i) assert(pt[base + i] == 0);
+        assert(!baldur_raw_pt_map(pt, slot, 0, 4096));
+        assert(!baldur_raw_pt_map(pt, slot, BALDUR_RAW_ALLOC, 4096));
+    }
+    assert(!baldur_raw_pt_map(pt, 2, 0, 4096));
 }
 
 static void check_gc08a8(void) {
@@ -927,6 +951,7 @@ static void init_cold_hw(struct mock_cam_hw *h) {
 
 int main(void) {
     check_gc08a8();
+    check_raw_mapping();
     struct mock_cam_hw hw;
     struct baldur_cam_clk_ops ops = { &hw, m_gcc_rd, m_gcc_wr, m_cam_rd, m_cam_wr, NULL };
     struct baldur_cam_clk_state st;
