@@ -51,7 +51,8 @@ def main() -> None:
         (src_dir / "BaldurIrisSession.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisPhase0.cpp", False, ["-Oz"]),
         (src_dir / "BaldurIrisMedia.cpp", False, vt_flags),
-        (src_dir / "VtHost.cpp", False, vt_flags),
+        # Match the DPU object policy for W01, including inlined plist and replay helpers.
+        (src_dir / "VtHost.cpp", False, vt_flags + ["-mllvm", "-aarch64-enable-ldst-opt=false"]),
         (src_dir / "VtParavirt.cpp", False, vt_flags),
     ]
 

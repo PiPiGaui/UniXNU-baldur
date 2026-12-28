@@ -144,7 +144,7 @@ public:
         int n = add(Array);
         if (n < 0 || kidCount + count > MaxKids) return fail();
         nodes[n].first = uint16_t(kidCount); nodes[n].count = uint16_t(count);
-        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = int16_t(items[i]);
+        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = childRef(items, i);
         return n;
     }
     // keys[i] -> values[i]; keys are string nodes.
@@ -152,8 +152,8 @@ public:
         int n = add(Dict);
         if (n < 0 || kidCount + 2 * count > MaxKids) return fail();
         nodes[n].first = uint16_t(kidCount); nodes[n].count = uint16_t(count);
-        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = int16_t(keys[i]);
-        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = int16_t(values[i]);
+        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = childRef(keys, i);
+        for (uint32_t i = 0; i < count; ++i) kids[kidCount++] = childRef(values, i);
         return n;
     }
     bool ok() const { return !failed && nodeCount > 0; }
@@ -204,6 +204,10 @@ public:
     }
 
 private:
+    // Keep 32-bit reads separate from reference-array traversal (W01).
+    static __attribute__((noinline)) int16_t childRef(const int *items, uint32_t i) {
+        return int16_t(items[i]);
+    }
     struct Node {
         Kind kind;
         uint16_t first, count;
