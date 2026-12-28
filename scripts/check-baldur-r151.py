@@ -1512,6 +1512,14 @@ static int mock(void *ctx,
 
     assert(n >= 4 && n <= 17);
     assert(!w[0]);
+    if (w[1] == 0x45545259U) {
+        assert(cmd == 0x11 && n == 4 && w[2] == 0x454c454dU && !w[3]);
+        rx[0] = partial == 2 ? (uint32_t)-3 : 0;
+        rx[1] = 0x1d839000U;
+        rx[2] = 1;
+        *nr = partial ? 2 : 3;
+        return 0;
+    }
     assert(w[1] == 0x4d4c4154U);
     assert(w[2] == 0x4d45U);
 
@@ -1744,6 +1752,17 @@ int main(void)
     calls = 0;
     m.serial = 1023;
 
+    uint64_t base = 0;
+    const uint32_t param = m.param;
+    const int32_t status = m.status;
+    assert(!ml_telemetry_base(&m, &base) && base == 0x11d839000ULL && m.serial == 1024);
+    partial = 1;
+    assert(ml_telemetry_base(&m, &base) == -5 && !base);
+    partial = 2;
+    assert(ml_telemetry_base(&m, &base) == -6 && !base);
+    assert(param == m.param && status == m.status && !m.mode);
+    partial = 0;
+    m.serial = 1023;
     assert(!ml_read(&m, &v));
     assert(calls == 11);
     assert(v.valid == 0x7ff);

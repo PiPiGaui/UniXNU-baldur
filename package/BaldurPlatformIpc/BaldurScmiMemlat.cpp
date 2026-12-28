@@ -145,8 +145,11 @@ static int xferML(void *, uint32_t seq,
 	s[5] = 4U + 4U * n;
 	s[6] = h;
 
-	for (unsigned i = 0; i < n; i++)
-		s[7 + i] = w[i];
+	/* W01: keep the CPUCP SRAM destination stable. LLVM may select a
+	 * post-indexed store even with its load/store peephole disabled. */
+	for (uint64_t i = 0; i < n; ++i)
+		__asm__ volatile("str %w0, [%1, %2, lsl #2]"
+		    :: "r"(w[i]), "r"(s + 7), "r"(i) : "memory");
 
 	barrierML();
 
@@ -205,6 +208,17 @@ static void initML(thread_call_param_t,
 }
 
 } /* namespace */
+
+/* Serialize with MEMLAT on CPUCP channel 0, including the SCMI token.
+ * Keep the live MEMLAT floor, parameter and status intact. */
+extern "C" int baldur_cpucp_telemetry_base(uint64_t *base)
+{
+	if (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) != 2) return ENXIO;
+	IOLockLock(lockML);
+	const int rc = ml_telemetry_base(&state, base);
+	IOLockUnlock(lockML);
+	return rc;
+}
 
 extern "C" void baldur_memlat_hint(int up)
 {

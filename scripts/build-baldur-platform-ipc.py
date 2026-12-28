@@ -44,6 +44,13 @@ def main() -> None:
         "-Wno-unused-function",
     ]
 
+    # Keep W01 auditable across CPUCP TX/RX and the sleep counter reader.
+    # Match BaldurDpu13 for the three objects that access these windows.
+    def flags_for(name: str) -> list[str]:
+        if name in ("BaldurScmiMemlatProto.c", "BaldurScmiMemlat.cpp", "BaldurSleep.cpp"):
+            return common_flags + ["-mllvm", "-aarch64-enable-ldst-opt=false"]
+        return common_flags
+
     c_sources = [
         "BaldurCpuIdle.c",
         "BaldurGccArbiter.c",
@@ -73,7 +80,7 @@ def main() -> None:
         path = src_dir / name
         obj = output / (path.stem + ".o")
         record = processor_record if name == "BaldurCpuIdle.c" else c_record
-        cmd = build_compile_cmd(record, path, obj, includes, common_flags, c_only=True)
+        cmd = build_compile_cmd(record, path, obj, includes, flags_for(name), c_only=True)
         res = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:
@@ -84,7 +91,7 @@ def main() -> None:
     for name in cxx_sources:
         path = src_dir / name
         obj = output / (path.stem + ".o")
-        cmd = build_compile_cmd(cxx_record, path, obj, includes, common_flags, c_only=False)
+        cmd = build_compile_cmd(cxx_record, path, obj, includes, flags_for(name), c_only=False)
         res = subprocess.run(cmd, cwd=cxx_record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:

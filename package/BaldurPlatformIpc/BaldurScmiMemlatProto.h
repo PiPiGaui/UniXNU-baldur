@@ -75,6 +75,7 @@ int ml_reply(
 	uint32_t *
 );
 
+int ml_telemetry_base(Ml *, uint64_t *);
 int ml_start(Ml *);
 int ml_stop(Ml *);
 int ml_floor(Ml *, int);
