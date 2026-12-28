@@ -860,31 +860,32 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
   return static_cast<int64_t> (smcccCall (hvc, function, a, b, c).x0);
 }
 
-// Read-only vendor identification. Unlike /defaults/vmm-present this is
-// supplied by the running hypervisor. The guest cannot infer ownership
-// of EL2 or permission to create VMs from the feature ID register.
-extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
-{
-  if (!b || !cap) return 0;
+struct BaldurHypervisor {
   uint64_t el, pfr;
+  bool hvc, conduit, gunyah, hasRm;
+  SmcccResult uid, api, area;
+  BaldurRmInfo rm;
+};
+
+static void queryHypervisor (BaldurHypervisor &h)
+{
+  auto &el = h.el, &pfr = h.pfr;
+  auto &hvc = h.hvc, &conduit = h.conduit, &gunyah = h.gunyah, &hasRm = h.hasRm;
+  auto &uid = h.uid, &api = h.api, &area = h.area;
+  area.x0 = ~0ULL;
   __asm__ volatile ("mrs %0, CurrentEL" : "=r" (el));
   __asm__ volatile ("mrs %0, ID_AA64PFR0_EL1" : "=r" (pfr));
   el = (el >> 2) & 3;
-  bool hvc = false;
-  const bool conduit = psciConduit (&hvc);
-  SmcccResult uid = {}, api = {};
+  conduit = psciConduit (&hvc);
   if (el == 1 && conduit) {
     uid = smcccCall (hvc, 0x8600ff01U, 0, 0, 0);
   }
   // SMCCC returns the 16 UUID bytes as four little-endian 32-bit words.
-  const bool gunyah = (uint32_t)uid.x0 == 0xcd8fd5c1U && (uint32_t)uid.x1 == 0xdb5f53a4U &&
+  gunyah = (uint32_t)uid.x0 == 0xcd8fd5c1U && (uint32_t)uid.x1 == 0xdb5f53a4U &&
                       (uint32_t)uid.x2 == 0x36ce6592U && (uint32_t)uid.x3 == 0x145f3d67U;
   if (gunyah) {
     api = smcccCall (true, 0xc6008000U, 0, 0, 0);
   }
-  BaldurRmInfo rm = {};
-  bool hasRm = false;
-  SmcccResult area = { ~0ULL, 0, 0, 0 };
   if (gunyah && (api.x0 & 0x7fffU) == 1) {
     // The vendor info area belongs to this VM. The bootloader need not
     // forward /hypervisor if the RM endpoint is described here.
@@ -897,11 +898,25 @@ extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
         OSSharedPtr<IOMemoryMap> map (memory->map (kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache), OSNoRetain);
         if (map && map->getLength () >= area.x2) {
           hasRm = baldur_gunyah_rm_info (reinterpret_cast<const uint32_t *> (map->getVirtualAddress ()),
-                                         area.x2, &rm);
+                                         area.x2, &h.rm);
         }
       }
     }
   }
+}
+
+// Read-only vendor identification. Unlike /defaults/vmm-present this is
+// supplied by the running hypervisor. The guest cannot infer ownership
+// of EL2 or permission to create VMs from the feature ID register.
+extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
+{
+  if (!b || !cap) return 0;
+  BaldurHypervisor h = {};
+  queryHypervisor (h);
+  const auto &el = h.el, &pfr = h.pfr;
+  const auto &hvc = h.hvc, &conduit = h.conduit, &gunyah = h.gunyah, &hasRm = h.hasRm;
+  const auto &uid = h.uid, &api = h.api, &area = h.area;
+  const auto &rm = h.rm;
   IORegistryEntry *hyp = IORegistryEntry::fromPath ("/hypervisor", gIODTPlane);
   bool dt = hyp != nullptr;
   if (hyp) hyp->release ();
@@ -914,6 +929,122 @@ extern "C" size_t baldur_hypervisor_status (char *b, size_t cap)
                     api.x0, api.x1, api.x2, api.x3, (int)area.x0, area.x0 == 0 ? area.x2 : 0ULL,
                     hasRm ? 1U : 0U, rm.tx_irq, rm.rx_irq, rm.tx_depth, rm.tx_size, rm.rx_depth, rm.rx_size);
   return n <= 0 ? 0 : ((size_t)n < cap ? (size_t)n : cap - 1);
+}
+
+// The Gunyah message queue ABI takes a guest virtual buffer, with PUSH
+// for the last (here only) request fragment. Only the RM endpoints from
+// this VM's info area are used. There is no generic user hypercall path.
+static SmcccResult rmTransfer (bool send, uint64_t channel, void *buffer, size_t bytes)
+{
+  const auto address = reinterpret_cast<uintptr_t> (buffer);
+  register uint64_t x0 __asm__ ("x0") = send ? 0xc600801bU : 0xc600801cU;
+  register uint64_t x1 __asm__ ("x1") = channel;
+  register uint64_t x2 __asm__ ("x2") = send ? bytes : address;
+  register uint64_t x3 __asm__ ("x3") = send ? address : bytes;
+  register uint64_t x4 __asm__ ("x4") = send ? 1 : 0;
+  register uint64_t x5 __asm__ ("x5") = 0;
+  __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5)
+                    : : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+  return { x0, x1, x2, x3 };
+}
+
+struct RmTransaction {
+  int tx, rx;
+  uint32_t error, size, other, polls;
+  uint16_t value;
+};
+
+// One outstanding request, serialized by gBaldurRmLock. A delayed answer
+// must be reconciled before sending a new allocation or release.
+static BaldurRmHeader rmPending;
+static uint16_t rmSeq, rmOwnId, rmAllocated;
+
+static int rmExchange (const BaldurRmInfo &rm, uint32_t msg, uint16_t id, RmTransaction &t)
+{
+  if (!rmPending.msg) {
+    alignas(16) struct {
+      BaldurRmHeader header;
+      uint32_t arg;
+    } request = { { 0x21, 1, ++rmSeq, msg }, id };
+    const size_t bytes = msg == kBaldurRmGetVmid ? 8 : 12;
+    t.tx = (int)rmTransfer (true, rm.tx, &request, bytes).x0;
+    if (t.tx) return EIO;
+    rmPending = request.header;
+  } else if (msg != rmPending.msg) {
+    return EBUSY;
+  }
+
+  alignas(16) uint8_t reply[240];
+  for (unsigned i = 0; i < 250; ++i) {
+    auto result = rmTransfer (false, rm.rx, reply, sizeof(reply));
+    t.rx = (int)result.x0;
+    ++t.polls;
+    if (t.rx == 60) { // GUNYAH_ERROR_MSGQUEUE_EMPTY
+      IOSleep (1);
+      continue;
+    }
+    if (t.rx || result.x1 > sizeof(reply)) return EIO;
+    t.size = (uint32_t)result.x1;
+    BaldurRmReply r = {};
+    memcpy (&r, reply, t.size < sizeof(r) ? t.size : sizeof(r));
+    if (!baldur_rm_match (&r, t.size, rmPending)) {
+      ++t.other;
+      continue;
+    }
+    rmPending = {};
+    t.error = r.error;
+    if (t.error) return EIO;
+    t.value = (uint16_t)r.value;
+    return 0;
+  }
+  return ETIMEDOUT;
+}
+
+extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
+{
+  if ((mode != 1 && mode != 2) || !b || !cap) return EINVAL;
+  BaldurHypervisor h = {};
+  queryHypervisor (h);
+  const auto &rm = h.rm;
+  RmTransaction t = {};
+  const char *step = "endpoint";
+  int err = ENODEV;
+  uint16_t guest = rmAllocated;
+  unsigned released = 0;
+  if (!h.hasRm || rm.tx == rm.rx || !rm.tx_depth || !rm.rx_depth ||
+      rm.tx_size < 12 || rm.rx_size != 240) goto done;
+
+  if (rmPending.msg == kBaldurRmAlloc || rmAllocated) {
+    if (mode != 2) { err = EBUSY; goto done; }
+  } else {
+    step = "get-vmid";
+    err = rmExchange (rm, kBaldurRmGetVmid, 0, t);
+    if (err) goto done;
+    rmOwnId = t.value;
+    if (rmOwnId == 0xffffU) { err = EIO; goto done; }
+  }
+  if (mode == 2) {
+    if (!rmAllocated) {
+      step = "allocate";
+      err = rmExchange (rm, kBaldurRmAlloc, 0, t);
+      if (err) goto done;
+      guest = t.value;
+      if (!guest || guest == rmOwnId || guest == 0xffffU) { err = EIO; goto done; }
+      rmAllocated = guest;
+    }
+    step = "release";
+    err = rmExchange (rm, kBaldurRmRelease, rmAllocated, t);
+    if (err) goto done;
+    rmAllocated = 0;
+    released = 1;
+  }
+  step = "ok";
+done:
+  snprintf (b, cap, "mode=%d step=%s rc=%d self=%u guest=%u released=%u held=%u seq=%u pending=%x "
+            "tx_rc=%d rx_rc=%d rm_error=%x bytes=%u other=%u polls=%u",
+            mode, step, err, rmOwnId, guest, released, rmAllocated, rmSeq, rmPending.msg,
+            t.tx, t.rx, t.error, t.size, t.other, t.polls);
+  return err;
 }
 
 extern "C" int (*baldur_c4_wait) (unsigned) __attribute__((weak_import));

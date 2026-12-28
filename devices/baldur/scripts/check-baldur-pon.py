@@ -658,11 +658,23 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
 
 int main(void) {
     uint32_t info[18] = {3U << 16, 40, 32, 1U << 31};
+    info[8] = 3; info[9] = 12; info[10] = 4;
     info[12] = 51; info[13] = 52;
     info[14] = info[16] = 8; info[15] = info[17] = 240;
     BaldurRmInfo rm = {};
     assert(baldur_gunyah_rm_info(info, sizeof(info), &rm));
     assert(rm.tx_irq == 51 && rm.rx_irq == 52 && rm.tx_depth == 8 && rm.rx_size == 240);
+    assert(rm.tx == (12ULL << 32 | 3ULL) && rm.rx == 4);
+    BaldurRmHeader req = {0x21, 1, 7, kBaldurRmGetVmid};
+    BaldurRmReply rep = {{0x21, 2, 7, kBaldurRmGetVmid}, 0, 2};
+    assert(baldur_rm_match(&rep, 16, req) && !baldur_rm_match(&rep, 12, req));
+    rep.header.seq++;
+    assert(!baldur_rm_match(&rep, 16, req));
+    rep.header.seq = req.seq;
+    rep.header.msg = req.msg = kBaldurRmRelease;
+    assert(baldur_rm_match(&rep, 12, req));
+    rep.header.type = 6;
+    assert(!baldur_rm_match(&rep, 16, req));
     assert(!baldur_gunyah_rm_info(info, sizeof(info) - 1, &rm));
     info[3] = 0;
     assert(!baldur_gunyah_rm_info(info, sizeof(info), &rm));

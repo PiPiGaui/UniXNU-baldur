@@ -1484,6 +1484,45 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_hypervisor,
     NULL, 0, hypervisor_read, "A",
     "Current EL and SMCCC vendor hypervisor identity");
 
+static IOLock *gBaldurRmLock = nullptr;
+static char gBaldurRmStatus[320] = "step=idle";
+
+static int
+rm_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	IOLock *l = getAtomicLock(&gBaldurRmLock);
+	if (!l) return ENOMEM;
+	char text[sizeof(gBaldurRmStatus)];
+	IOLockLock(l);
+	size_t n = strlcpy(text, gBaldurRmStatus, sizeof(text));
+	IOLockUnlock(l);
+	return SYSCTL_OUT(req, text, n + 1);
+}
+
+static int
+rm_probe_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int mode = 0;
+	int err = sysctl_handle_int(oidp, &mode, 0, req);
+	if (err || !req->newptr) return err;
+	if (mode != 1 && mode != 2) return EINVAL;
+	IOLock *l = getAtomicLock(&gBaldurRmLock);
+	if (!l) return ENOMEM;
+	IOLockLock(l);
+	err = baldur_rm_probe(mode, gBaldurRmStatus, sizeof(gBaldurRmStatus));
+	IOLockUnlock(l);
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, rm_status_read, "A", "Last Gunyah RM request status");
+SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, rm_probe_ctl, "I", "Gunyah RM: 1 query current VMID, 2 allocate and release a dynamic VMID");
+
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_diag,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cf_diag_read, "A",
