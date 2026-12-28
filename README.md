@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177l](records/2026-12-28-r177l.md) 音频 DSP 接管后撤销专用 LP0 启动带宽，保留共享请求。7 次休眠均恢复。满电 36 秒试验中应用处理器休眠占比 99.0155%，音频和计算 DSP 均为 100%。实测充电阶段不同，SoCCP 和内存驻留也有差异。未测离电功耗。
+**最近一次真机验证**　[R177m](records/2026-12-28-r177m.md) 按本机原厂驱动校准 A840 休眠恢复表，把末条保护规则写回第 63 号槽。休眠前后 2208 个寄存器值零差异，4 次休眠全部恢复。最后一路 GPU 供电仍保留，尚未测得 GX 断电或离电续航。
+
+**R177l 记录**　[R177l](records/2026-12-28-r177l.md) 音频 DSP 接管后撤销专用 LP0 启动带宽，保留共享请求。7 次休眠均恢复。满电 36 秒试验中应用处理器休眠占比 99.0155%，音频和计算 DSP 均为 100%。实测充电阶段不同，SoCCP 和内存驻留也有差异。未测离电功耗。
 
 **R177k 记录**　[R177k](records/2026-12-28-r177k.md) 修复应用注销后系统仍等满 30 秒的问题。双进程提前注销时，桌面进入后台从 30.005 秒缩至 1.102 秒。连续复测中，netbiosd 注销后 2.328 ms 完成这一阶段。15 次请求中 13 次睡眠恢复、2 次提前取消。蓝牙等待和整机功耗仍待查。
 
@@ -682,7 +684,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177l](records/2026-12-28-r177l.md) Dropped the LPASS-only LP0 boot request at DSP handover and kept shared votes intact. All seven sleep cycles resumed. During the 36-second trial on AC with a full battery, the application processor slept 99.0155% of the sampled interval and both DSPs slept 100%. SoCCP and DDR residency varied between charging states. Battery power remains unmeasured.
+**Last device test**　[R177m](records/2026-12-28-r177m.md) Aligned the A840 restore lists with the stock TB323FU driver and corrected the final protection slot to 63. All 2,208 register comparisons matched before and after four successful sleep cycles. The last GPU power request stayed active. GX power collapse and battery life remain unverified.
+
+**R177l baseline**　[R177l](records/2026-12-28-r177l.md) Dropped the LPASS-only LP0 boot request at DSP handover and kept shared votes intact. All seven sleep cycles resumed. During the 36-second trial on AC with a full battery, the application processor slept 99.0155% of the sampled interval and both DSPs slept 100%. SoCCP and DDR residency varied between charging states. Battery power remains unmeasured.
 
 **R177k baseline**　[R177k](records/2026-12-28-r177k.md) Removed a stale sleep request when its app unsubscribes. The two-client test took 1.102 s to enter dark wake, down from 30.005 s. In a live trial, that stage finished 2.328 ms after netbiosd unsubscribed. Of 15 requests, 13 reached sleep and resumed, and two were cancelled earlier. Bluetooth latency and battery use remain open.
 

@@ -5256,6 +5256,9 @@ static const uint32_t a840_protect[] = {
 	PROT_RO(0x27880, 0x0385), PROT_NA(0x27882, 0x0009), PROT_NA(0x27c06, 0x0000),
 };
 
+_Static_assert(sizeof(a840_protect) / sizeof(a840_protect[0]) == BALDUR_A840_IFPC_PROTECT_COUNT,
+    "Initial protection programming and IFPC restore must cover the same spans");
+
 static const uint32_t a8xx_bicubic[20] = {
 	0x00000000, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0, 0x00000000, 0x3fd093e8, 0x3f4133dc,
 	0x3ea1dfdb, 0x3e0283e0, 0x0000ac2b, 0x0000f01d, 0x00114412, 0x0021980a, 0x0051ec05, 0x0000380e,
@@ -5331,7 +5334,7 @@ gpu_level15(void)
 	gw_pipe(PIPE_BV, 0x84e, cntl);
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	for (unsigned i = 0; i < n; i++) {
-		gw(0x850 + i, a840_protect[i]);
+		gw(baldur_a840_protect_reg(i), a840_protect[i]);
 	}
 	gw_pipe(PIPE_BR, 0x8af, a840_protect[n - 1]);
 	gw_pipe(PIPE_BV, 0x8af, a840_protect[n - 1]);
@@ -5358,14 +5361,15 @@ gpu_level15(void)
 	printf("[BALDUR-A840]: hw_init rest: gmem min %08x%08x trap %08x%08x ubwc gras %x ccu %x cmp %x sp %x tpl1 %x\n",
 	    gr(0xf09), gr(0xf08), gr(0xe09), gr(0xe08), br_gras, br_ccu, br_cmp, gr(0xae02), gr(0xb604));
 	printf("[BALDUR-A840]: hw_init rest: protect cntl br %08x bv %08x global[0] %08x [%u] %08x gmem_protect %08x "
-	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850), n - 1, gr(0x850 + n - 1),
+	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850),
+	    baldur_a840_protect_reg(n - 1) - 0x850u, gr(baldur_a840_protect_reg(n - 1)),
 	    br_gmemp, gr(RBBM_INT_0_MASK), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
 /* Gen8.2 AO mode in the downstream boot profile. RBBM load follows a8xx_set_hwcg.
  *
  * MUST run STRICTLY AFTER baldur_a840_ifpc_pack_pwrup() (a8xx_gpu.c:850-856) so
- * all 242 GX registers are sampled while clocks are ungated! */
+ * all GX register values are sampled while clocks are ungated! */
 static void
 gpu_enable_hwcg(void)
 {
@@ -7434,12 +7438,13 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	const uint32_t fctrl    = gpu_gmu ? gmu_rd(BALDUR_A840_GMU_AO_AHB_FENCE_CTRL) : 0u;
 	const uint32_t fst      = gpu_gmu ? gmu_rd(BALDUR_A840_GMU_AHB_FENCE_STATUS) : 0u;
 	const uint64_t xo4      = gpu_ifpc_xo4_ticks();
-	uint32_t ph[4] = { 0 }, p_sp = 0u, p_uche = 0u;
+	uint32_t ph[4] = { 0 }, p_sp = 0u, p_uche = 0u, p_end = 0u;
 	if (gpu_bufs[4].va && gpu_ifpc_pwrup_ready) {
 		const uint32_t *pw = (const uint32_t *)gpu_bufs[4].va;
 		ph[0] = pw[0]; ph[1] = pw[1]; ph[2] = pw[2]; ph[3] = pw[3];
 		p_sp   = pw[4 + 2 * 2 + 1];
 		p_uche = pw[4 + BALDUR_A840_IFPC_REG_COUNT * 2 + 2 * 2 + 1];
+		p_end  = pw[4 + (BALDUR_A840_IFPC_REG_COUNT - 1) * 2 + 1];
 	}
 	uint32_t gl[8] = { 0 };
 	if (gmu_bufs[2].va && gmu_bufs[2].pa) {
@@ -7450,7 +7455,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	char text[2048];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
-	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
+	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x protect63=%08x arc_adj=%x/%x "
 	    "log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x "
 	    "path=%u hyst=%x fence_shadow=%x need_fence=%u need_flush=%u save_list=%u range=%08x "
 	    "sub_gdsc=%08x sub_cfg=%08x misc_pwr=%08x gmu_pwr=%08x "
@@ -7470,7 +7475,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "t5=%x/%x/%x/%x/%x t9=%x/%x/%x/%x/%x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
-	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
+	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after, p_end,
 	    arc_gx_adjusted, arc_cx_adjusted,
 	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7],
 	    path.sampled, path.hyst, path.fence, path.fence_next, path.flush_next, path.saved_list, path.range,
