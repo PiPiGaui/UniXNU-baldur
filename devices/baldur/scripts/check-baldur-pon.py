@@ -120,6 +120,7 @@ static size_t host_strlcpy(char *dst, const char *src, size_t cap) {
 #include "BaldurPlatformIpc.h"
 #include "BaldurArmCpu/BaldurGunyahProbe.h"
 #include "BaldurQcomRpmh.h"
+#include "BaldurSleepStats.h"
 #include "BaldurQcomSmem.h"
 #include "BaldurUfsFat.h"
 
@@ -406,6 +407,22 @@ static void test_spmi_v8_observer_and_bounds(MmioRegion &core, MmioRegion &cmap,
 }
 
 static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
+    {
+        std::vector<uint8_t> mem(32768, 0);
+        const uint8_t record[32] = {0, 0, 0, 0, 9};
+        QcomSmem sm = {mem.data(), (uint32_t)mem.size()};
+        uint32_t off = 0;
+        build_global_smem(mem, 0x434F5424U, 0x54525024U, 0xA5A5U, 631U, 32U, record);
+        assert(!baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 631, off));
+        assert(qcom_smem_read32(&sm, off+4) == 9);
+        assert(baldur_sleep_item(sm, 5, 631, off) == QcomSmemNoPartition);
+        assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 607, off) == QcomSmemMissing);
+        build_global_smem(mem, 0x434F5424U, 0x54525024U, 0xA5A5U, 631U, 24U, record);
+        assert(baldur_sleep_item(sm, QCOM_SMEM_HOST_GLOBAL, 631, off) == QcomSmemCorrupt);
+        assert(!baldur_vote_offset(0, 10) && !baldur_vote_offset(0xa1157a75U, 0));
+        assert(!baldur_vote_offset(0xa1157a75U, 21));
+        assert(baldur_vote_offset(0xa1157a75U, 20) == 0x200);
+    }
     /* 1. Tight ASan heap buffer tests on qcom_smem_partition / qcom_smem_find directly */
     {
         std::vector<uint8_t> tight(32768, 0);

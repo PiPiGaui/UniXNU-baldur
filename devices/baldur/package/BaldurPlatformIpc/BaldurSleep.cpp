@@ -26,6 +26,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
+#include "BaldurSleepStats.h"
 #include "BaldurHardware.h"
 #include "BaldurPlatformIpc.h"
 #include "../BaldurArmCpu/ArmCpuSleep.h"
@@ -329,14 +330,14 @@ struct SleepStatsView {
 
 	~SleepStatsView() { if (mapping) mapping->release(); }
 
-	bool open(uint64_t pa, uint32_t bytes)
+	bool open(uint64_t pa, uint32_t bytes, IOOptionBits cache = kIOMapInhibitCache)
 	{
 		if (!pa || (pa & 7U)) return false;
 		const uint32_t off = pa & 0x3fffU;
 		const uint64_t len = (off + bytes + 0x3fffULL) & ~0x3fffULL;
 		IODeviceMemory *mem = IODeviceMemory::withRange(pa - off, len);
 		if (!mem) return false;
-		mapping = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+		mapping = mem->map(kIOMapAnywhere | cache | kIOMapReadOnly);
 		mem->release();
 		if (!mapping || !mapping->getVirtualAddress()) return false;
 		p = reinterpret_cast<volatile uint8_t *>(mapping->getVirtualAddress()) + off;
@@ -408,10 +409,18 @@ static int cpuSleepCounters(CpuSleepCounters &s)
 
 /* rpmh-stats-v4, three 32-byte records. Keep the firmware's raw
  * accumulated ticks separate from any currently open interval. */
-struct RpmhSleepCounter {
-	uint32_t tag, count;
-	uint64_t entry, exit, ticks;
-};
+static int readSleepRecord(const SleepStatsView &ram, uint32_t off, RpmhSleepCounter &r)
+{
+	r.tag = mmioRd32(ram.p, off);
+	r.count = mmioRd32(ram.p, off + 4);
+	r.entry = ram.read64(off + 8);
+	r.exit = ram.read64(off + 16);
+	r.ticks = ram.read64(off + 24);
+	if (r.count != mmioRd32(ram.p, off + 4) ||
+	    r.entry != ram.read64(off + 8) || r.exit != ram.read64(off + 16) ||
+	    r.ticks != ram.read64(off + 24)) return EAGAIN;
+	return 0;
+}
 
 static int rpmhSleepCounters(RpmhSleepCounter (&out)[3])
 {
@@ -420,17 +429,101 @@ static int rpmhSleepCounters(RpmhSleepCounter (&out)[3])
 	for (unsigned i = 0; i < 3; ++i) {
 		const uint32_t off = 0x48 + i * 32;
 		RpmhSleepCounter &r = out[i];
-		r.tag = mmioRd32(ram.p, off);
-		r.count = mmioRd32(ram.p, off + 4);
-		r.entry = ram.read64(off + 8);
-		r.exit = ram.read64(off + 16);
-		r.ticks = ram.read64(off + 24);
+		const int rc = readSleepRecord(ram, off, r);
+		if (rc) return rc;
 		if (!r.tag || r.tag == UINT32_MAX) return ENODATA;
-		if (r.count != mmioRd32(ram.p, off + 4) ||
-		    r.entry != ram.read64(off + 8) || r.exit != ram.read64(off + 16)) return EAGAIN;
 	}
 	return 0;
 }
+
+/* Consult only the seven peers declared by the board. CDSP, SOCCP and
+ * DCP use the same item number in different private partitions. */
+static int
+sleep_subsystems_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[896] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (baldur_system_is_sleeping()) return EBUSY;
+	struct Peer { const char *name; uint16_t host, item; };
+	static const Peer peers[] = {
+		{"apss", QCOM_SMEM_HOST_GLOBAL, 631}, {"modem", 1, 605},
+		{"adsp", 2, 606}, {"adsp_island", 2, 613}, {"cdsp", 5, 607},
+		{"soccp", 19, 607}, {"dcp", 22, 607},
+	};
+	SleepStatsView ram;
+	if (!ram.open(BALDUR_SMEM_PA, BALDUR_SMEM_SIZE, kIOMapWriteCombineCache)) return ENXIO;
+	const QcomSmem smem = {ram.p, (uint32_t)BALDUR_SMEM_SIZE};
+	size_t n = 0;
+	for (const Peer &peer : peers) {
+		uint32_t off = 0;
+		int rc = baldur_sleep_item(smem, peer.host, peer.item, off);
+		RpmhSleepCounter r = {};
+		if (!rc) rc = readSleepRecord(ram, off, r);
+		const int len = snprintf(buf + n, sizeof(buf) - n, "%s%s=%d/%08x/%u/%llu/%llu/%llu",
+		    n ? " " : "", peer.name, rc, r.tag, r.count, r.entry, r.exit, r.ticks);
+		if (len < 0 || (size_t)len >= sizeof(buf) - n) return EOVERFLOW;
+		n += len;
+	}
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+
+static uint32_t sleepVoteBusy;
+
+static int
+sleep_votes_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[640] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	if (baldur_system_is_sleeping()) return EBUSY;
+	SleepStatsView ram;
+	if (!ram.open(0x0c3f0000ULL, 0x400)) return ENXIO;
+	const uint32_t magic = mmioRd32(ram.p, kBaldurDdrStats);
+	const uint32_t count = mmioRd32(ram.p, kBaldurDdrStats + 4);
+	const uint32_t off = baldur_vote_offset(magic, count);
+	int n = snprintf(buf, sizeof(buf), "magic=%08x n=%u off=%x", magic, count, off);
+	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+	if (!off) return SYSCTL_OUT(req, buf, (size_t)n + 1);
+
+	/* The existing QMP owner lock covers a transaction. Serialize the
+	 * two snapshots here as well. No writes to the vote RAM or TCS. */
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&sleepVoteBusy, &expected, 1U, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return EBUSY;
+	struct VoteRequest {
+		const char *name, *msg;
+		uint32_t words;
+	};
+	static const VoteRequest requests[] = {
+		{"ddr", "{class: ddr, res: drvs_ddr_votes}", kBaldurDdrWords},
+		{"cx", "{class: misc_debug, res: cx_vote}", kBaldurCxWords},
+	};
+	int error = 0;
+	for (const VoteRequest &request : requests) {
+		int rc = baldur_system_is_sleeping() ? -EBUSY : baldur_aoss_qmp_send_msg(request.msg, 250U);
+		if (!rc && (mmioRd32(ram.p, kBaldurDdrStats) != magic ||
+		    mmioRd32(ram.p, kBaldurDdrStats + 4) != count)) rc = -EAGAIN;
+		const int len = snprintf(buf + n, sizeof(buf) - n, " %s=%d", request.name, rc);
+		if (len < 0 || (size_t)len >= sizeof(buf) - n) { error = EOVERFLOW; break; }
+		n += len;
+		if (rc) break;
+		for (uint32_t i = 0; i < request.words; ++i) {
+			const int bytes = snprintf(buf + n, sizeof(buf) - n, "/%08x", mmioRd32(ram.p, off + 4 * i));
+			if (bytes != 9 || (size_t)bytes >= sizeof(buf) - n) { error = EOVERFLOW; break; }
+			n += bytes;
+		}
+		if (error) break;
+	}
+	__atomic_store_n(&sleepVoteBusy, 0U, __ATOMIC_RELEASE);
+	if (error) return error;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_subsystems, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_subsystems_read, "A", "Per-subsystem SMEM sleep status, counts and ticks");
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_votes_read, "A", "On-demand AOP DDR and CX vote snapshots");
 
 static int
 sleep_residency_read SYSCTL_HANDLER_ARGS

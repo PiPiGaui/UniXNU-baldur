@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177](records/2026-12-28-r177.md) CPUCP 确认接电休眠确实进入 SS3。5、12、60 秒三轮共 154 次，普通等待两轮均为零。AOSS、CX 和 DDR 的休眠计数仍为零。
+**最近一次真机验证**　[R177a](records/2026-12-28-r177a.md) 接电两轮 SS3 的 APSS 与 CPUCP 都各增 24 次，普通等待均为零。48 次交叉试验确认 GPU 和 MEMLAT 分别影响 DDR 第 9、1 号请求。整机电源域仍无新增休眠记录。
+
+**R177 记录**　[R177](records/2026-12-28-r177.md) CPUCP 确认接电休眠确实进入 SS3。5、12、60 秒三轮共 154 次，普通等待两轮均为零。AOSS、CX 和 DDR 的休眠计数仍为零。
 
 **R176z 记录**　[R176z](records/2026-12-28-r176z.md) A840 已接入 GMU 共享寄存器页。开机、两档混合负载和接电 SS3 前后共 140 次读取均确认固件应答，27 轮 Metal 共享读写零差异。GX 完整断电待验证。
 
@@ -658,7 +660,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177](records/2026-12-28-r177.md) CPUCP confirmed 154 SS3 entries over three plugged-in sleep trials of 5, 12 and 60 seconds. Both WFI controls recorded zero entries. AOSS, CX and DDR sleep counts stayed at zero.
+**Last device test**　[R177a](records/2026-12-28-r177a.md) Two plugged-in SS3 trials each added 24 entries in both APSS and CPUCP. WFI added none. Across 48 trials, DDR slots 9 and 1 tracked GPU bandwidth and the memory latency floor. AOSS, CX and DDR sleep counts did not advance.
+
+**R177 baseline**　[R177](records/2026-12-28-r177.md) CPUCP confirmed 154 SS3 entries over three plugged-in sleep trials of 5, 12 and 60 seconds. Both WFI controls recorded zero entries. AOSS, CX and DDR sleep counts stayed at zero.
 
 **R176z baseline**　[R176z](records/2026-12-28-r176z.md) A840 now shares a virtual register bank with the GMU. All 140 samples across boot, two clock settings and plugged-in SS3 confirmed the firmware marker. All 27 Metal shared-buffer runs matched. Full GX power collapse remains unverified.
 
