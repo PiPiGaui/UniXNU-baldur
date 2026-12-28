@@ -22,7 +22,9 @@
 
 #include "../BaldurHardware.h"
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
+#include "../BaldurDpuDisplay/BaldurDpuProto.h"
 #include "BaldurCamClock.h"
+#include "BaldurCamRaw.h"
 #include "BaldurCamera.h"
 #include "BaldurGc08a8.h"
 #include "QcomCamCci.h"
@@ -228,7 +230,7 @@ void camProbeThread(void *arg, wait_result_t)
 }
 
 static char gCamPhase0Report[768] = "";
-static char gCamPhase1Status[512] = "phase1=idle";
+static char gCamPhase1Status[896] = "phase1=idle";
 static IOLock *gCamPhase1Lock = nullptr;
 
 IOLock *getCamPhase1Lock(void)
@@ -331,6 +333,29 @@ static void rxWrite(const MmioWin &w, uint32_t off, uint32_t val)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+static bool csidReset(FrontReceiver &r)
+{
+	const uint32_t mask = rxRead(r.csid, 0x184);
+	const uint32_t cfg = rxRead(r.csid, 0x108);
+	if (mask == UINT32_MAX || cfg == UINT32_MAX) return false;
+	rxWrite(r.csid, 0x188, 1U);
+	rxWrite(r.csid, 0x110, 1U);
+	if (rxRead(r.csid, 0x180) & 1U) return false;
+	rxWrite(r.csid, 0x184, 1U);
+	rxWrite(r.csid, 0x108, 0x11U);
+	rxWrite(r.csid, 0x10c, 0x05U);
+	for (unsigned i = 0; i < 100; ++i) {
+		r.reset = rxRead(r.csid, 0x180);
+		if (r.reset & 1U) break;
+		IOSleep(1);
+	}
+	rxWrite(r.csid, 0x188, 1U);
+	rxWrite(r.csid, 0x110, 1U);
+	rxWrite(r.csid, 0x184, mask);
+	rxWrite(r.csid, 0x108, cfg);
+	return r.reset != UINT32_MAX && (r.reset & 1U) && !(rxRead(r.csid, 0x180) & 1U);
+}
+
 /* No lane enable, sensor stream or write-master programming. Read the
  * 3 nm PHY revision and check a fresh Gen4 CSID_LITE1 reset completion. */
 static bool frontRxReset(FrontReceiver &r, const char **step)
@@ -355,25 +380,374 @@ static bool frontRxReset(FrontReceiver &r, const char **step)
 	    !r.vfeRev || r.vfeRev == UINT32_MAX) return false;
 
 	*step = "csid-reset";
-	const uint32_t mask = rxRead(r.csid, 0x184);
-	const uint32_t cfg = rxRead(r.csid, 0x108);
-	if (mask == UINT32_MAX || cfg == UINT32_MAX) return false;
-	rxWrite(r.csid, 0x188, 1U);
-	rxWrite(r.csid, 0x110, 1U);
-	if (rxRead(r.csid, 0x180) & 1U) return false;
-	rxWrite(r.csid, 0x184, 1U);
-	rxWrite(r.csid, 0x108, 0x11U);
-	rxWrite(r.csid, 0x10c, 0x05U);
-	for (unsigned i = 0; i < 100; ++i) {
-		r.reset = rxRead(r.csid, 0x180);
-		if (r.reset & 1U) break;
-		IOSleep(1);
+	return csidReset(r);
+}
+
+struct RawBlock {
+	IOBufferMemoryDescriptor *mem;
+	uint8_t *va;
+};
+
+struct RawContext {
+	MmioWin smmu;
+	RawBlock pt, image[2];
+	uint64_t ptPa;
+	uint32_t cbOff, bank, smrIndex, oldSmr, oldRoute;
+	uint32_t fault, gfsr;
+	bool attached, keep;
+};
+static RawContext gHeldRaw = {};
+
+static void rawClean(const uint8_t *addr, size_t bytes)
+{
+	uint64_t ctr = 0;
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	size_t line = 4U << ((ctr >> 16) & 15U);
+	if (line > 4096U) line = 64U;
+	for (size_t i = 0; i < bytes; i += line)
+		__asm__ volatile("dc civac, %0" :: "r"(addr + i) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool rawAlloc(RawBlock &b, size_t bytes, bool contiguous)
+{
+	IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
+	    static_cast<IOOptionBits>(kIOMemoryMapperNone);
+	if (contiguous) options |= kIOMemoryPhysicallyContiguous;
+	b.mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, options, bytes, ((1ULL << 40) - 1ULL) & ~0x3fffULL);
+	if (!b.mem) return false;
+	if (b.mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		b.mem->release();
+		b.mem = nullptr;
+		return false;
 	}
-	rxWrite(r.csid, 0x188, 1U);
-	rxWrite(r.csid, 0x110, 1U);
-	rxWrite(r.csid, 0x184, mask);
-	rxWrite(r.csid, 0x108, cfg);
-	return r.reset != UINT32_MAX && (r.reset & 1U) && !(rxRead(r.csid, 0x180) & 1U);
+	b.va = static_cast<uint8_t *>(b.mem->getBytesNoCopy());
+	return b.va != nullptr;
+}
+
+static void rawFree(RawBlock &b)
+{
+	if (b.mem) {
+		b.mem->complete(kIODirectionInOut);
+		b.mem->release();
+		b.mem = nullptr;
+		b.va = nullptr;
+	}
+}
+
+static bool rawBuildTables(RawContext &ctx)
+{
+	if (!rawAlloc(ctx.pt, BALDUR_RAW_TABLE_BYTES, true)) return false;
+	IOByteCount len = 0;
+	ctx.ptPa = ctx.pt.mem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
+	if (len < BALDUR_RAW_TABLE_BYTES) return false;
+	memset(ctx.pt.va, 0, BALDUR_RAW_TABLE_BYTES);
+	auto *pt = reinterpret_cast<uint64_t *>(ctx.pt.va);
+	if (!baldur_raw_pt_init(pt, ctx.ptPa)) return false;
+	for (unsigned i = 0; i < 2; ++i) {
+		auto &frame = ctx.image[i];
+		if (!rawAlloc(frame, BALDUR_RAW_ALLOC, false)) return false;
+		for (unsigned off = 0; off < BALDUR_RAW_ALLOC; off += 4096U) {
+			uint64_t pa = frame.mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+			if (len < 4096 || !baldur_raw_pt_map(pt, i, off, pa)) return false;
+		}
+		memset(frame.va, 0xa5, BALDUR_RAW_ALLOC);
+		rawClean(frame.va, BALDUR_RAW_ALLOC);
+	}
+	rawClean(ctx.pt.va, BALDUR_RAW_TABLE_BYTES);
+	return true;
+}
+
+static bool rawSync(RawContext &c)
+{
+	rxWrite(c.smmu, c.cbOff + BALDUR_DPU_SMMU_CB_TLBIASID, c.bank);
+	rxWrite(c.smmu, c.cbOff + BALDUR_DPU_SMMU_CB_TLBSYNC, 0);
+	for (unsigned i = 0; i < 1000; ++i) {
+		if (!(rxRead(c.smmu, c.cbOff + BALDUR_DPU_SMMU_CB_TLBSTATUS) & 1U)) return true;
+		IODelay(5);
+	}
+	return false;
+}
+
+static bool rawDetachLocked(RawContext &c)
+{
+	if (!c.attached) return true;
+	const uint32_t smr = 0x800 + c.smrIndex * 4, route = 0xc00 + c.smrIndex * 4;
+	c.fault |= rxRead(c.smmu, c.cbOff + 0x58);
+	c.gfsr = rxRead(c.smmu, 0x48);
+	if (baldur_apps_smmu_cb_owner(c.bank) != BALDUR_SMMU_OWNER_CAMERA) return false;
+	rxWrite(c.smmu, smr, 0);
+	rxWrite(c.smmu, route, c.oldRoute);
+	rxWrite(c.smmu, smr, c.oldSmr);
+	if (rxRead(c.smmu, smr) != c.oldSmr || rxRead(c.smmu, route) != c.oldRoute) return false;
+	rxWrite(c.smmu, c.cbOff, 0);
+	if ((rxRead(c.smmu, c.cbOff) & 1U) || !rawSync(c)) return false;
+	rxWrite(c.smmu, c.cbOff + 0x20, 0);
+	rxWrite(c.smmu, c.cbOff + 0x24, 0);
+	if (rxRead(c.smmu, c.cbOff + 0x20) || rxRead(c.smmu, c.cbOff + 0x24)) return false;
+	baldur_apps_smmu_release_cb(c.bank, BALDUR_SMMU_OWNER_CAMERA);
+	c.attached = false;
+	return true;
+}
+
+static int rawAttachLocked(RawContext &c)
+{
+	auto &m = c.smmu;
+	const uint32_t id0 = rxRead(m, 0x20);
+	const uint32_t id1 = rxRead(m, 0x24);
+	const uint32_t id2 = rxRead(m, 0x28);
+	uint32_t n = id0 & 255U, banks = id1 & 255U;
+	const uint32_t pages = 1U << (((id1 >> 28) & 7U) + 1);
+	if (id0 == UINT32_MAX || id2 == UINT32_MAX || id1 >> 31 || !n ||
+	    banks < 8 || banks > 128 || pages > 128) return ENODEV;
+	if (n > 128) n = 128;
+	uint32_t smr[128], route[128], ctl[128];
+	unsigned slot = n, vacant = n;
+	for (unsigned i = 0; i < n; ++i) {
+		smr[i] = rxRead(m, 0x800 + i * 4);
+		route[i] = rxRead(m, 0xc00 + i * 4);
+		if (!(smr[i] & (1U << 31))) { vacant = i; continue; }
+		const unsigned mask = (smr[i] >> 16) & 0x7fffU;
+		if (((smr[i] ^ BALDUR_RAW_SID) & ~mask & 0x7fffU) == 0) {
+			if (mask || slot < n) return EBUSY;
+			const unsigned oldBank = route[i] & 255U;
+			if (((route[i] >> 16) & 3U) == 0 &&
+			    (oldBank >= banks || baldur_apps_smmu_cb_owner(oldBank) != BALDUR_SMMU_OWNER_FREE ||
+			     (rxRead(m, (pages + oldBank) << 12) & 1U))) return EBUSY;
+			slot = i;
+		}
+	}
+	if (slot == n) slot = vacant;
+	if (slot == n) return ENOSPC;
+	for (unsigned i = 0; i < banks; ++i) {
+		ctl[i] = rxRead(m, (pages + i) << 12);
+		if (baldur_apps_smmu_cb_owner(i) != BALDUR_SMMU_OWNER_FREE) ctl[i] |= 1U;
+	}
+	const uint32_t bank = baldur_dpu_pick_free_bank(smr, route, n, ctl, banks);
+	if (bank >= banks) return ENOSPC;
+	c.bank = bank;
+	c.cbOff = (pages + bank) << 12;
+	c.smrIndex = slot;
+	c.oldSmr = smr[slot];
+	c.oldRoute = route[slot];
+	c.attached = true;
+	baldur_apps_smmu_reserve_cb(bank, BALDUR_SMMU_OWNER_CAMERA);
+	const uint32_t cb = c.cbOff, oas = (id2 >> 4) & 7U;
+	rxWrite(m, 0x1800 + bank * 4, BALDUR_DPU_SMMU_CBA2R_VA64);
+	rxWrite(m, 0x1000 + bank * 4, BALDUR_DPU_SMMU_CBAR_S1_BYP);
+	rxWrite(m, cb + 0x10, BALDUR_DPU_SMMU_TCR2_PA(oas <= 5U ? oas : 2U));
+	rxWrite(m, cb + 0x30, BALDUR_DPU_SMMU_TCR_64GB);
+	rxWrite(m, cb + 0x20, (uint32_t)c.ptPa);
+	rxWrite(m, cb + 0x24, (uint32_t)(c.ptPa >> 32) | (bank << 16));
+	rxWrite(m, cb + 0x28, 0);
+	rxWrite(m, cb + 0x2c, 0);
+	rxWrite(m, cb + 0x38, BALDUR_DPU_SMMU_MAIR0);
+	rxWrite(m, cb + 0x3c, 0);
+	if (!rawSync(c)) return ETIMEDOUT;
+	const uint32_t fsr = rxRead(m, cb + 0x58);
+	if (fsr == UINT32_MAX) return EIO;
+	if (fsr & BALDUR_DPU_SMMU_FSR_FAULT) rxWrite(m, cb + 0x58, fsr);
+	rxWrite(m, cb, BALDUR_DPU_SMMU_SCTLR_ON);
+	if (!(rxRead(m, cb) & 1U)) return EIO;
+	const uint32_t match = (1U << 31) | BALDUR_RAW_SID;
+	rxWrite(m, 0xc00 + 4 * slot, bank);
+	rxWrite(m, 0x800 + 4 * slot, match);
+	if (rxRead(m, 0x800 + 4 * slot) != match || (rxRead(m, 0xc00 + 4 * slot) & 0x300ffU) != bank)
+		return EIO;
+	return 0;
+}
+
+static void rawPhyStart(FrontReceiver &r)
+{
+	auto &p = r.phy;
+	rxWrite(p, 0x1000, 1U);
+	IOSleep(6);
+	rxWrite(p, 0x1000, 0U);
+	rxWrite(p, 0x1018, 2U);
+	rxWrite(p, 0x1014, 0xd5U);
+	rxWrite(p, 0x1018, 1U);
+	rxWrite(p, 0x101c, 2U);
+	rxWrite(p, 0x1000, 0U);
+	rxWrite(p, 0x101c, 0x7aU);
+	rxWrite(p, 0x1018, 1U);
+	const uint16_t lanes[] = {0, 0xe00, 0x400, 0x800, 0xc00};
+	for (auto base : lanes) {
+		auto put = [&](uint32_t off, uint32_t value) { rxWrite(p, base + off, value); };
+		put(0x94, 0); put(0xa0, 0); put(0x90, 15); put(0x98, 8);
+		put(0x94, 7); IODelay(1); put(0x30, 0);
+		if (base == 0xe00) {
+			put(0x28, 4); put(0, 0x80); put(0x0c, 0xff); put(0x38, 31);
+		} else {
+			put(0, 0x8e); put(0x38, 0xfe);
+		}
+		put(0x2c, 1); put(0x34, 15); put(0x1c, 10); put(0x14, 0x60);
+		put(0x3c, 0xb8); put(4, 12); put(0x20, 0);
+		put(8, 31); /* 336 MHz DDR, 400 MHz timer */
+		put(0x10, 0x52);
+	}
+	for (unsigned off = 0x102c; off <= 0x1054; off += 4) rxWrite(p, off, 0);
+}
+
+struct RawReport {
+	int attachRc;
+	uint32_t bank, slot, fault, global, top, done, rx, rdi, cci, stop, sampled, guard, levels;
+	uint16_t bars[8];
+	bool held;
+};
+
+static bool rawTestPattern(const QcomCamOps *io, RawReport &s)
+{
+	for (unsigned i = 0; i < 2; ++i) {
+		const uint16_t reg = i ? 0x008c : 0x008d;
+		const uint8_t want = i ? 1U : 0x10U;
+		s.cci = qcom_cam_cci_write_reg(io, 0, 1, 0x31, reg, want, 1);
+		if (s.cci) return false;
+		uint8_t got = 0;
+		s.cci = qcom_cam_cci_read_reg(io, 0, 1, 0x31, reg, 2, &got, 1);
+		if (s.cci || got != want) return false;
+	}
+	return true;
+}
+
+static bool rawInspect(RawContext &ctx, RawReport &s)
+{
+	for (auto &b : ctx.image) {
+		rawClean(b.va, BALDUR_RAW_ALLOC);
+		for (unsigned j = BALDUR_RAW_BYTES; j < BALDUR_RAW_ALLOC; ++j)
+			if (b.va[j] != 0xa5) ++s.guard;
+	}
+	const uint8_t *a = ctx.image[0].va;
+	const uint16_t lines[] = {0, 1224, 2447};
+	for (auto y : lines) {
+		const uint8_t *row = a + y * BALDUR_RAW_STRIDE;
+		for (unsigned j = 0; j < BALDUR_RAW_STRIDE; ++j) {
+			if (row[j] != 0xa5U) { ++s.sampled; break; }
+		}
+	}
+	const uint8_t *mid = a + 1224 * BALDUR_RAW_STRIDE;
+	/* Average one Bayer cell at each bar centre, without exporting frame data. */
+	for (unsigned i = 0; i < 8; ++i) {
+		unsigned x = i * 408U + 204U;
+		s.bars[i] = (qcom_cam_raw10_px10(mid, x) + qcom_cam_raw10_px10(mid, x+1) +
+		             qcom_cam_raw10_px10(mid + BALDUR_RAW_STRIDE, x) +
+		             qcom_cam_raw10_px10(mid + BALDUR_RAW_STRIDE, x+1)) / 4U;
+		bool seen = false;
+		for (unsigned j = 0; j < i; ++j) if (s.bars[i] == s.bars[j]) seen = true;
+		if (!seen) ++s.levels;
+	}
+	return s.guard == 0 && s.sampled == 3 && s.levels >= 3;
+}
+
+static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
+                       RawReport &s, const char **step)
+{
+	*step = "sensor-bars";
+	if (!rawTestPattern(io, s)) return false;
+
+	auto C = [&](uint32_t off, uint32_t val) { rxWrite(r.csid, off, val); };
+	auto V = [&](uint32_t off, uint32_t val) { rxWrite(r.vfe, off, val); };
+	const uint32_t oldTop = rxRead(r.csid, 0x184), oldDone = rxRead(r.csid, 0x1a4);
+	const uint32_t oldGating = rxRead(r.vfe, 0x808);
+	const uint32_t wm = rxRead(r.vfe, 0xd00);
+	*step = "rdi-idle";
+	if ((wm & 1U) || oldGating == UINT32_MAX || oldDone == UINT32_MAX || oldTop == UINT32_MAX) {
+		return false;
+	}
+	const uint32_t power = rxRead(r.phy, 0x1018);
+	if (power == UINT32_MAX || (power & 1U)) return false;
+	rawPhyStart(r);
+	/* CSID Lite buffer-done bit 16 belongs to RDI0. WM addresses and
+	 * frame increments use units of 256 bytes. */
+	C(0x188, 9); C(0x184, 9); C(0x1a8, 1U << 16); C(0x1a4, 1U << 16); C(0x110, 1);
+	V(0x808, 0x07ffffff); V(0x928, 0);
+	V(0xd08, BALDUR_RAW_BYTES >> 8); V(0xd0c, 0xffff);
+	V(0xd14, 0xffff); V(0xd18, 0); V(0xd30, 0); V(0xd34, 1);
+	V(0xd60, 1); V(0xd64, 0xffffffffU);
+	V(0xd00, 0x10001);
+	V(0xd04, BALDUR_RAW_IOVA(0) >> 8); V(0xd04, BALDUR_RAW_IOVA(1) >> 8);
+	/* D-PHY2, four lanes, VC0, DT 0x2b, MIPI-packed bypass. */
+	C(0x880, 0x00332103); C(0x884, 1);
+	C(0x3080, 0x002bf160); C(0x3094, 0x8000); C(0x3088, 0); C(0x3080, 0x802bf160);
+	for (unsigned i = 0; i < 2; ++i) { C(0x118, 0x100); C(0x11c, 1); }
+	C(0x114, 0x100); C(0x11c, 1); C(0x3088, 1);
+
+	*step = "stream-on";
+	s.cci = qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 1, 1);
+	if (!s.cci) {
+		*step = "buf-done";
+		for (unsigned i = 0; i < 250; ++i) {
+			s.done = rxRead(r.csid, 0x1a0);
+			if (s.done & (1U << 16)) break;
+			if (rxRead(c.smmu, c.cbOff + 0x58) & BALDUR_DPU_SMMU_FSR_FAULT) break;
+			IOSleep(1);
+		}
+	}
+	s.top = rxRead(r.csid, 0x180);
+	s.rx = rxRead(r.csid, 0x1b0);
+	s.rdi = rxRead(r.csid, 0x224);
+	s.stop = qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 0, 1);
+	IOSleep(40);
+	C(0x3088, 0); C(0x3080, 0x002bf160); C(0x114, 0x100); C(0x11c, 1);
+	V(0xd00, 0); V(0x808, oldGating);
+	C(0x184, oldTop); C(0x1a4, oldDone);
+	if (s.top != UINT32_MAX) C(0x188, s.top);
+	if (s.done != UINT32_MAX) C(0x1a8, s.done);
+	if (s.rx != UINT32_MAX) C(0x1b8, s.rx);
+	if (s.rdi != UINT32_MAX) C(0x22c, s.rdi);
+	C(0x110, 1);
+	rxWrite(r.phy, 0x1014, 0); rxWrite(r.phy, 0x1018, power);
+	const bool reset = csidReset(r);
+	const uint32_t stopped = rxRead(r.vfe, 0xd00);
+	if (s.stop || !reset || (stopped & 1U)) {
+		*step = "raw-drain";
+		c.keep = true;
+		return false;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (s.cci || !(s.done & (1U << 16)) || s.done == UINT32_MAX) return false;
+	*step = "raw-bars";
+	return rawInspect(c, s);
+}
+
+static bool rawTrial(FrontReceiver &r, const QcomCamOps *io, RawReport &s,
+                     const char **step, bool capture)
+{
+	*step = "raw-allocate";
+	if (gHeldRaw.keep) { *step = "raw-held"; return false; }
+	RawContext c = {};
+	bool ok = false;
+	if (rawBuildTables(c) && mapWin(c.smmu, BALDUR_APPS_SMMU_PA, BALDUR_APPS_SMMU_SIZE)) {
+		*step = "raw-smmu";
+		if (!baldur_apps_smmu_lock()) {
+			s.attachRc = rawAttachLocked(c);
+			baldur_apps_smmu_unlock();
+			ok = s.attachRc == 0;
+			if (ok && capture) ok = rawCapture(r, c, io, s, step);
+			if (c.attached && !c.keep) {
+				if (!baldur_apps_smmu_lock()) {
+					c.keep = !rawDetachLocked(c);
+					baldur_apps_smmu_unlock();
+				} else c.keep = true;
+			}
+		}
+	}
+	s.bank = c.bank;
+	s.slot = c.smrIndex;
+	s.fault = c.fault;
+	s.global = c.gfsr;
+	if (c.keep || c.attached) {
+		/* Keep DMA pages and translations owned until the next boot. */
+		if (*step && !strcmp(*step, "raw-bars")) *step = "raw-detach";
+		gHeldRaw = c;
+		gHeldRaw.keep = true;
+		s.held = true;
+		return false;
+	}
+	unmapWin(c.smmu);
+	rawFree(c.image[1]); rawFree(c.image[0]); rawFree(c.pt);
+	if (s.fault & BALDUR_DPU_SMMU_FSR_FAULT) { *step = "raw-fault"; return false; }
+	return ok;
 }
 
 } /* namespace */
@@ -452,12 +826,13 @@ baldur_cam_format_status(char *dst, size_t cap)
 extern "C" int
 baldur_cam_trigger_probe(int mode)
 {
-	if (mode < 1 || mode > 5) return EINVAL;
+	if (mode < 1 || mode > 7) return EINVAL;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamPhase1Lock();
 	if (!l) return ENOMEM;
 	IOLockLock(l);
 
+	if (gHeldRaw.keep) { IOLockUnlock(l); return EBUSY; }
 	Phase1Mmio mmio = {};
 	struct baldur_cam_clk_state clkSt = {};
 	struct baldur_cam_clk_ops clkOps = {
@@ -474,7 +849,8 @@ baldur_cam_trigger_probe(int mode)
 	bool prepared = false;
 	FrontReceiver receiver = {};
 	baldur_cam_rx_clocks rxClk = {};
-	bool rxOn = false, resetOk = false;
+	bool rxOn = false, resetOk = false, rawOk = false;
+	RawReport raw = {};
 	uint32_t pllBack = 0;
 	uint32_t pllMode = 0, pllOp = 0, pllL = 0, pllAlpha = 0, pllUser = 0;
 	uint32_t saved115 = 0U, saved116 = 0U;
@@ -554,9 +930,15 @@ baldur_cam_trigger_probe(int mode)
 			ownMask = clkSt.owned_mask;
 			if (clkRc != 0) goto teardown;
 			rxOn = true;
-			if (mode == 5) {
+			if (mode >= 5) {
 				resetOk = frontRxReset(receiver, &step);
 				if (!resetOk) goto teardown;
+			}
+			if (mode >= 6) {
+				if (receiver.phyRev != 0x40010000U || receiver.csidRev != 0x3000000aU ||
+				    receiver.vfeRev != 0x20070000U) { step = "raw-version"; goto teardown; }
+				rawOk = rawTrial(receiver, &cciOps, raw, &step, mode == 7);
+				if (!rawOk) goto teardown;
 			}
 		}
 		step = "ok";
@@ -598,6 +980,7 @@ teardown:
 
 	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID &&
 	                 (mode < 3 || prepared) && (mode < 4 || rxOn) && (mode < 5 || resetOk) &&
+	                 (mode < 6 || rawOk) &&
 	                 (mode < 4 || !((pllBack ^ pllMode) & 0x80000005U)));
 	snprintf(gCamPhase1Status, sizeof(gCamPhase1Status),
 	         "phase1=front mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
@@ -619,6 +1002,16 @@ teardown:
 		         " rx=%u lock=%x back=%x phy=%x csid=%x vfe=%x reset=%x",
 		         rxOn ? 1U : 0U, rxClk.lock_mode, pllBack, receiver.phyRev, receiver.csidRev,
 		         receiver.vfeRev, receiver.reset);
+	}
+	if (mode >= 6) {
+		const size_t pos = strlen(gCamPhase1Status);
+		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
+		         " attach_rc=%d bank=%u slot=%u fsr=%x gfsr=%x held=%u top=%x done=%x rx_irq=%x"
+		         " rdi=%x pattern_rc=%x stop=%x sampled=%u guard=%u levels=%u bars=%u/%u/%u/%u/%u/%u/%u/%u",
+		         raw.attachRc, raw.bank, raw.slot, raw.fault, raw.global, raw.held ? 1U : 0U, raw.top,
+		         raw.done, raw.rx, raw.rdi, raw.cci, raw.stop, raw.sampled, raw.guard, raw.levels,
+		         raw.bars[0], raw.bars[1], raw.bars[2], raw.bars[3], raw.bars[4], raw.bars[5],
+		         raw.bars[6], raw.bars[7]);
 	}
 	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
 	if (IOService *res = IOService::getResourceService()) {

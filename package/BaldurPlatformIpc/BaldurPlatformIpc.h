@@ -122,6 +122,7 @@ enum baldur_smmu_cb_owner {
 	BALDUR_SMMU_OWNER_DPU  = 1U,
 	BALDUR_SMMU_OWNER_IRIS = 2U,
 	BALDUR_SMMU_OWNER_CDSP = 3U,
+	BALDUR_SMMU_OWNER_CAMERA = 4U,
 };
 
 int      baldur_apps_smmu_lock(void);
