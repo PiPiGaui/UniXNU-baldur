@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 保持 SS3 0x0200c354、500 ms 轮询和 12 秒定时唤醒。内屏 165 Hz 档、模式 3、空闲调频和自动供电开启。XNU 0027 仅清理普通应用注销后留下的本次待应答项。",
   "R177j (records/2026-12-28-r177j.md) 睡眠通知改为内核优先级，移除结构地址作为异步应答的误用。仍启用 SS3 0x0200c354、500 ms 轮询、12 秒唤醒。内屏 165 Hz 档、模式 3，空闲调频开启。",
   "R177i (records/2026-12-28-r177i.md) 内屏 165 Hz、模式 3。新增 hw.baldur_gpu_idle_filter 默认 1，0 恢复原策略。交互和内存自动调频保持 1，睡眠恢复 SS3 0x0200c354、500 ms 轮询。",
   "R177h2 (records/2026-12-28-r177h2.md) 内屏模式 3，165 Hz，CPU 调频模式 3。SS3 0x0200c354 与 500 ms 轮询不变。息屏时为视频初始化短暂申请 CPU 下限。",
@@ -151,6 +152,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 常规三轮 SS3 内核区间 APSS 99.2612%，ADSP、CDSP、SOCCP 各 100%，DRV2 t3 至 t6 未使能。",
   "R177j (records/2026-12-28-r177j.md) 常规三轮 SS3 的 APSS、ADSP、CDSP、SOCCP 驻留为 99.2599%、99.9602%、100%、99.6677%。DRV2 t3 至 t6 无使能。",
   "R177i (records/2026-12-28-r177i.md) AOP freqsync 读取 DDR 频率行。四轮休眠的 16 组 SMEM 驻留记录有效。DRV2 休眠与唤醒槽仍无命令。",
   "R177h2 (records/2026-12-28-r177h2.md) 核对原厂 adsp_sleepmon 和 qcom_stats 统计方法，按需发送 AOP freqsync，读取 19 行 DDR 状态和频率记录。",
@@ -213,6 +215,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 常规四轮恢复八核。Gunyah Linux 并发 16 次、另 14 次，FreeRTOS 20 次、EL0 7 次。",
   "R177j (records/2026-12-28-r177j.md) 八次休眠均恢复八核。Gunyah Linux 并发 16 次、另 14 次，FreeRTOS 20 次、EL0 7 次。",
   "R177i (records/2026-12-28-r177i.md) 四轮睡后八核在线。Gunyah Linux 并发 16 次、另 14 次，FreeRTOS 20 次、EL0 7 次。",
   "R177h2 (records/2026-12-28-r177h2.md) 息屏视频初始化按引用计数短时提高 OPP 下限，遵守电池和温控限制。四次恢复八核，Linux 62 次、FreeRTOS 20 次、EL0 7 次。",
@@ -308,6 +311,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 三轮 SS3 包含准备和恢复的 DDR 547 MHz 驻留 61.359493/69.312827 秒，占 88.5255%。整机离电功耗未测。",
   "R177j (records/2026-12-28-r177j.md) 三轮 SS3 包含准备和恢复的 DDR 547 MHz 驻留 56.073920/59.017813 秒。接电，未测离电功耗。",
   "R177i (records/2026-12-28-r177i.md) 解锁且无提交与交换的独立四段复测，DDR 加权频率从 5299.65 降至 1620.98 MHz，最高频驻留从 99.1172% 降至 0.1992%。接电测试。",
   "R177h2 (records/2026-12-28-r177h2.md) Iris 从 1 MiB 起用 IOKit 可分页映射，prepare 锁页后检查 40 位物理段并建立 SMMU 映射。三轮并发未复现分配失败。",
@@ -431,6 +435,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 内屏 165 Hz 档实测 163.954 Hz，模式 3、ur=0/0，光学未测。",
   "R177j (records/2026-12-28-r177j.md) 八次恢复均为模式 3、ur=0/0，165 Hz 档实测 163.834 Hz。光学未测。",
   "R177i (records/2026-12-28-r177i.md) 已解锁桌面移动窗口每秒交换从 165.026 到 165.006 次，40 组各 120 帧的旋转记录最大耗时 1.985 ms。睡后 165 Hz 档实测 163.665 Hz，ur=0/0。未测触控和光学闪屏。",
   "R177h2 (records/2026-12-28-r177h2.md) 四轮唤醒后内屏模式 3，165 Hz 档实测 163.666 Hz，clean=2、post=8/8、ur=0/0。光学未测。",
@@ -613,6 +618,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 常驻 PERF_SET 保持。并发 8 次 Metal 每次 20611584 像素零差异。GX 断电未验证。",
   "R177j (records/2026-12-28-r177j.md) 板级休眠时仅释放负载请求，常驻 PERF 保持。并发 8 次 Metal 每次 20611584 像素零差异。GX 断电未验证。",
   "R177i (records/2026-12-28-r177i.md) 内屏零散更新保留 32 ms 唤醒加速，连续更新和触控仍走原响应。亮屏锁屏平均 GPU 请求从 1000.08 降到 725.28 MHz。启动后一次等待 56.415 ms，八轮 Metal 复测未复现，像素零差异。GX 仍持电。",
   "R177h2 (records/2026-12-28-r177h2.md) 三轮并发的 24 次 Metal 共享像素检查零差异。首轮 55 份 GMU 功能字均为 04500200。GX 断电待验证。",
@@ -819,6 +825,7 @@ procedure = [
   "Check UART initialization and HCI responses before pairing.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 蓝牙键盘已连接。BTLEServer 约 1 秒，另有 bluetooth.sleep 1513 至 1516 ms，观察到 HIDProfile 等待超时和蓝牙输入唤醒。未禁用服务。",
   "R177j (records/2026-12-28-r177j.md) 第八轮系统记录 netbiosd 正常退出后仍等待其应答。常规四轮蓝牙每次耗时 1512 至 1514 ms，分开追踪。",
   "R177i (records/2026-12-28-r177i.md) 四轮蓝牙休眠通知耗时 1512 至 1515 ms，第二轮 HID 模式等待超时发生在 30 秒等待之后，分开追踪。",
   "R177 (records/2026-12-28-r177.md) 60 秒 SS3 期间原 SSH 断开。本地脚本完成，恢复后重新连上，设备启动时间未变。",
@@ -868,6 +875,7 @@ procedure = [
   "Test stereo playback and microphone capture separately.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 常规四轮 ADSP 入睡和恢复各四次通知完成。前后 48 kHz 双声道静音样本播放成功。",
   "R177j (records/2026-12-28-r177j.md) 改为应用完成清理后再通知 ADSP。常规四轮入睡和恢复各四次发送完成。前后 48 kHz 双声道静音样本播放成功。",
   "R177i (records/2026-12-28-r177i.md) 四轮休眠后恢复，前后 48 kHz 双声道静音播放通过，三轮 SS3 内核窗口内 ADSP 全程休眠。",
   "R177h2 (records/2026-12-28-r177h2.md) 四次入睡和恢复均完成 ADSP 本地通知。内核区间 ADSP 休眠占三轮 SS3 的 99.9604%。前后 48 kHz 双声道静音播放成功。",
@@ -918,6 +926,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 双进程提前注销试验 f 到 9 从 R177j 的 30005.260 ms 降至 1102.039 ms。最后注销 1714.662 ms，正常慢应答保留至 1660.380 ms，无缩短系统等待时限。 快速四轮恢复。实机 netbiosd 注销 2.328 ms 后完成本阶段，累计 13 次睡眠恢复，2 次在此之前取消。",
   "R177j (records/2026-12-28-r177j.md) 四轮常规、四轮快速均恢复。常规 f 到 9 耗时 7.059 至 20.224 ms。第八轮 30005.011 ms，等待已退出的 netbiosd。保持应用原有等待时限。",
   "R177i (records/2026-12-28-r177i.md) 三轮 SS3 共 54 次，APSS 休眠占内核区间 99.2766%，WFI 对照为零。四轮均恢复，第二轮入睡前 f 到 9 耗时 30.004672 秒。整机深睡和离电功耗未验证。",
   "R177h2 (records/2026-12-28-r177h2.md) 三轮 SS3 合计 54 次，APSS 休眠 35.728515 秒，占内核测量区间 99.2653%。普通等待对照为零。含准备恢复的 DDR 547 MHz 占 95.7563%。aosd、cxsd、ddr 未增长，离电功耗未测。",
@@ -1105,6 +1114,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 后摄与前摄内部彩条各 64 帧，分别 30.056、30.256 帧/秒。实景未测。",
   "R177j (records/2026-12-28-r177j.md) 后摄与前摄内部彩条各 64 帧，分别 30.057、30.270 帧/秒。实景未测。",
   "R177i (records/2026-12-28-r177i.md) 睡后前后摄内部彩条各 64 帧，后摄 30.061、前摄 30.270 帧/秒，未测实景。",
   "R177h2 (records/2026-12-28-r177h2.md) 唤醒后后摄、前摄各 64 帧内部彩条，分别为 30.066、30.253 帧/秒。未测实景。",
@@ -1185,6 +1195,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 并发 AV1 360/360，29.840 帧/秒。睡后息屏与亮屏各 533/533，定位 48 次与取消 24 次通过。",
   "R177j (records/2026-12-28-r177j.md) 混合负载 AV1 360/360，29.834 帧/秒。睡后息屏 533/533、亮屏 532/532，定位 48 次与取消 24 次通过。",
   "R177i (records/2026-12-28-r177i.md) 解锁前台 10 位 AV1 四次交付 1444/1444 帧，混合负载交付 360/360 帧。睡后四次息屏与亮屏交付 1066/1066 帧，48 次定位与 24 次取消通过。",
   "R177h2 (records/2026-12-28-r177h2.md) 采集队列启动后为等待中的 AV1 首帧完成请求重设一次期限。六次息屏和四次亮屏交付 2664/2664 帧，120 次定位和 60 次取消通过，三轮并发 1080/1080 帧。",
@@ -1247,6 +1258,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) 六轮 ANE、5 秒空闲释放和独立 HTP 后 close=13/0、maps=0、held=0、poison=0。三轮 SS3 内核区间 CDSP 全程休眠。",
   "R177j (records/2026-12-28-r177j.md) 六轮 ANE、5 秒空闲释放和独立 HTP 后 close=13/0、maps=0、held=0、poison=0。三轮 SS3 内核区间 CDSP 全程休眠。",
   "R177i (records/2026-12-28-r177i.md) 六轮 ANE、5 秒空闲释放和独立 HTP 后 close=13/0、maps=0、held=0、poison=0。三轮 SS3 内核区间 CDSP 全程休眠。",
   "R177h2 (records/2026-12-28-r177h2.md) 三轮 SS3 测得 CDSP 全区间休眠。六轮 ANE、5 秒空闲释放及独立 HTP，close=13/0、maps=0、held=0。",
@@ -1311,6 +1323,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) W01 十四对象、A840 MMIO 500 读 263 写、W04、12 组主机和独立 CDSP、VM16K、AVB2 三属性 2368 字节及双备份双读回通过。",
   "R177j (records/2026-12-28-r177j.md) W01 十四对象、A840 MMIO 500 读 263 写、W04、12 组主机和独立 CDSP、VM16K、AVB2 三属性 2368 字节及双备份双读回通过。",
   "R177i (records/2026-12-28-r177i.md) W01 十四对象、A840 MMIO 500 读 263 写、W04、12 组主机和独立 CDSP、VM16K、AVB2 三属性 2368 字节及双备份双读回通过。",
   "R177h2 (records/2026-12-28-r177h2.md) W01 十四对象、A840 MMIO 500 读 263 写、W04、12 组主机和独立 CDSP、VM16K、AVB2 三属性 2368 字节及双备份双读回通过。",
@@ -1417,6 +1430,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R177k (records/2026-12-28-r177k.md) PM 回复队列按保留的订阅对象匹配本轮未应答项。实机验证 sleep detach 的 done=0、done=1 和正常应答不重复处理。",
   "R177j (records/2026-12-28-r177j.md) 新增 pm_priority、pm_us、pm_cancel。0026 在超时边界核对原始通知表，定位序号 127、槽 49 的未应答订阅。取消路径只有主机状态测试。",
   "R177i (records/2026-12-28-r177i.md) hw.baldur_dvfs 增加 ui_kicks、app_batches 和 ml_requests。分开记录锁屏、已解锁桌面、前台视频和窗口移动，按驻留时间加权。",
   "R177h2 (records/2026-12-28-r177h2.md) hw.baldur_sleep_window 按唤醒代次报告四个子系统驻留，hw.baldur_sleep_ddr 取原始 DDR 计数。检查四对 ISB 和 MRS，增加视频准备请求数、耗时及丢帧计数。",
