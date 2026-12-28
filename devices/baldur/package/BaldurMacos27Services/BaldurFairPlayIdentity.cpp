@@ -39,9 +39,10 @@ char PE_builtin_boot_args[] =
     "baldur-a840-perf=1 baldur-a840-bw=1 baldur-a840-irq=0 baldur-a840-watch=0 baldur-gpu-ifpc=1 "
 #endif
 #if defined(BALDUR_SLEEP_TRIAL)
-    // Only explicit sleep requests in a trial build. Start in WFI and
-    // select SS3 via the board control after verifying the timed return.
-    "platform-sleep=1 platform-sleep-wake-after=12 noidle=1 darkwake=4097 baldur-a840-memnoc=1 "
+    // Explicit requests only. The board checks OSI and the wake deadline
+    // before SS3, falling back to WFI on a refusal or a short return.
+    "platform-sleep=1 platform-sleep-psci=0x0200c354 platform-sleep-wake-after=12 "
+    "noidle=1 darkwake=4097 baldur-a840-memnoc=1 "
 #endif
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
     "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,"

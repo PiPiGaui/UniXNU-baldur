@@ -50,6 +50,7 @@ baldur_a840_arc_vote(uint32_t level, const uint16_t *pri, unsigned np,
 
 /* A840 GMU dword offsets (differ from A740! See a6xx_gmu.xml A8XX variants). */
 #define BALDUR_A840_GMU_KEEPALIVE            0x1f7e4u
+#define BALDUR_A840_GMU_PREEMPT_KEEPALIVE    0x1f7e5u
 #define BALDUR_A840_GMU_PWR_CLK_STATUS       0x1f7e8u
 #define BALDUR_A840_GMU_RPMH_POWER_STATE     0x1f7e9u
 #define BALDUR_A840_GMU_ALWAYS_ON_COUNTER_L  0x1f840u
@@ -61,6 +62,34 @@ baldur_a840_arc_vote(uint32_t level, const uint16_t *pri, unsigned np,
 #define BALDUR_A840_GMU_AHB_FENCE_STATUS     0x23b13u
 #define BALDUR_A840_GMU_AHB_FENCE_STATUS_CLR 0x23b14u
 #define BALDUR_A840_GMU_RBBM_INT_UNMASKED    0x23b15u
+
+/* gen80200 firmware 0x50030021 checks these before and after fencing.
+ * Bit n of the result identifies one outstanding condition. The upper
+ * five bits track unequal DTCM pairs, whose layout is version-specific. */
+#define BALDUR_A840_GMU_IDLE_FW             0x50030021u
+#define BALDUR_A840_GMU_IDLE_PAIR_BASE      0x1d3e6u
+#define BALDUR_A840_CP_CP2GMU_STATUS        0x0822u
+#define BALDUR_A840_CP_PIPE_STATUS          0x08b9u
+#define BALDUR_A840_CP_CONTEXT_SWITCH       0x08c0u
+
+struct baldur_a840_idle_sample {
+	uint32_t pipe[3], cp2gmu, context, keep, preempt, pairs[10];
+};
+
+static inline uint32_t
+baldur_a840_idle_blockers(const struct baldur_a840_idle_sample *s)
+{
+	uint32_t mask = 0;
+	for (unsigned i = 0; i < 3; ++i)
+		if (s->pipe[i] & 0x80800000u) mask |= 1u << i;
+	if (s->cp2gmu & 9u) mask |= 1u << 3;
+	if (s->context & 1u) mask |= 1u << 4;
+	if (s->keep & 1u) mask |= 1u << 5;
+	if (s->preempt & 1u) mask |= 1u << 6;
+	for (unsigned i = 0; i < 5; ++i)
+		if (s->pairs[2*i] != s->pairs[2*i+1]) mask |= 1u << (7+i);
+	return mask;
+}
 
 /* A8XX GMU IFPC collapse residency counter (XOCLK_4 via SELECT_XOCLK_1 = 0x4, a8xx_gpu.c:695). */
 #define BALDUR_A840_GMU_PWR_CTR_SEL_XOCLK_1  0x1fc41u

@@ -959,6 +959,20 @@ static void checkQueue() {
 // Ringing again must not rewrite an OPEN or advance the remote cursors.
 #include "../BaldurPlatformIpc/BaldurQcomGlink.h"
 @handshake@
+@empty_poll@
+static void checkEmptyPoll() {
+    const uint32_t empty = 0x0e0002a0U;
+    assert(usbEmptyPollUs(0x40d,empty,empty,true,0,true)==3000000);
+    assert(usbEmptyPollUs(0x40d,empty,empty,true,0,false)==500000);
+    for(unsigned bit: {0u,1u,3u,4u,5u,9u,17u,21u,31u}) {
+        assert(usbEmptyPollUs(0x40d,empty^(1u<<bit),empty,true,0,true)==1000000);
+        assert(usbEmptyPollUs(0x40d,empty,empty^(1u<<bit),true,0,false)==100000);
+    }
+    assert(usbEmptyPollUs(0x40d,empty,empty,false,0,true)==1000000);
+    assert(usbEmptyPollUs(0x40d,empty,empty,true,2,true)==1000000);
+    assert(usbEmptyPollUs(0xd,empty,empty,true,0,true)==1000000);
+    assert(usbEmptyPollUs(0x409,empty,empty,true,0,true)==1000000);
+}
 static void checkOpenRetry() {
     uint32_t th=8,tt=8,rh=16,rt=0;
     uint8_t tx[16384]={},rx[16384]={0,0,1,0,1,0,0,0, 1,0,1,0,1,0,0,0},storage[4096]={};
@@ -1197,6 +1211,7 @@ int main(int argc,char **argv) {
     checkLatchSleep();
     checkCadence();
     checkOpenRetry();
+    checkEmptyPoll();
     checkQueue();
     checkCut(); checkAux(); checkStop(); checkLinks();
     using namespace baldurVideo;
@@ -1313,6 +1328,7 @@ def main():
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
     usb = (DP / "BaldurUsb.cpp").read_text()
     text = text.replace("@handshake@", usb[usb.index("bool soccpIndex("):usb.index("void soccpFindRx(")])
+    text = text.replace("@empty_poll@", usb[usb.index("static uint32_t usbEmptyPollUs("):usb.index("/* AppleUSBXHCI in 26C5035r")])
     text = text.replace("@cadence@", scan[scan.index("struct FlipCadence {"):scan.index("struct Trial {")])
     text = text.replace("@latch_sleep@", scan[scan.index("static uint32_t latchSleepUs("):scan.index("bool latched(uintptr_t b")])
     pos = scan.index("const bool slow = state.plan.t.refresh_hz")
