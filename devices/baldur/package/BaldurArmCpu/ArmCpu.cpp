@@ -1008,7 +1008,7 @@ static BaldurRmProbe rmProbe;
 
 extern "C" int baldur_rm_probe (int mode, char *b, size_t cap)
 {
-  if (!b || !cap || mode < 1 || mode > 6) return EINVAL;
+  if (!b || !cap || mode < 1 || mode > 7) return EINVAL;
   BaldurHypervisor h = {};
   queryHypervisor (h);
   const auto &rm = h.rm;

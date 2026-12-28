@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176a1](records/2026-12-27-r176a1.md) 前摄 3264×2448 RAW10 双缓冲通过 14 组连续 32 帧测试，取流平均 30.263 帧/秒，覆盖亮屏、熄屏和 SS3 唤醒。末帧转 YUY2 并与 NV12 交叉检验。信号来自传感器内置彩条，实景和相机应用待测。
+**最近一次真机验证**　[R176b](records/2026-12-27-r176b.md) Gunyah 的 EL1 来宾在 SS3 前后共 100 次正确收到虚拟定时器中断并返回。前摄红绿蓝和彩条 12 组共 384 帧验证了 RGGB，取流 30.261 帧/秒，每组转换一帧。已确认 A840 固件会检查隔离和计数器刷新条件，GX 仍保持供电。
+
+**R176a1 记录**　[R176a1](records/2026-12-27-r176a1.md) 前摄 3264×2448 RAW10 双缓冲通过 14 组连续 32 帧测试，取流平均 30.263 帧/秒，覆盖亮屏、熄屏和 SS3 唤醒。每组将缓冲 0 的第 31 帧转 YUY2 并与 NV12 交叉检验。信号来自传感器内置彩条，实景和相机应用待测。
 
 **R176 记录**　[R176](records/2026-12-27-r176.md) Y700 的 Gunyah 内置来宾通过 100/100 轮用户态计算和虚拟定时器检查，其中 49 轮在 SS3 后完成。每轮核对 1024 字、两次系统调用和资源回收。物理 EL2 仍由 Gunyah 管理。
 
@@ -606,7 +608,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176a1](records/2026-12-27-r176a1.md) The front GC08A8 passed 14 runs of 32 consecutive 3264×2448 RAW10 frames with two buffers at a measured 30.263 frames/s. Tests covered the display on, display off and SS3 resume. The driver checked a YUY2 conversion against NV12 for each burst. Live scenes and camera apps remain untested.
+**Last device test**　[R176b](records/2026-12-27-r176b.md) A fixed Gunyah EL1 guest took and returned from a virtual timer interrupt in 100 runs across SS3. Front sensor tests confirmed RGGB in 384 RAW10 frames at 30.261 frames/s with one conversion per burst. The A840 firmware state matched the fence and counter flush paths. GX stays powered.
+
+**R176a1 baseline**　[R176a1](records/2026-12-27-r176a1.md) The front GC08A8 passed 14 runs of 32 consecutive 3264×2448 RAW10 frames with two buffers at a measured 30.263 frames/s. Tests covered the display on, display off and SS3 resume. The driver checked a YUY2 conversion against NV12 for each burst. Live scenes and camera apps remain untested.
 
 **R176 baseline**　[R176](records/2026-12-27-r176.md) The built-in Gunyah guest passed 100 EL0 workload and virtual timer tests on Y700, including 49 after SS3. Each run checked 1024 words, two system calls and resource release. Gunyah retains physical EL2.
 

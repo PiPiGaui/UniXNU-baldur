@@ -6516,6 +6516,37 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_disp_standby_mode, CTLTYPE_INT | CTLFLAG_RW | 
 
 extern int baldur_ifpc_mark(uint32_t) __attribute__((weak_import));
 
+/* gen80200 0x50030021 reads these flags in beginHmPwrCollapse. The
+ * addresses are relative to the GMU, not CPU physical addresses. Read
+ * only the two data regions of the existing mapped firmware allocation.
+ * Never follow a firmware pointer or touch the GMU aperture selector. */
+struct gpu_ifpc_path {
+	uint32_t sampled, hyst, fence, fence_next, flush_next, saved_list, range;
+};
+
+static struct gpu_ifpc_path
+gpu_ifpc_snapshot_path(void)
+{
+	struct gpu_ifpc_path s = {0};
+	const struct gmu_buf *buf = &gmu_bufs[0];
+	const uint32_t control = 0x00100fb4u, scheduler = 0x0011f8f8u;
+	if (gmu_rd(GMU_CORE_FW_VERSION) != BALDUR_A840_GMU_IDLE_FW ||
+	    !buf->va || !buf->pa || buf->iova > control ||
+	    scheduler + 4u - buf->iova > buf->bytes) return s;
+	const uint64_t co = control - buf->iova, so = scheduler - buf->iova;
+	flush_dcache64((addr64_t)buf->pa + co, 24, TRUE);
+	flush_dcache64((addr64_t)buf->pa + so, 4, TRUE);
+	const volatile uint32_t *p = (const volatile uint32_t *)(buf->va + co);
+	s.hyst = p[0];
+	s.fence = p[3];
+	s.saved_list = p[5] != 0;
+	s.fence_next = gmu_rd(GMU_CM3_DTCM_START + 0xf0u / 4u) == 0;
+	s.flush_next = *(const volatile uint32_t *)(buf->va + so) == 0;
+	s.range = gmu_rd(GMU_AHB_FENCE_RANGE_0);
+	s.sampled = 1;
+	return s;
+}
+
 /* Both locks held, all commands retired, GX unfenced and PERF still held.
  * Use the host aperture only. The GMU has its own selector at 0x81d.
  * Never poke the firmware counters or try to release a busy condition. */
@@ -6538,6 +6569,9 @@ gpu_ifpc_check_idle(void)
 	for (unsigned i = 0; i < 10; ++i)
 		s.pairs[i] = gmu_rd(BALDUR_A840_GMU_IDLE_PAIR_BASE + i);
 	const uint32_t mask = baldur_a840_idle_blockers(&s);
+	const struct gpu_ifpc_path path = gpu_ifpc_snapshot_path();
+	printf("[IFPC] path=%u hyst=%x fence_shadow=%x need_fence=%u need_flush=%u save_list=%u range=%08x\n",
+	    path.sampled, path.hyst, path.fence, path.fence_next, path.flush_next, path.saved_list, path.range);
 	printf("[IFPC] fw=%08x blocked=%03x pipes=%x/%x/%x cp=%x ctx=%x keep=%x/%x "
 	    "pairs=%x:%x,%x:%x,%x:%x,%x:%x,%x:%x\n", version, mask,
 	    s.pipe[0], s.pipe[1], s.pipe[2], s.cp2gmu, s.context, s.keep, s.preempt,
@@ -6732,6 +6766,7 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		gx_cfg  = gpu_rd(gx_va, BALDUR_A840_GX_CFG_GDSCR_OFF);
 		ml_io_unmap(gx_va, 0x4000u);
 	}
+	const struct gpu_ifpc_path path = gpu_ifpc_snapshot_path();
 	lck_mtx_unlock(&gpu_oob_lock);
 	const uint32_t ao_intr  = gpu_gmu ? gmu_rd(GMU_AO_HOST_INTR_STATUS) : 0u;
 	const uint32_t g2h      = gpu_gmu ? gmu_rd(GMU_GMU2HOST_INTR_INFO) : 0u;
@@ -6751,16 +6786,18 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 		const uint32_t *lp = (const uint32_t *)gmu_bufs[2].va;
 		for (unsigned i = 0; i < 8u; ++i) gl[i] = lp[i];
 	}
-	char text[512];
+	char text[640];
 	int n = snprintf(text, sizeof(text),
 	    "gx_gdsc=%08x gx_cfg=%08x ao_intr=%08x g2h=%08x fctrl=%x fst=%x ifpc_xo4=%llu gemnoc=%08x "
 	    "pwrup=%x/%x/%x/%08x(sp=%08x,uche=%08x) gx_l8=%08x/%08x arc_adj=%x/%x "
-	    "log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+	    "log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x "
+	    "path=%u hyst=%x fence_shadow=%x need_fence=%u need_flush=%u save_list=%u range=%08x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
 	    arc_gx_adjusted, arc_cx_adjusted,
-	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7]);
+	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7],
+	    path.sampled, path.hyst, path.fence, path.fence_next, path.flush_next, path.saved_list, path.range);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
@@ -6899,7 +6936,7 @@ cam_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_cam_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2)");
+    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2, 9/10/11=red/green/blue)");
 
 static int
 video_status_read SYSCTL_HANDLER_ARGS

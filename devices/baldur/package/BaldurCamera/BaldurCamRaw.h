@@ -23,6 +23,30 @@ static inline bool baldur_raw_row_fresh(const uint8_t *row)
 	return false;
 }
 
+/* GC08A8 pattern numbers per the sensor driver. Bits 3..0 are
+ * top-left, top-right, bottom-left, bottom-right in an RGGB cell. */
+static inline uint8_t baldur_gc08_pattern(int mode)
+{
+	switch (mode) {
+	case 7: case 8: return 0x10;
+	case 9: return 5;
+	case 10: return 6;
+	case 11: return 7;
+	default: return 0xff;
+	}
+}
+
+static inline bool baldur_gc08_primary(uint8_t pattern, uint32_t cfa, uint32_t yuv)
+{
+	const unsigned u = (yuv >> 8) & 255, v = yuv & 255;
+	switch (pattern) {
+	case 5: return cfa == 0x88888888U && v > 192 && u < 128;
+	case 6: return cfa == 0x66666666U && v < 112 && u < 112;
+	case 7: return cfa == 0x11111111U && u > 192 && v < 128;
+	default: return false;
+	}
+}
+
 static inline bool baldur_raw_yuy_range(const uint8_t *p)
 {
 	return p[0] >= 16 && p[0] <= 235 && p[2] >= 16 && p[2] <= 235 &&

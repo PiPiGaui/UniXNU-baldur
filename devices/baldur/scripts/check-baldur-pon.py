@@ -690,6 +690,7 @@ static BaldurRmHeader req;
 static unsigned allocations, shares, resets, releases, delay, fragment;
 static bool denied, failReclaim, failInit, isShared, alive, inUse;
 static bool damageWord, wrongOrigin, timerEarly;
+static bool wrongIrq;
 static uint32_t notification;
 
 static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received) {
@@ -792,6 +793,15 @@ static int run(uint64_t cap, uint32_t *state) {
                              0x56001760,0,0x56001761,wrongOrigin ? 5U : 0U};
         memcpy(memory+0x4008,result,sizeof(result));
         if (damageWord) memory[0x6fff] ^= 0x80;
+    } else if (probe.mode == 7) {
+        assert(!memcmp(memory,kBaldurGuestIrq,sizeof(kBaldurGuestIrq)));
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint32_t insn, pc = 0x800 + 128*i;
+            memcpy(&insn,memory+pc,4);
+            assert((insn >> 26) == 5 && ((pc + (insn << 2)) & 0xfffffff) == (i == 5 ? 4 : 8));
+        }
+        uint32_t result[] = {word + 27,19200000,5,4200,wrongIrq ? 30U : 27U,1,5,0,0x12,1U << 27};
+        memcpy(memory+0x4008,result,sizeof(result));
     }
     *state = 0x100;
     notification = kBaldurRmExited;
@@ -835,7 +845,10 @@ static void check() {
         assert(test(6) == EIO && !probe.verified && !inUse && !isShared && releases == allocations);
         *fault = false;
     }
-    assert(test(7) == EINVAL && allocations == releases);
+    assert(!test(7) && probe.verified && strstr(status,"iar=27 irqs=1 origin=5"));
+    wrongIrq = true;
+    assert(test(7) == EIO && !probe.verified && !inUse && !isShared);
+    assert(test(8) == EINVAL && allocations == releases);
     puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
 }
 } // namespace RmTest
