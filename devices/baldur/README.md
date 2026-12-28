@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R177g](records/2026-12-28-r177g.md) 接入 ADSP 休眠和恢复通知。四轮定时唤醒中，八次共享内存更新与本地发送均通过。唤醒后双声道静音样本播放成功。整机深睡和离电续航仍待验证。
+**最近一次真机验证**　[R177h2](records/2026-12-28-r177h2.md) 修复息屏 AV1 首帧丢失和混合负载下的大缓冲分配失败。十次视频会话交付 2,664/2,664 帧，三轮视频、Metal、Linux 并发交付 1,080/1,080 帧。三轮 SS3 中，处理器子系统的休眠驻留占内核采样时间的 99.2653%。整机深睡和离电续航仍待验证。
+
+**R177g 记录**　[R177g](records/2026-12-28-r177g.md) 接入 ADSP 休眠和恢复通知。四轮定时唤醒中，八次共享内存更新与本地发送均通过。唤醒后双声道静音样本播放成功。整机深睡和离电续航仍待验证。
 
 **R177f 记录**　[R177f](records/2026-12-28-r177f.md) A840 已向 GMU 发送最低带宽策略。混合负载 55 次采样均确认 IFPC 和最低带宽功能位，四轮定时唤醒后仍保留。GX 完整断电和整机深睡尚未验证。
 
@@ -672,7 +674,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R177g](records/2026-12-28-r177g.md) The ADSP sleep and resume path is wired up. All eight shared-memory updates and local sends passed across four timed wakes. Stereo silence played after resume. Full system collapse and battery life are still unverified.
+**Last device test**　[R177h2](records/2026-12-28-r177h2.md) Fixed AV1 first-frame loss with the panel off and large-buffer allocation failures under concurrent load. Ten seek sessions delivered 2,664 of 2,664 frames. Three concurrent AV1, Metal and Linux runs delivered 1,080 of 1,080 frames. APSS sleep accounted for 99.2653% of the sampled kernel intervals across three SS3 trials. Full system collapse and battery savings remain unverified.
+
+**R177g baseline**　[R177g](records/2026-12-28-r177g.md) The ADSP sleep and resume path is wired up. All eight shared-memory updates and local sends passed across four timed wakes. Stereo silence played after resume. Full system collapse and battery life are still unverified.
 
 **R177f baseline**　[R177f](records/2026-12-28-r177f.md) GMU accepted the A840 minimum bandwidth setting. Both IFPC and MINBW bits were visible in 55 mixed-load samples and after four timed wakes. Full GX and system power collapse remain unverified.
 

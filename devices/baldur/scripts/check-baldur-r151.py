@@ -274,6 +274,10 @@ int main(void) {
         assert(out[0] == (g.max_idx[0] + 2) / 3 && out[1] == (g.max_idx[1] + 2) / 3);
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 7500, 0, 0, 500, off, busy_bg, out);
         assert(out[0] == 0U && out[1] == 0U);
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7600, 0, 0, 500, off | WUJI_CPU_VIDEO_SETUP, busy_bg, out);
+        assert(out[0] == (g.max_idx[0] + 2) / 3 && out[1] == (g.max_idx[1] + 2) / 3);
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7700, 0, 0, 500, off, busy_bg, out);
+        assert(out[0] == 0U && out[1] == 0U);
         /* 5h. Legacy R160 profile flag reports mode=3 and matches R160 threshold */
         wuji_cpufreq_gov_init(&g, 3, doms, 2);
         g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;

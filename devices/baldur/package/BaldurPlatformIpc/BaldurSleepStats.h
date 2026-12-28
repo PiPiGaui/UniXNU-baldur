@@ -11,6 +11,36 @@ struct RpmhSleepCounter {
 };
 static_assert(sizeof(RpmhSleepCounter) == 32, "sleep record size");
 
+/* Shared counters account completed intervals at exit. Include an open
+ * one through our sample tick, without mutating the firmware record. */
+struct BaldurSleepSample {
+	RpmhSleepCounter record;
+	uint64_t when;
+	int rc;
+};
+static inline bool baldur_sleep_account(const BaldurSleepSample &s, uint64_t &value)
+{
+	const RpmhSleepCounter &r = s.record;
+	if (s.rc || !s.when || !r.tag || r.tag == UINT32_MAX ||
+	    r.entry > s.when || r.exit > s.when) return false;
+	const uint64_t open = r.entry > r.exit ? s.when - r.entry : 0;
+	if (open > UINT64_MAX - r.ticks) return false;
+	value = r.ticks + open;
+	return true;
+}
+
+static inline bool baldur_sleep_diff(const BaldurSleepSample &a, const BaldurSleepSample &b,
+                                    uint64_t &asleep)
+{
+	uint64_t first = 0, last = 0;
+	if (b.when <= a.when || b.record.tag != a.record.tag ||
+	    b.record.count < a.record.count || b.record.ticks < a.record.ticks ||
+	    !baldur_sleep_account(a, first) || !baldur_sleep_account(b, last) ||
+	    last < first || last - first > b.when - a.when) return false;
+	asleep = last - first;
+	return true;
+}
+
 static inline int
 baldur_sleep_item(const QcomSmem &smem, uint16_t host, uint16_t item, uint32_t &off)
 {
@@ -29,12 +59,13 @@ baldur_sleep_item(const QcomSmem &smem, uint16_t host, uint16_t item, uint32_t &
 /* Both AOP requests reuse the same scratch following the DDR frequency
  * records. Capture one reply before asking for the other. */
 constexpr uint32_t kBaldurDdrStats = 0xb8;
+constexpr uint32_t kBaldurDdrRows = 20;
 constexpr uint32_t kBaldurDdrWords = 28;
 constexpr uint32_t kBaldurCxWords = 12;
 static inline uint32_t
 baldur_vote_offset(uint32_t magic, uint32_t count)
 {
-	if (magic != 0xa1157a75U || count == 0 || count > 20) return 0;
+	if (magic != 0xa1157a75U || count == 0 || count > kBaldurDdrRows) return 0;
 	const uint32_t offset = kBaldurDdrStats + 8 + count * 16;
 	return offset + kBaldurDdrWords * 4 <= 0x400 ? offset : 0;
 }

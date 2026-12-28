@@ -869,9 +869,10 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		 * the conversion alone takes 31 ms. Allow migration across
 		 * clusters, with battery and thermal limits still applied below. */
 		/* A synchronous Gunyah call also needs CPU time for RM and the
-		 * proxy vCPU. Keep the normal policy when the display is on. */
+		 * proxy vCPU. Decoder setup also wires a large set of pages before
+		 * the first output. Both keep normal policy with the panel on. */
 		if (mode >= 2U && ((thermal_flags & WUJI_CPU_CAMERA_CONVERT) ||
-		    (screen_off && (thermal_flags & WUJI_CPU_VM)))) {
+		    (screen_off && (thermal_flags & (WUJI_CPU_VM | WUJI_CPU_VIDEO_SETUP))))) {
 			const uint32_t floor = (top + 2U) / 3U;
 			if (want < floor) want = floor;
 		}

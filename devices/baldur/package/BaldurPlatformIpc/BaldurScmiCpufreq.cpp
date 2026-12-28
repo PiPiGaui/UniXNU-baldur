@@ -99,6 +99,7 @@ struct BaldurCpuFreqState {
 static BaldurCpuFreqState gCf = {};
 static uint32_t gCameraConvert;
 static uint32_t gVmActive;
+static uint32_t gVideoSetup;
 
 /* Both governors read one atomic policy word. Only govCallback owns gCf.gov's
  * thermal fields, so reconfiguring the thresholds does not reset hysteresis. */
@@ -164,7 +165,11 @@ int pdpScmiXfer(void *ctx, uint32_t header,
 	s->shm->length = 4U + tx_nwords * 4U;
 	s->shm->msg_header = header;
 	for (uint32_t i = 0U; i < tx_nwords; i++) {
-		s->shm->msg_payload[i] = tx_words[i];
+		// W01: keep the base register stable through the CPUCP copy.
+		uint32_t word;
+		__asm__ volatile("ldr %w0, [%1, %2, lsl #2]"
+		                 : "=r"(word) : "r"(tx_words), "r"((uint64_t)i) : "memory");
+		s->shm->msg_payload[i] = word;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
 
@@ -374,6 +379,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	uint32_t tflags  = 0U;
 	if (__atomic_load_n(&gCameraConvert, __ATOMIC_ACQUIRE)) tflags |= WUJI_CPU_CAMERA_CONVERT;
 	if (__atomic_load_n(&gVmActive, __ATOMIC_ACQUIRE)) tflags |= WUJI_CPU_VM;
+	if (__atomic_load_n(&gVideoSetup, __ATOMIC_ACQUIRE)) tflags |= WUJI_CPU_VIDEO_SETUP;
 
 	static const uint32_t kTsensCnt[2] = { WUJI_TSENS1_COUNT, WUJI_TSENS3_COUNT };
 	int32_t hot[2] = { WUJI_TSENS_INVALID_DC, WUJI_TSENS_INVALID_DC };
@@ -831,6 +837,18 @@ baldur_cpufreq_camera_convert(bool active)
 }
 
 extern "C" void
+baldur_cpufreq_video_setup(bool active)
+{
+	// Session setup and capture allocation can overlap across clients.
+	if (active) {
+		if (__atomic_fetch_add(&gVideoSetup, 1U, __ATOMIC_ACQ_REL)) return;
+	} else if (__atomic_sub_fetch(&gVideoSetup, 1U, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	baldur_cpufreq_wake_now();
+}
+
+extern "C" void
 baldur_cpufreq_vm(bool active)
 {
 	// The RM lock serializes all callers. Do not extend the touch or
@@ -910,9 +928,9 @@ baldur_cpufreq_format_diag(char *buf, size_t cap)
 
 	const uint64_t live = __atomic_load_n(&gCpuFreqMHz, __ATOMIC_ACQUIRE);
 
-	DIAG_APPEND("ready=1 proto=0x%x mode=%u camera_convert=%u vm_active=%u",
+	DIAG_APPEND("ready=1 proto=0x%x mode=%u camera_convert=%u vm_active=%u video_setup=%u",
 	            gCf.protoVer, baldur_cpufreq_get_mode(), __atomic_load_n(&gCameraConvert, __ATOMIC_ACQUIRE),
-	            __atomic_load_n(&gVmActive, __ATOMIC_ACQUIRE));
+	            __atomic_load_n(&gVmActive, __ATOMIC_ACQUIRE), __atomic_load_n(&gVideoSetup, __ATOMIC_ACQUIRE));
 
 	for (unsigned d = 0U; d < gCf.numDomains; d++) {
 		const struct wuji_scmi_domain &a = gCf.domains[d];
