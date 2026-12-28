@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Clean-room freestanding Kaanapali GCC + CAMCC TITAN_TOP_GDSC & CCI2 Clock Driver.
+ * Clean-room freestanding Kaanapali GCC + CAMCC TITAN_TOP_GDSC & CCI0/CCI2 Clock Driver.
  *
  * Register offsets cross-verified against upstream torvalds/linux:
  *   - drivers/clk/qcom/gcc-kaanapali.c
  *   - drivers/clk/qcom/camcc-kaanapali.c
  *
- * CCI2 uses BI_TCXO only. An explicit receiver session also needs PLL0.
+ * CCI0 and CCI2 use BI_TCXO only. An explicit receiver session also needs PLL0.
  */
 #ifndef BALDUR_CAM_CLOCK_H
 #define BALDUR_CAM_CLOCK_H
@@ -28,6 +28,9 @@ extern "C" {
 /* ---- Verified Kaanapali CAMCC Registers (base 0x0956D000) ---- */
 #define BALDUR_CAMCC_SLOW_AHB_CMD_RCGR   0x20100U
 #define BALDUR_CAMCC_SLOW_AHB_CFG_RCGR   0x20104U
+#define BALDUR_CAMCC_CCI_0_CMD_RCGR      0x21250U
+#define BALDUR_CAMCC_CCI_0_CFG_RCGR      0x21254U
+#define BALDUR_CAMCC_CCI_0_CBCR          0x21268U
 #define BALDUR_CAMCC_CCI_2_CMD_RCGR      0x21288U
 #define BALDUR_CAMCC_CCI_2_CFG_RCGR      0x2128CU
 #define BALDUR_CAMCC_CCI_2_CBCR          0x212A0U
@@ -67,7 +70,7 @@ extern "C" {
 #define BALDUR_CAM_CLK_OWN_CORE_AHB      (1U << 6)
 #define BALDUR_CAM_CLK_OWN_TOP_AHB       (1U << 7)
 #define BALDUR_CAM_CLK_OWN_TITAN_GDSC    (1U << 8)
-#define BALDUR_CAM_CLK_OWN_CCI2_CBCR     (1U << 9)
+#define BALDUR_CAM_CLK_OWN_CCI_CBCR     (1U << 9)
 
 enum baldur_cam_clk_err {
 	BALDUR_CAM_CLK_OK              = 0,
@@ -82,8 +85,8 @@ enum baldur_cam_clk_err {
 	BALDUR_CAM_CLK_ERR_CORE_AHB    = -9,
 	BALDUR_CAM_CLK_ERR_TOP_AHB     = -10,
 	BALDUR_CAM_CLK_ERR_TITAN_GDSC  = -11,
-	BALDUR_CAM_CLK_ERR_CCI2_RCG    = -12,
-	BALDUR_CAM_CLK_ERR_CCI2_CBCR   = -13,
+	BALDUR_CAM_CLK_ERR_CCI_RCG    = -12,
+	BALDUR_CAM_CLK_ERR_CCI_CBCR   = -13,
 	BALDUR_CAM_CLK_ERR_RX_PLL      = -14,
 	BALDUR_CAM_CLK_ERR_RX_ROOT     = -15,
 	BALDUR_CAM_CLK_ERR_RX_GATE     = -16,
@@ -101,23 +104,24 @@ struct baldur_cam_clk_ops {
 struct baldur_cam_clk_state {
 	uint32_t owned_mask;
 	uint32_t saved_slow_ahb_cfg;
-	uint32_t saved_cci2_cfg;
+	uint32_t saved_cci_cfg;
 	uint32_t last_reg;
 	uint32_t last_val;
 	bool     saved_slow_ahb;
-	bool     saved_cci2;
+	bool     saved_cci;
+	bool     rear;
 };
 
-/* Enable GCC camera clocks, CAMCC TITAN_TOP_GDSC, and CCI2 at BI_TCXO (19.2 MHz).
+/* Enable GCC camera clocks, CAMCC TITAN_TOP_GDSC, and rear CCI0 or front CCI2 at BI_TCXO (19.2 MHz).
  * On any timeout, automatically rolls back only newly-enabled resources. */
-int baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
-                               struct baldur_cam_clk_state *st);
+int baldur_cam_clk_cci_enable(const struct baldur_cam_clk_ops *ops,
+                              struct baldur_cam_clk_state *st, bool rear);
 
 /* Cleanly disable all clocks/GDSC acquired in `st` in strict reverse order. */
-void baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
+void baldur_cam_clk_cci_disable(const struct baldur_cam_clk_ops *ops,
                                  struct baldur_cam_clk_state *st);
 
-/* One-shot GC08A8 receiver, layered on the existing CCI2 power session. */
+/* Receiver uses the PHY belonging to the active CCI session. */
 #define BALDUR_CAM_RX_ROOT_COUNT  6U
 struct baldur_cam_rx_clocks {
 	uint32_t pll_mode, pll_op, pll_l, pll_alpha, pll_user, pll_hi;

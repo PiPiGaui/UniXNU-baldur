@@ -274,6 +274,8 @@
 #define BALDUR_CAMSS_CCI2_PA             0x0941D000ULL /* Front GC08A8 (M1 @ 0x31), SPI 428 */
 #define BALDUR_CAMSS_CCI2_SIZE           0x00001000ULL
 #define BALDUR_CAMSS_CCI2_SPI            428U
+#define BALDUR_CAM_REAR_CCI_SDA_GPIO     109U  /* TLMM func1 = cci_i2c_sda0 (CCI0 M0) */
+#define BALDUR_CAM_REAR_CCI_SCL_GPIO     110U  /* TLMM func1 = cci_i2c_scl0 (CCI0 M0) */
 #define BALDUR_CAM_FRONT_CCI_SDA_GPIO    115U  /* TLMM GPIO 115 func1 = cci_i2c_sda5 (CCI2 M1) */
 #define BALDUR_CAM_FRONT_CCI_SCL_GPIO    116U  /* TLMM GPIO 116 func1 = cci_i2c_scl5 (CCI2 M1) */
 #define BALDUR_TLMM_I2C_STRONG_PULL      (1U << 13) /* BIT(13) strong I2C pull-up -> 0x2007 */

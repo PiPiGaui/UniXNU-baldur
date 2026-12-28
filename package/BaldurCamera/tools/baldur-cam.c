@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Read GC08A8 sensor bars into timestamped Core Media samples. */
+/* Read GC08A8 or S5KJNS sensor bars into timestamped Core Media samples. */
 #include "../BaldurCamFrame.h"
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
@@ -12,14 +12,15 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-struct producer { uint32_t session, count; int error; };
+struct producer { uint32_t session, count; int rear, error; };
 
 static void *capture(void *arg)
 {
 	struct producer *p = arg;
-	struct BaldurCamStart start = {{ p->session, 0 }, p->count};
-	const size_t n = p->count == BALDUR_CAM_FRAMES ? sizeof(start.id) : sizeof(start);
-	if (sysctlbyname(BALDUR_CAM_FRAME_CTL, NULL, NULL, &start, n)) p->error = errno;
+	struct BaldurCamSensorStart req = {{{p->session, 0}, p->count}, BALDUR_CAM_FRAME_S5KJNS};
+	const size_t n = p->rear ? sizeof(req) :
+	    (p->count == BALDUR_CAM_FRAMES ? sizeof(req.start.id) : sizeof(req.start));
+	if (sysctlbyname(BALDUR_CAM_FRAME_CTL, NULL, NULL, &req, n)) p->error = errno;
 	return NULL;
 }
 
@@ -62,7 +63,7 @@ done:
 	return buf;
 }
 
-static int consume(CMSampleBufferRef buf, const struct BaldurCamFrame *f, int64_t pts, int stream)
+static int consume(CMSampleBufferRef buf, const struct BaldurCamFrame *f, int64_t pts, int stream, int rear)
 {
 	if (!buf || !CMSampleBufferDataIsReady(buf) || CMSampleBufferGetNumSamples(buf) != 1 ||
 	    CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(buf), CMTimeMake(pts, 1000000000)))
@@ -80,7 +81,7 @@ static int consume(CMSampleBufferRef buf, const struct BaldurCamFrame *f, int64_
 		else if (stream && fwrite(row, BALDUR_CAM_ROW, 1, stdout) != 1) err = EIO;
 	}
 	if (!err && f->id.index == 1) {
-		fprintf(stderr, "GC08A8 sensor bars 640x480 yuvs stride=%zu centres=", stride);
+		fprintf(stderr, "%s sensor bars 640x480 yuvs stride=%zu centres=", rear ? "S5KJNS" : "GC08A8", stride);
 		for (unsigned x = 40; x < BALDUR_CAM_WIDTH; x += 80) {
 			const uint8_t *b = p + stride * (BALDUR_CAM_HEIGHT / 2) + x * 2;
 			fprintf(stderr, "%s%02x%02x%02x", x == 40 ? "" : "/", b[0], b[1], b[3]);
@@ -94,9 +95,10 @@ static int consume(CMSampleBufferRef buf, const struct BaldurCamFrame *f, int64_
 int main(int argc, char **argv)
 {
 	unsigned long count = BALDUR_CAM_FRAMES;
-	int stream = 0;
+	int stream = 0, rear = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (!strcmp(argv[i], "--stdout")) stream = 1;
+		else if (!strcmp(argv[i], "--rear")) rear = 1;
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
 			char *end;
 			count = strtoul(argv[++i], &end, 10);
@@ -104,11 +106,11 @@ int main(int argc, char **argv)
 		} else { count = 0; break; }
 	}
 	if (!count || (stream && isatty(STDOUT_FILENO))) {
-		fprintf(stderr, "Usage: %s [--frames 2..%u] [--stdout > bars.yuy2]\n", argv[0], BALDUR_CAM_MAX_FRAMES);
+		fprintf(stderr, "Usage: %s [--rear] [--frames 2..%u] [--stdout > bars.yuy2]\n", argv[0], BALDUR_CAM_MAX_FRAMES);
 		return 2;
 	}
 	static struct BaldurCamFrame frame;
-	struct producer producer = {arc4random() | 1U, (uint32_t)count, 0};
+	struct producer producer = {arc4random() | 1U, (uint32_t)count, rear, 0};
 	mach_timebase_info_data_t timebase;
 	if (mach_timebase_info(&timebase) || !timebase.denom) return 1;
 	pthread_t writer;
@@ -124,7 +126,7 @@ int main(int argc, char **argv)
 		last = frame.doneTicks;
 		span = (last - first) * timebase.numer / timebase.denom;
 		CMSampleBufferRef buf = sample(&frame, span);
-		err = consume(buf, &frame, span, stream);
+		err = consume(buf, &frame, span, stream, rear);
 		if (buf) CFRelease(buf);
 		if (err) break;
 		fprintf(stderr, "frame=%u pts_ns=%llu\n", i, (unsigned long long)span);

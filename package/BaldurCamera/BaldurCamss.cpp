@@ -30,6 +30,7 @@
 #include "BaldurCamRaw.h"
 #include "BaldurCamera.h"
 #include "BaldurGc08a8.h"
+#include "BaldurS5kjns.h"
 #include "QcomCamCci.h"
 #include "QcomCamIsp.h"
 
@@ -187,15 +188,16 @@ bool probeSensor(CamState *st, uint32_t camIdx)
 	uint8_t rx[2] = { 0, 0 };
 	uint32_t rc = qcom_cam_cci_read_reg(&st->ops, regId, master, addr7, idReg, 2U, rx, 2U);
 	uint16_t got = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
+	if (rear) got = baldur_s5kjns_id(got);
 	st->chipId[camIdx] = got;
 
 	if (rc == 0U && got == wantId) {
 		st->probed[camIdx] = true;
 		if (rear) {
-			/* Probe Giantec GT9764 VCM (@0x0C, DW9719 reg 0x00 ID == 0xF1) */
-			uint8_t vcmId = 0U;
+			/* Check GT9764 control register access. No reliable INFO register. */
+			uint8_t vcmCtrl = 0U;
 			if (qcom_cam_cci_read_reg(&st->ops, kRegCci0, 0U, BALDUR_CAM_REAR_VCM_ADDR,
-			                          0x00U, 1U, &vcmId, 1U) == 0U) {
+			                          0x02U, 1U, &vcmCtrl, 1U) == 0U) {
 				st->vcmOk = true;
 			}
 		}
@@ -252,7 +254,7 @@ IOLock *getCamLock(IOLock **slot)
 struct Phase1Mmio {
 	MmioWin gcc;
 	MmioWin camcc;
-	MmioWin cci2;
+	MmioWin cci;
 };
 
 void unmapWin(MmioWin &w)
@@ -297,7 +299,7 @@ void p1CamccWr32(void *ctx, uint32_t off, uint32_t val)
 uint32_t p1CciRd32(void *ctx, uint32_t, uint32_t off)
 {
 	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
-	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(m->cci2.va + off);
+	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(m->cci.va + off);
 	__asm__ volatile("dsb ld" ::: "memory");
 	return v;
 }
@@ -306,7 +308,7 @@ void p1CciWr32(void *ctx, uint32_t, uint32_t off, uint32_t val)
 {
 	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
 	__asm__ volatile("dsb st" ::: "memory");
-	*reinterpret_cast<volatile uint32_t *>(m->cci2.va + off) = val;
+	*reinterpret_cast<volatile uint32_t *>(m->cci.va + off) = val;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -318,7 +320,7 @@ void camPhase0CensusThread(void *, wait_result_t)
 	thread_terminate(current_thread());
 }
 
-struct FrontReceiver {
+struct CamReceiver {
 	MmioWin phy, csid, vfe;
 	uint32_t phyRev, csidRev, vfeRev, reset;
 };
@@ -336,7 +338,7 @@ static void rxWrite(const MmioWin &w, uint32_t off, uint32_t val)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static bool csidReset(FrontReceiver &r)
+static bool csidReset(CamReceiver &r)
 {
 	const uint32_t mask = rxRead(r.csid, 0x184);
 	const uint32_t cfg = rxRead(r.csid, 0x108);
@@ -361,10 +363,10 @@ static bool csidReset(FrontReceiver &r)
 
 /* No lane enable, sensor stream or write-master programming. Read the
  * 3 nm PHY revision and check a fresh Gen4 CSID_LITE1 reset completion. */
-static bool frontRxReset(FrontReceiver &r, const char **step)
+static bool camRxReset(CamReceiver &r, bool rear, const char **step)
 {
 	*step = "rx-map";
-	if (!mapWin(r.phy, BALDUR_CAMSS_CSIPHY2_PA, 0x2000) ||
+	if (!mapWin(r.phy, rear ? BALDUR_CAMSS_CSIPHY3_PA : BALDUR_CAMSS_CSIPHY2_PA, 0x2000) ||
 	    !mapWin(r.csid, BALDUR_CAMSS_CSID_LITE1_PA, 0x3880) ||
 	    !mapWin(r.vfe, BALDUR_CAMSS_VFE_LITE1_PA, 0x1300)) return false;
 	*step = "rx-version";
@@ -439,26 +441,26 @@ static void rawFree(RawBlock &b)
 	}
 }
 
-static bool rawBuildTables(RawContext &ctx)
+static bool rawBuildTables(RawContext &ctx, const BaldurRawLayout &l)
 {
-	if (!rawAlloc(ctx.pt, BALDUR_RAW_TABLE_BYTES, true)) return false;
+	if (!rawAlloc(ctx.pt, l.table_bytes, true)) return false;
 	IOByteCount len = 0;
 	ctx.ptPa = ctx.pt.mem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
-	if (len < BALDUR_RAW_TABLE_BYTES) return false;
-	memset(ctx.pt.va, 0, BALDUR_RAW_TABLE_BYTES);
+	if (len < l.table_bytes) return false;
+	memset(ctx.pt.va, 0, l.table_bytes);
 	auto *pt = reinterpret_cast<uint64_t *>(ctx.pt.va);
-	if (!baldur_raw_pt_init(pt, ctx.ptPa)) return false;
+	if (!baldur_raw_pt_init(pt, ctx.ptPa, &l)) return false;
 	for (unsigned i = 0; i < 2; ++i) {
 		auto &frame = ctx.image[i];
-		if (!rawAlloc(frame, BALDUR_RAW_ALLOC, false)) return false;
-		for (unsigned off = 0; off < BALDUR_RAW_ALLOC; off += 4096U) {
+		if (!rawAlloc(frame, l.alloc, false)) return false;
+		for (unsigned off = 0; off < l.alloc; off += 4096U) {
 			uint64_t pa = frame.mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
-			if (len < 4096 || !baldur_raw_pt_map(pt, i, off, pa)) return false;
+			if (len < 4096 || !baldur_raw_pt_map(pt, i, off, pa, &l)) return false;
 		}
-		memset(frame.va, 0xa5, BALDUR_RAW_ALLOC);
-		rawClean(frame.va, BALDUR_RAW_ALLOC);
+		memset(frame.va, 0xa5, l.alloc);
+		rawClean(frame.va, l.alloc);
 	}
-	rawClean(ctx.pt.va, BALDUR_RAW_TABLE_BYTES);
+	rawClean(ctx.pt.va, l.table_bytes);
 	return true;
 }
 
@@ -561,7 +563,7 @@ static int rawAttachLocked(RawContext &c)
 	return 0;
 }
 
-static void rawPhyStart(FrontReceiver &r)
+static void rawPhyStart(CamReceiver &r, bool rear)
 {
 	auto &p = r.phy;
 	rxWrite(p, 0x1000, 1U);
@@ -586,7 +588,8 @@ static void rawPhyStart(FrontReceiver &r)
 		}
 		put(0x2c, 1); put(0x34, 15); put(0x1c, 10); put(0x14, 0x60);
 		put(0x3c, 0xb8); put(4, 12); put(0x20, 0);
-		put(8, 31); /* 336 MHz DDR, 400 MHz timer */
+		/* (85 ns + 6 UI) / 2.5 ns - 6, 672 or 336 MHz DDR. */
+		put(8, rear ? 29 : 31);
 		put(0x10, 0x52);
 	}
 	for (unsigned off = 0x102c; off <= 0x1054; off += 4) rxWrite(p, off, 0);
@@ -605,6 +608,9 @@ static CamQueue *gFrames; // Protected by gFrameLock, owned by the synchronous w
 
 struct RawReport {
 	CamQueue *queue;
+	BaldurRawLayout layout;
+	QcomCamBayerFmt cfaOrder;
+	bool rear;
 	int attachRc;
 	uint32_t bank, slot, fault, global, top, done, rx, rdi, cci, stop, sampled, guard, levels;
 	uint16_t bars[8];
@@ -617,6 +623,10 @@ struct RawReport {
 
 static bool rawTestPattern(const QcomCamOps *io, RawReport &s)
 {
+	if (s.rear) {
+		s.cci = baldur_s5kjns_bars(io);
+		return !s.cci;
+	}
 	for (unsigned i = 0; i < 2; ++i) {
 		const uint16_t reg = i ? 0x008c : 0x008d;
 		const uint8_t want = i ? 1U : s.pattern;
@@ -631,32 +641,33 @@ static bool rawTestPattern(const QcomCamOps *io, RawReport &s)
 
 static bool rawInspect(RawContext &ctx, RawReport &s)
 {
+	const auto &l = s.layout;
 	for (auto &b : ctx.image) {
-		rawClean(b.va, BALDUR_RAW_ALLOC);
-		for (unsigned j = BALDUR_RAW_BYTES; j < BALDUR_RAW_ALLOC; ++j)
+		rawClean(b.va, l.alloc);
+		for (unsigned j = l.bytes; j < l.alloc; ++j)
 			if (b.va[j] != 0xa5) ++s.guard;
 	}
 	const uint8_t *a = ctx.image[0].va;
-	const uint16_t lines[] = {0, 1224, 2447};
+	const uint32_t lines[] = {0, l.height / 2, l.height - 1};
 	for (auto y : lines) {
-		const uint8_t *row = a + y * BALDUR_RAW_STRIDE;
-		for (unsigned j = 0; j < BALDUR_RAW_STRIDE; ++j) {
+		const uint8_t *row = a + y * l.stride;
+		for (unsigned j = 0; j < l.stride; ++j) {
 			if (row[j] != 0xa5U) { ++s.sampled; break; }
 		}
 	}
-	const uint8_t *mid = a + 1224 * BALDUR_RAW_STRIDE;
+	const uint8_t *mid = a + (l.height / 2) * l.stride;
 	/* Average one Bayer cell at each bar centre, without exporting frame data. */
 	for (unsigned i = 0; i < 8; ++i) {
-		unsigned x = i * 408U + 204U;
+		unsigned x = ((2 * i + 1) * l.width / 16U) & ~1U;
 		s.bars[i] = (qcom_cam_raw10_px10(mid, x) + qcom_cam_raw10_px10(mid, x+1) +
-		             qcom_cam_raw10_px10(mid + BALDUR_RAW_STRIDE, x) +
-		             qcom_cam_raw10_px10(mid + BALDUR_RAW_STRIDE, x+1)) / 4U;
+		             qcom_cam_raw10_px10(mid + l.stride, x) +
+		             qcom_cam_raw10_px10(mid + l.stride, x+1)) / 4U;
 		bool seen = false;
 		for (unsigned j = 0; j < i; ++j) if (s.bars[i] == s.bars[j]) seen = true;
 		if (!seen) ++s.levels;
 	}
 	return s.guard == 0 && s.sampled == 3 &&
-	       (s.pattern == 0x10 ? s.levels >= 3 : s.levels == 1);
+	       ((s.rear || s.pattern == 0x10) ? s.levels >= 3 : s.levels == 1);
 }
 
 /* Each completed DMA buffer must overwrite the markers we left before
@@ -664,9 +675,9 @@ static bool rawInspect(RawContext &ctx, RawReport &s)
  * The WM only owns the opposite buffer until we submit this one again. */
 static bool rawCheckRows(uint8_t *va, RawReport &s, bool requeue)
 {
-	const uint32_t rows[] = {0, 1224, 2447};
+	const uint32_t rows[] = {0, s.layout.height / 2, s.layout.height - 1};
 	for (uint32_t y : rows) {
-		uint32_t off = y * BALDUR_RAW_STRIDE;
+		uint32_t off = y * s.layout.stride;
 		uint8_t *p = va + off;
 		uint8_t *start = va + (off & ~255U);
 		rawClean(start, 512);
@@ -712,11 +723,11 @@ static bool publishFrame(CamQueue &q, const uint8_t *packed, uint64_t done)
 static bool rawConvertBars(uint8_t *va, uint8_t *frames, RawReport &s, uint64_t &first)
 {
 	uint64_t start = mach_absolute_time();
-	rawClean(va, BALDUR_RAW_BYTES);
+	rawClean(va, s.layout.bytes);
 	uint8_t *dst = frames + (s.converted ? kPreviewBytes : 0);
 	memset(dst, 0, kPreviewBytes);
-	if (qcom_cam_debayer_raw10_to_yuy2(va, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
-	                                    QCOM_CAM_BAYER_RGGB, dst, kPreviewW, kPreviewH)) return false;
+	if (qcom_cam_debayer_raw10_to_yuy2(va, s.layout.width, s.layout.height, s.layout.stride,
+	                                    s.cfaOrder, dst, kPreviewW, kPreviewH)) return false;
 	uint64_t now = mach_absolute_time(), ns = 0;
 	absolutetime_to_nanoseconds(now - start, &ns);
 	uint32_t us = static_cast<uint32_t>(ns / 1000ULL);
@@ -730,7 +741,7 @@ static bool rawConvertBars(uint8_t *va, uint8_t *frames, RawReport &s, uint64_t 
 	return true;
 }
 
-static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char **step,
+static bool rawBurst(CamReceiver &r, RawContext &c, RawReport &s, const char **step,
                      uint8_t *preview)
 {
 	uint64_t first = 0, last = 0, firstOutput = 0;
@@ -778,7 +789,7 @@ static bool rawBurst(FrontReceiver &r, RawContext &c, RawReport &s, const char *
 		if (!rawCheckRows(c.image[i & 1].va, s, refill)) return false;
 		++s.frames;
 		if (refill) {
-			rxWrite(r.vfe, 0xd04, BALDUR_RAW_IOVA(i & 1U) >> 8);
+			rxWrite(r.vfe, 0xd04, baldur_raw_iova(&s.layout, i & 1U) >> 8);
 			rxWrite(r.csid, 0x118, 0x100);
 			rxWrite(r.csid, 0x11c, 1);
 		}
@@ -805,14 +816,14 @@ static bool rawCompare(const uint8_t *raw, const uint8_t *yuy, RawReport &s)
 	const size_t cap = qcom_cam_nv12_bytes(w, h);
 	auto *nv12 = static_cast<uint8_t *>(IOMallocZeroData(cap));
 	if (!nv12) return false;
-	int rc = qcom_cam_debayer_raw10_to_nv12(raw, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
-	                                        QCOM_CAM_BAYER_RGGB, nv12, w, h);
+	int rc = qcom_cam_debayer_raw10_to_nv12(raw, s.layout.width, s.layout.height, s.layout.stride,
+	                                        s.cfaOrder, nv12, w, h);
 	if (!rc) {
-		const unsigned stepX = ((kFrontRawW - 2) << 16) / w;
-		const unsigned stepY = ((kFrontRawH - 2) << 16) / h;
+		const unsigned stepX = ((s.layout.width - 2) << 16) / w;
+		const unsigned stepY = ((s.layout.height - 2) << 16) / h;
 		for (unsigned y = 0; y < h; ++y) {
 			const unsigned sy = ((y * stepY) >> 16) & ~1U;
-			const uint8_t *row = raw + sy * BALDUR_RAW_STRIDE;
+			const uint8_t *row = raw + sy * s.layout.stride;
 			for (unsigned x = 0; x < w; x += 2) {
 				const unsigned pos = y * w + x;
 				const uint8_t *p = yuy + 2 * pos;
@@ -824,7 +835,7 @@ static bool rawCompare(const uint8_t *raw, const uint8_t *yuy, RawReport &s)
 				const unsigned b = (((x + 1) * stepX) >> 16) & ~1U;
 				bool same = true;
 				for (unsigned k = 0; k < 4; ++k) {
-					const uint8_t *r = row + (k >> 1) * BALDUR_RAW_STRIDE;
+					const uint8_t *r = row + (k >> 1) * s.layout.stride;
 					if (qcom_cam_raw10_px8(r, a + (k & 1)) !=
 					    qcom_cam_raw10_px8(r, b + (k & 1))) { same = false; break; }
 				}
@@ -845,31 +856,31 @@ static bool rawPreview(RawContext &ctx, RawReport &s, uint8_t *preview)
 {
 	// Mode 12 already converted the last completed frame, not slot zero.
 	const uint8_t *a = ctx.image[preview ? ((s.frames - 1U) & 1U) : 0].va;
-	const uint8_t *mid = a + 1224 * BALDUR_RAW_STRIDE;
+	const uint8_t *mid = a + (s.layout.height / 2) * s.layout.stride;
 	for (unsigned i = 0; i < 8; ++i) {
-		const unsigned x = i * 408 + 204;
+		const unsigned x = ((2 * i + 1) * s.layout.width / 16U) & ~1U;
 		for (unsigned j = 0; j < 4; ++j)
 			s.cfa = (s.cfa << 1) | (qcom_cam_raw10_px10(
-			         mid + (j >> 1) * BALDUR_RAW_STRIDE, x + (j & 1)) >> 9);
+			         mid + (j >> 1) * s.layout.stride, x + (j & 1)) >> 9);
 	}
 	const uint32_t w = kPreviewW, h = kPreviewH;
 	const size_t cap = qcom_cam_yuy2_bytes(w, h);
 	auto *yuy = preview ? preview + kPreviewBytes : static_cast<uint8_t *>(IOMallocZeroData(cap));
 	if (!yuy) return false;
-	int rc = preview ? 0 : qcom_cam_debayer_raw10_to_yuy2(a, kFrontRawW, kFrontRawH, BALDUR_RAW_STRIDE,
-	                                        QCOM_CAM_BAYER_RGGB, yuy, w, h);
+	int rc = preview ? 0 : qcom_cam_debayer_raw10_to_yuy2(a, s.layout.width, s.layout.height, s.layout.stride,
+	                                        s.cfaOrder, yuy, w, h);
 	if (!rc) {
 		unsigned unique = 0;
 		for (unsigned i = 0; i < 8; ++i) {
 			const uint8_t *p = yuy + (h / 2 * w + 80 * i + 40) * 2;
-			s.yuv[i] = (p[0] << 16) | (p[1] << 8) | p[3];
+			s.yuv[i] = (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[3];
 			if (p[0] != p[2]) s.edgeMask |= 1U << i;
 			bool seen = false;
 			for (unsigned k = 0; k < i; ++k) if (s.yuv[k] == s.yuv[i]) seen = true;
 			if (!seen) ++unique;
 		}
 		if (!rawCompare(a, yuy, s)) rc = -1;
-		if (s.pattern == 0x10) {
+		if (s.rear || s.pattern == 0x10) {
 			if (unique < 4) rc = -1;
 		} else if (unique != 1 || !baldur_gc08_primary(s.pattern, s.cfa, s.yuv[0])) {
 			rc = -1;
@@ -879,7 +890,7 @@ static bool rawPreview(RawContext &ctx, RawReport &s, uint8_t *preview)
 	return rc == 0 && (!preview || (s.converted == s.frames && s.outputUs && !s.changes));
 }
 
-static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
+static bool rawCapture(CamReceiver &r, RawContext &c, const QcomCamOps *io,
                        RawReport &s, const char **step, bool burst, uint8_t *preview)
 {
 	*step = "sensor-bars";
@@ -896,24 +907,25 @@ static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
 	}
 	const uint32_t power = rxRead(r.phy, 0x1018);
 	if (power == UINT32_MAX || (power & 1U)) return false;
-	rawPhyStart(r);
+	rawPhyStart(r, s.rear);
 	/* CSID Lite buffer-done bit 16 belongs to RDI0. WM addresses and
 	 * frame increments use units of 256 bytes. */
 	C(0x188, 9); C(0x184, 9); C(0x1a8, 1U << 16); C(0x1a4, 1U << 16); C(0x110, 1);
 	V(0x808, 0x07ffffff); V(0x928, 0);
-	V(0xd08, BALDUR_RAW_BYTES >> 8); V(0xd0c, 0xffff);
+	V(0xd08, s.layout.bytes >> 8); V(0xd0c, 0xffff);
 	V(0xd14, 0xffff); V(0xd18, 0); V(0xd30, 0); V(0xd34, 1);
 	V(0xd60, 1); V(0xd64, 0xffffffffU);
 	V(0xd00, 0x10001);
-	V(0xd04, BALDUR_RAW_IOVA(0) >> 8); V(0xd04, BALDUR_RAW_IOVA(1) >> 8);
-	/* D-PHY2, four lanes, VC0, DT 0x2b, MIPI-packed bypass. */
-	C(0x880, 0x00332103); C(0x884, 1);
+	V(0xd04, baldur_raw_iova(&s.layout, 0) >> 8); V(0xd04, baldur_raw_iova(&s.layout, 1) >> 8);
+	/* PHY selector = instance + 1. Four lanes, VC0, DT 0x2b, packed bypass. */
+	C(0x880, s.rear ? 0x00432103 : 0x00332103); C(0x884, 1);
 	C(0x3080, 0x002bf160); C(0x3094, 0x8000); C(0x3088, 0); C(0x3080, 0x802bf160);
 	for (unsigned i = 0; i < 2; ++i) { C(0x118, 0x100); C(0x11c, 1); }
 	C(0x114, 0x100); C(0x11c, 1); C(0x3088, 1);
 
 	*step = "stream-on";
-	s.cci = qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 1, 1);
+	s.cci = s.rear ? baldur_s5kjns_stream(io, true)
+	               : qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 1, 1);
 	bool complete = !s.cci;
 	if (complete && burst) {
 		complete = rawBurst(r, c, s, step, preview);
@@ -929,8 +941,9 @@ static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
 	s.top = rxRead(r.csid, 0x180);
 	s.rx = rxRead(r.csid, 0x1b0);
 	s.rdi = rxRead(r.csid, 0x224);
-	s.stop = qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 0, 1);
-	IOSleep(40);
+	s.stop = s.rear ? baldur_s5kjns_stream(io, false)
+	                : qcom_cam_cci_write_reg(io, 0, 1, 0x31, 0x0100, 0, 1);
+	if (!s.rear) IOSleep(40);
 	C(0x3088, 0); C(0x3080, 0x002bf160); C(0x114, 0x100); C(0x11c, 1);
 	V(0xd00, 0); V(0x808, oldGating);
 	C(0x184, oldTop); C(0x1a4, oldDone);
@@ -956,21 +969,21 @@ static bool rawCapture(FrontReceiver &r, RawContext &c, const QcomCamOps *io,
 	return rawPreview(c, s, preview);
 }
 
-static bool rawTrial(FrontReceiver &r, const QcomCamOps *io, RawReport &s,
+static bool rawTrial(CamReceiver &r, const QcomCamOps *io, RawReport &s,
                      const char **step, int mode)
 {
 	*step = "raw-allocate";
 	if (gHeldRaw.keep) { *step = "raw-held"; return false; }
 	RawContext c = {};
 	bool ok = false;
-	if (rawBuildTables(c) && mapWin(c.smmu, BALDUR_APPS_SMMU_PA, BALDUR_APPS_SMMU_SIZE)) {
+	if (rawBuildTables(c, s.layout) && mapWin(c.smmu, BALDUR_APPS_SMMU_PA, BALDUR_APPS_SMMU_SIZE)) {
 		*step = "raw-smmu";
 		if (!baldur_apps_smmu_lock()) {
 			s.attachRc = rawAttachLocked(c);
 			baldur_apps_smmu_unlock();
 			ok = s.attachRc == 0;
 			if (ok && mode >= 7) {
-				s.pattern = baldur_gc08_pattern(mode);
+				s.pattern = s.rear ? 2U : baldur_gc08_pattern(mode);
 				*step = "preview-allocate";
 				uint8_t *preview = mode == 12
 				    ? static_cast<uint8_t *>(IOMallocZeroData(2 * kPreviewBytes)) : nullptr;
@@ -1040,6 +1053,12 @@ baldur_cam_run_phase0_census(char *dst, size_t cap)
 		const uint32_t addr = baldur_cmddb_lookup(kDb[i].n, kDb[i].a);
 		pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " %s=%x", kDb[i].n, addr);
 	}
+	uint32_t g109c = 0U, g109io = 0U, g110c = 0U, g110io = 0U;
+	(void)baldur_tlmm_read_cfg(BALDUR_CAM_REAR_CCI_SDA_GPIO, &g109c, &g109io);
+	(void)baldur_tlmm_read_cfg(BALDUR_CAM_REAR_CCI_SCL_GPIO, &g110c, &g110io);
+	uint8_t pmk1 = 0U, pmh11 = 0U;
+	int pmkRc = baldur_spmi_read8(0U, kPmkGpio1Ppid, 0x46U, &pmk1);
+	int pmhRc = baldur_spmi_read8(0U, kPmhIGpio11Ppid, 0x46U, &pmh11);
 	uint32_t g115c = 0U, g115io = 0U, g116c = 0U, g116io = 0U;
 	uint32_t gccAhb = 0U, gccXo = 0U;
 	(void)baldur_tlmm_read_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, &g115c, &g115io);
@@ -1048,8 +1067,10 @@ baldur_cam_run_phase0_census(char *dst, size_t cap)
 	(void)baldur_gcc_read32(BALDUR_GCC_CAMERA_XO_CBCR, &gccXo);
 	if (pos > 0 && (size_t)pos < sizeof(out)) {
 		pos += snprintf(out + pos, sizeof(out) - (size_t)pos,
-		                " tlmm115=%x/%x tlmm116=%x/%x gcc_cam=%x/%x",
-		                g115c, g115io, g116c, g116io, gccAhb, gccXo);
+		                " tlmm115=%x/%x tlmm116=%x/%x gcc_cam=%x/%x"
+		                " tlmm109=%x/%x tlmm110=%x/%x rear_en=%d/%02x/%d/%02x",
+		                g115c, g115io, g116c, g116io, gccAhb, gccXo,
+		                g109c, g109io, g110c, g110io, pmkRc, pmk1, pmhRc, pmh11);
 	}
 	if (pos < 0) pos = 0;
 	if ((size_t)pos >= sizeof(out)) pos = (int)sizeof(out) - 1;
@@ -1081,9 +1102,20 @@ baldur_cam_format_status(char *dst, size_t cap)
 	return n;
 }
 
-static int runCamProbe(int mode, CamQueue *queue)
+static int runCamProbe(int requested, CamQueue *queue)
 {
-	if (mode < 1 || mode > 12) return EINVAL;
+	if (requested < 1 || requested > 21) return EINVAL;
+	const bool rear = requested >= 13;
+	/* Rear 13..20 share the eight probe stages with front 1..8. */
+	const int mode = requested == 21 ? 12 : (rear ? requested - 12 : requested);
+	const uint32_t sda = rear ? BALDUR_CAM_REAR_CCI_SDA_GPIO : BALDUR_CAM_FRONT_CCI_SDA_GPIO;
+	const uint32_t scl = rear ? BALDUR_CAM_REAR_CCI_SCL_GPIO : BALDUR_CAM_FRONT_CCI_SCL_GPIO;
+	const uint32_t rstPin = rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid;
+	const uint32_t clkPin = rear ? kPmkGpio1Ppid : kPmkGpio8Ppid;
+	const uint32_t master = rear ? BALDUR_CAM_REAR_CCI_MASTER : BALDUR_CAM_FRONT_CCI_MASTER;
+	const uint8_t addr7 = rear ? BALDUR_CAM_REAR_I2C_ADDR : BALDUR_CAM_FRONT_I2C_ADDR;
+	const uint16_t idReg = rear ? BALDUR_CAM_REAR_CHIP_ID_REG : BALDUR_CAM_FRONT_CHIP_ID_REG;
+	const uint16_t wantId = rear ? BALDUR_CAM_REAR_CHIP_ID : BALDUR_CAM_FRONT_CHIP_ID;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamLock(&gCamPhase1Lock);
 	if (!l) return ENOMEM;
@@ -1101,22 +1133,31 @@ static int runCamProbe(int mode, CamQueue *queue)
 	int clkRc = 0, mmRc = 0, isoRc = 0, mclkRc = 0, rstRc = 0;
 	int cciRstOk = 0;
 	uint32_t hwVer = 0U, cciRc = 0U, ownMask = 0U;
-	uint16_t chipId = 0U;
-	BaldurGcMode gc = {};
+	uint16_t chipId = 0U, resetId = 0U;
+	BaldurSensorMode sensor = {};
 	bool prepared = false;
-	FrontReceiver receiver = {};
+	CamReceiver receiver = {};
 	baldur_cam_rx_clocks rxClk = {};
 	bool rxOn = false, resetOk = false, rawOk = false;
 	RawReport raw = {};
 	raw.queue = queue;
+	raw.rear = rear;
+	raw.layout = baldur_raw_layout(rear);
+	raw.cfaOrder = rear ? QCOM_CAM_BAYER_GRBG : QCOM_CAM_BAYER_RGGB;
 	uint32_t pllBack = 0;
 	uint32_t pllMode = 0, pllOp = 0, pllL = 0, pllAlpha = 0, pllUser = 0;
-	uint32_t saved115 = 0U, saved116 = 0U;
-	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoTried = false, rstTried = false;
+	uint32_t savedSda = 0U, savedScl = 0U, rearMask = 0U;
+	bool mmVoted = false, clksOn = false, isoTried = false, rstTried = false;
+	bool sdaSet = false, sclSet = false, pinTried = false, clkTried = false;
+	uint8_t vcmCtrl = 0;
+	uint32_t vcmRc = 0xffffffffU;
+	int cleanupRc = 0;
+	auto cleanup = [&](int rc) { if (rc && !cleanupRc) cleanupRc = rc; };
 
 	if (!mapWin(mmio.gcc, BALDUR_GCC_PA, BALDUR_GCC_SIZE) ||
 	    !mapWin(mmio.camcc, BALDUR_CAMCC_PA, BALDUR_CAMCC_SIZE) ||
-	    !mapWin(mmio.cci2, BALDUR_CAMSS_CCI2_PA, BALDUR_CAMSS_CCI2_SIZE)) {
+	    !mapWin(mmio.cci, rear ? BALDUR_CAMSS_CCI0_PA : BALDUR_CAMSS_CCI2_PA,
+	            rear ? BALDUR_CAMSS_CCI0_SIZE : BALDUR_CAMSS_CCI2_SIZE)) {
 		goto teardown;
 	}
 
@@ -1126,50 +1167,65 @@ static int runCamProbe(int mode, CamQueue *queue)
 	mmVoted = true;
 
 	step = "camcc-clks";
-	clkRc = baldur_cam_clk_cci2_enable(&clkOps, &clkSt);
+	clkRc = baldur_cam_clk_cci_enable(&clkOps, &clkSt, rear);
 	ownMask = clkSt.owned_mask;
 	if (clkRc != BALDUR_CAM_CLK_OK) goto teardown;
 	clksOn = true;
 
-	step = "tlmm-cci2";
-	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SDA_GPIO, 1U, 3U, 0U, true, &saved115) != 0)
-		goto teardown;
-	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SCL_GPIO, 1U, 3U, 0U, true, &saved116) != 0) {
-		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, saved115);
-		goto teardown;
-	}
-	pinsMuxed = true;
+	step = rear ? "tlmm-cci0" : "tlmm-cci2";
+	if (baldur_tlmm_config_i2c_func(sda, 1U, 3U, 0U, true, &savedSda) != 0) goto teardown;
+	sdaSet = true;
+	if (baldur_tlmm_config_i2c_func(scl, 1U, 3U, 0U, true, &savedScl) != 0) goto teardown;
+	sclSet = true;
 
 	step = "sensor-power";
-	/* Assert RST LOW before raising isolated VANA/VDIG/VIO + 19.2 MHz MCLK. */
-	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
 	rstTried = true;
+	rstRc = baldur_spmi_config_gpio_ex(0U, rstPin, 0U, 0x00U, true);
 	if (rstRc != 0) goto teardown;
 	isoTried = true;
-	isoRc = baldur_rpmh_vote_cam_front_isolated_rails(true);
+	isoRc = rear ? baldur_rpmh_vote_cam_rear_sensor_rails(true, &rearMask)
+	             : baldur_rpmh_vote_cam_front_isolated_rails(true);
 	if (isoRc != 0) goto teardown;
-	mclkRc = baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, BALDUR_SPMI_GPIO_FUNC2, true);
+	if (rear) {
+		/* S5KJNS needs RESET released 8-10 ms before its first MCLK edge. */
+		rstRc = baldur_spmi_config_gpio_ex(0U, rstPin, 0U, 0x80U, true);
+		if (rstRc != 0) goto teardown;
+		IOSleep(9);
+	}
+	pinTried = true;
+	mclkRc = baldur_spmi_config_gpio_ex(0U, clkPin, 0U, BALDUR_SPMI_GPIO_FUNC2, true);
 	if (mclkRc != 0) goto teardown;
-	IOSleep(2);
-	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x80U, true);
-	if (rstRc != 0) goto teardown;
-	IOSleep(5);
+	if (rear) {
+		clkTried = true;
+		mclkRc = baldur_rpmh_vote_clk(BALDUR_CAM_MCLK_CLK_NAME, "divclk1", true);
+		if (mclkRc != 0) goto teardown;
+		IOSleep(11);
+	} else {
+		IOSleep(2);
+		rstRc = baldur_spmi_config_gpio_ex(0U, rstPin, 0U, 0x80U, true);
+		if (rstRc != 0) goto teardown;
+		IOSleep(5);
+	}
 
-	step = "cci2-reset";
+	step = rear ? "cci0-reset" : "cci2-reset";
 	hwVer = p1CciRd32(&mmio, 0U, CCI2_HW_VERSION);
 	cciRstOk = qcom_cam_cci_reset_init(&cciOps, 0U, 0 /* 19.2 MHz BI_TCXO */,
 	                                   mode >= 2 ? QCOM_CAM_CCI_FAST : QCOM_CAM_CCI_STANDARD);
 	if (!cciRstOk) goto teardown;
 
-	step = "gc08a8-read";
+	step = rear ? "s5kjns-read" : "gc08a8-read";
 	{
-		uint8_t rx[2] = { 0U, 0U };
-		cciRc = qcom_cam_cci_read_reg(&cciOps, 0U, BALDUR_CAM_FRONT_CCI_MASTER,
-		                              BALDUR_CAM_FRONT_I2C_ADDR,
-		                              BALDUR_CAM_FRONT_CHIP_ID_REG, 2U, rx, 2U);
-		chipId = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
+		uint8_t rx[2] = {};
+		cciRc = qcom_cam_cci_read_reg(&cciOps, 0U, master, addr7, idReg, 2U, rx, 2U);
+		resetId = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
+		chipId = rear ? baldur_s5kjns_id(resetId) : resetId;
 	}
-	if (cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID) {
+	if (cciRc == 0U && chipId == wantId) {
+		if (rear) {
+			/* Read only CONTROL. GT9764 has no reliable INFO register. */
+			vcmRc = qcom_cam_cci_read_reg(&cciOps, 0U, master, BALDUR_CAM_REAR_VCM_ADDR,
+			                               0x02U, 1U, &vcmCtrl, 1U);
+		}
 		if (mode >= 3) {
 			/* Sample the CAMCC PLL0 handoff with TITAN_TOP powered. */
 			pllMode = p1CamccRd32(&mmio, 0x00);
@@ -1177,9 +1233,10 @@ static int runCamProbe(int mode, CamQueue *queue)
 			pllL = p1CamccRd32(&mmio, 0x10);
 			pllAlpha = p1CamccRd32(&mmio, 0x14);
 			pllUser = p1CamccRd32(&mmio, 0x18);
-			step = "gc08a8-mode";
-			prepared = baldur_gc08a8_prepare(&cciOps, 0U, &gc);
-			cciRc = gc.bus_rc;
+			step = rear ? "s5kjns-mode" : "gc08a8-mode";
+			prepared = rear ? baldur_s5kjns_prepare(&cciOps, 0U, &sensor)
+			                : baldur_gc08a8_prepare(&cciOps, 0U, &sensor);
+			cciRc = sensor.bus_rc;
 			if (!prepared) goto teardown;
 		}
 		if (mode >= 4) {
@@ -1189,7 +1246,7 @@ static int runCamProbe(int mode, CamQueue *queue)
 			if (clkRc != 0) goto teardown;
 			rxOn = true;
 			if (mode >= 5) {
-				resetOk = frontRxReset(receiver, &step);
+				resetOk = camRxReset(receiver, rear, &step);
 				if (!resetOk) goto teardown;
 			}
 			if (mode >= 6) {
@@ -1211,47 +1268,47 @@ teardown:
 		pllBack = p1CamccRd32(&mmio, 0x00);
 		if (rxOn && ((pllBack ^ pllMode) & 0x80000005U)) step = "pll-restore";
 	}
-	if (isoTried && isoRc == 0) {
-		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
+	if (clkTried) cleanup(baldur_rpmh_vote_clk(BALDUR_CAM_MCLK_CLK_NAME, "divclk1", false));
+	if (isoTried) {
+		cleanup(baldur_spmi_config_gpio_ex(0U, rstPin, 0U, 0x00U, true));
 		IOSleep(1);
-		(void)baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, 0x00U, false);
 	}
-	if (rstTried) {
-		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, false);
+	if (pinTried) cleanup(baldur_spmi_config_gpio_ex(0U, clkPin, 0U, 0x00U, false));
+	if (isoTried) {
+		cleanup(rear ? baldur_rpmh_vote_cam_rear_sensor_rails(false, &rearMask)
+		             : baldur_rpmh_vote_cam_front_isolated_rails(false));
 	}
-	if (isoTried && isoRc == 0) {
-		(void)baldur_rpmh_vote_cam_front_isolated_rails(false);
-	}
-	if (pinsMuxed) {
-		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, saved115);
-		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SCL_GPIO, saved116);
-	}
-	if (clksOn) {
-		baldur_cam_clk_cci2_disable(&clkOps, &clkSt);
-	}
-	if (mmVoted) {
-		(void)baldur_rpmh_vote_camcc_rails(false);
-	}
-	unmapWin(mmio.cci2);
+	if (rstTried) cleanup(baldur_spmi_config_gpio_ex(0U, rstPin, 0U, 0x00U, false));
+	if (sclSet) cleanup(baldur_tlmm_restore_cfg(scl, savedScl));
+	if (sdaSet) cleanup(baldur_tlmm_restore_cfg(sda, savedSda));
+	if (clksOn) baldur_cam_clk_cci_disable(&clkOps, &clkSt);
+	if (mmVoted) cleanup(baldur_rpmh_vote_camcc_rails(false));
+	unmapWin(mmio.cci);
 	unmapWin(mmio.camcc);
 	unmapWin(mmio.gcc);
 
-	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID &&
+	if (cleanupRc && !strcmp(step, "ok")) step = "power-release";
+	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == wantId && !cleanupRc &&
 	                 (mode < 3 || prepared) && (mode < 4 || rxOn) && (mode < 5 || resetOk) &&
 	                 (mode < 6 || rawOk) &&
 	                 (mode < 4 || !((pllBack ^ pllMode) & 0x80000005U)));
 	snprintf(gCamPhase1Status, sizeof(gCamPhase1Status),
-	         "phase1=front mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
-	         "cci_rst=%d cci_rc=0x%x clk_rc=%d own=0x%x reg=0x%x/0x%x mm_rc=%d iso_rc=%d mclk=%d rst=%d",
-	         mode, step, ok ? 1U : 0U, chipId, BALDUR_CAM_FRONT_CHIP_ID, hwVer,
+	         "phase1=%s mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
+	         "cci_rst=%d cci_rc=0x%x clk_rc=%d own=0x%x reg=0x%x/0x%x mm_rc=%d iso_rc=%d mclk=%d rst=%d cleanup=%d",
+	         rear ? "rear" : "front", requested, step, ok ? 1U : 0U, chipId, wantId, hwVer,
 	         cciRstOk, cciRc, clkRc, ownMask, clkSt.last_reg, clkSt.last_val,
-	         mmRc, isoRc, mclkRc, rstRc);
+	         mmRc, isoRc, mclkRc, rstRc, cleanupRc);
+	if (rear) {
+		const size_t pos = strlen(gCamPhase1Status);
+		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
+		         " reset_id=0x%04x vcm_rc=0x%x vcm_ctrl=0x%02x rails_left=0x%x", resetId, vcmRc, vcmCtrl, rearMask);
+	}
 	if (mode >= 3) {
 		const size_t pos = strlen(gCamPhase1Status);
 		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
 		         " writes=%u size=%ux%u lanes=%u vts=%u stream=%u failreg=0x%04x want=0x%x got=0x%x"
 		         " pll0=%x/%x/%x/%x/%x",
-		         gc.completed, gc.width, gc.height, gc.lanes, gc.vts, gc.stream, gc.reg, gc.expected, gc.observed,
+		         sensor.completed, sensor.width, sensor.height, sensor.lanes, sensor.vts, sensor.stream, sensor.reg, sensor.expected, sensor.observed,
 		         pllMode, pllOp, pllL, pllAlpha, pllUser);
 	}
 	if (mode >= 4) {
@@ -1264,9 +1321,10 @@ teardown:
 	if (mode >= 6) {
 		const size_t pos = strlen(gCamPhase1Status);
 		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
-		         " attach_rc=%d bank=%u slot=%u fsr=%x gfsr=%x held=%u top=%x done=%x rx_irq=%x"
+		         " stride=%u tail=%u attach_rc=%d bank=%u slot=%u fsr=%x gfsr=%x held=%u top=%x done=%x rx_irq=%x"
 		         " rdi=%x pattern_rc=%x stop=%x sampled=%u guard=%u levels=%u bars=%u/%u/%u/%u/%u/%u/%u/%u",
-		         raw.attachRc, raw.bank, raw.slot, raw.fault, raw.global, raw.held ? 1U : 0U, raw.top,
+		         raw.layout.stride, raw.layout.alloc - raw.layout.bytes, raw.attachRc, raw.bank, raw.slot,
+		         raw.fault, raw.global, raw.held ? 1U : 0U, raw.top,
 		         raw.done, raw.rx, raw.rdi, raw.cci, raw.stop, raw.sampled, raw.guard, raw.levels,
 		         raw.bars[0], raw.bars[1], raw.bars[2], raw.bars[3], raw.bars[4], raw.bars[5],
 		         raw.bars[6], raw.bars[7]);
@@ -1302,7 +1360,7 @@ baldur_cam_trigger_probe(int mode)
 	return runCamProbe(mode, nullptr);
 }
 
-static int produceFrames(IOLock *l, uint32_t session, uint32_t count)
+static int produceFrames(IOLock *l, uint32_t session, uint32_t count, bool rear)
 {
 	const size_t bytes = CamQueue::depth * sizeof(BaldurCamFrame);
 	auto *slots = static_cast<BaldurCamFrame *>(IOMallocData(bytes));
@@ -1316,7 +1374,7 @@ static int produceFrames(IOLock *l, uint32_t session, uint32_t count)
 	}
 	gFrames = &q;
 	IOLockUnlock(l);
-	int err = runCamProbe(12, &q);
+	int err = runCamProbe(rear ? 21 : 12, &q);
 	// Hardware teardown and DMA unmap precede this bounded drain.
 	uint64_t limit;
 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &limit);
@@ -1364,18 +1422,23 @@ static int nextFrame(IOLock *l, BaldurCamRequest id, BaldurCamFrame *out)
 static int cam_frame_ctl SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	BaldurCamStart start = {{0, 0}, BALDUR_CAM_FRAMES};
+	static_assert(sizeof(BaldurCamRequest) == 8 && sizeof(BaldurCamStart) == 12 &&
+	              sizeof(BaldurCamSensorStart) == 16 && BALDUR_CAM_FRAME_S5KJNS == BALDUR_CAM_REAR_CHIP_ID);
+	BaldurCamSensorStart request = {{{0, 0}, BALDUR_CAM_FRAMES}, 0};
+	const auto &start = request.start;
 	const auto &id = start.id;
+	const bool rear = req->newlen == sizeof(request);
 	if (!req->newptr) return req->oldptr ? EINVAL : SYSCTL_OUT(req, nullptr, sizeof(BaldurCamFrame));
-	if (req->newlen != sizeof(id) && req->newlen != sizeof(start)) return EINVAL;
-	int err = SYSCTL_IN(req, &start, req->newlen);
+	if (!rear && req->newlen != sizeof(id) && req->newlen != sizeof(start)) return EINVAL;
+	int err = SYSCTL_IN(req, &request, req->newlen);
 	if (err) return err;
-	if (!id.session || id.index > BALDUR_CAM_MAX_FRAMES ||
+	if ((rear && request.chipID != BALDUR_CAM_FRAME_S5KJNS) ||
+	    !id.session || id.index > BALDUR_CAM_MAX_FRAMES ||
 	    (id.index && req->newlen != sizeof(id)) ||
 	    start.count < 2 || start.count > BALDUR_CAM_MAX_FRAMES) return EINVAL;
 	IOLock *l = getCamLock(&gFrameLock);
 	if (!l) return ENOMEM;
-	if (!id.index) return req->oldptr ? EINVAL : produceFrames(l, id.session, start.count);
+	if (!id.index) return req->oldptr ? EINVAL : produceFrames(l, id.session, start.count, rear);
 	if (!req->oldptr || req->oldlen < sizeof(BaldurCamFrame)) return EINVAL;
 	auto *frame = static_cast<BaldurCamFrame *>(IOMallocData(sizeof(BaldurCamFrame)));
 	if (!frame) return ENOMEM;
@@ -1385,7 +1448,7 @@ static int cam_frame_ctl SYSCTL_HANDLER_ARGS
 	return err;
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_yuy2, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_frame_ctl, "S,BaldurCamFrame", "GC08A8 internal colour bars, 640x480 YUY2 burst");
+    NULL, 0, cam_frame_ctl, "S,BaldurCamFrame", "GC08A8 or S5KJNS internal colour bars, 640x480 YUY2 burst");
 
 extern "C" void
 baldur_cam_get_info(struct BaldurCameraInfo *out)
@@ -1419,7 +1482,8 @@ baldur_cam_start_stream(uint32_t camIdx)
 
 	if (!st->rawBuf[camIdx]) {
 		st->rawBuf[camIdx] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0xFFFFFFFFULL);
+		    kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) |
+		    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous), bytes, 0xFFFFFFFFULL);
 		if (!st->rawBuf[camIdx]) { IOLockUnlock(st->lock); return -ENOMEM; }
 		st->rawVa[camIdx] = static_cast<uint8_t *>(st->rawBuf[camIdx]->getBytesNoCopy());
 		st->rawPa[camIdx] = st->rawBuf[camIdx]->getPhysicalSegment(0, nullptr);

@@ -2186,6 +2186,32 @@ baldur_rpmh_vote_camera_rails(bool rear, bool enable)
 }
 
 extern "C" int
+baldur_rpmh_vote_cam_rear_sensor_rails(bool enable, uint32_t *mask)
+{
+	/* VIO, VANA, VAF. VDIG is already supplied by the panel's L11B. */
+	static const unsigned order[] = { 0, 2, 3 };
+	if (!mask) return -EINVAL;
+	int rc = 0;
+	for (unsigned i = 0; i < 3; ++i) {
+		const unsigned idx = order[enable ? i : 2 - i];
+		const RailSpec &rail = kRearCamRails[idx];
+		const uint32_t bit = 1U << idx;
+		/* Include an attempted vote in cleanup even if its ACK timed out. */
+		if (enable) *mask |= bit;
+		else if (!(*mask & bit)) continue;
+		int err = baldur_rpmh_vote_vrm(rail.name, rail.alt_name, rail.mv, rail.mode, enable);
+		IOSleep(2);
+		if (err != 0) {
+			if (enable) return err;
+			if (!rc) rc = err;
+		} else if (!enable) {
+			*mask &= ~bit;
+		}
+	}
+	return rc;
+}
+
+extern "C" int
 baldur_rpmh_vote_cam_front_isolated_rails(bool enable)
 {
 	int errs = 0;

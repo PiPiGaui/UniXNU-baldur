@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 新增 S5KJNS 13 至 21 分阶段测试与 baldur-cam --rear，保留两种前摄请求格式。不开启自动采集。",
   "R176u1 (records/2026-12-28-r176u1.md) 对齐高通 Gen8 非零 GX 行的依赖保留位。新增 HFI 启动表和 TCS 槽回读。维持原有持电策略，不改变 PLL 和运行时限频。",
   "R176t (records/2026-12-27-r176t.md) 原厂 Gunyah Linux 来宾增加可选 --smp，默认单核。物理 EL2 仍属 Gunyah。平板装入配套 baldur-vm，保留原镜像。",
   "R176s (records/2026-12-27-r176s.md) 可选 baldur-av1-deps 已装到 /Library/UniXNU，单参数仅检查。未改系统默认处理方式，继续用 R176r 内核。",
@@ -135,6 +136,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 对照原厂 camcc-canoe 与 pinctrl-canoe 模块，核对 CCI0、CSIPHY3 时钟及 GPIO109/110 复用。325 项后摄初始化表与同机 Linux 驱动逐项相符，未修改固件。",
   "R176u1 (records/2026-12-28-r176u1.md) 本机 GMU 0x50030021 的 0x16bd4 路径提取三组六位依赖，0x14f68 路径设置 TCS 槽。未改固件。",
   "R176t (records/2026-12-27-r176t.md) 原厂 Gunyah RM 给出两个不同的代理 vCPU 句柄，按标签 0/1 匹配。Linux 6.12.41 两核均为 EL1。未接入 Apple Hypervisor.framework。",
   "R176r (records/2026-12-27-r176r.md) AV1 仅在 CAPTURE 启动后请求 STOP。原机完成请求 293 次，排空尝试 0 次，空闲关闭前续帧 117 次。",
@@ -182,6 +184,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) Linux 单核 8 次、双核 22 次，FreeRTOS 20 次，EL0 任务 7 次均退出并回收。SS3 后双核命令 14 例通过。",
   "R176u1 (records/2026-12-28-r176u1.md) 原厂 Gunyah 单核 Linux 8 次、双核 22 次，FreeRTOS 20 次、EL0 7 次全部退出并回收。",
   "R176t (records/2026-12-27-r176t.md) Linux 双核 101 次、单核 57 次全部关机并释放。PSCI 启动次核，taskset 实测两核分别执行。双进程计算 42 组中双核更快 41 组。",
   "R176r (records/2026-12-27-r176r.md) 14 次 BusyBox、20 次 FreeRTOS、7 次分页 EL0 通过。物理 EL2 由原厂 Gunyah 管理。",
@@ -262,6 +265,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 后摄每行 5100 字节按 16 字节对齐为 5104。两槽各留 16 KiB 检查尾部，SMMU bank 73、slot 113，末尾无改写，退出未持有映射。",
   "R176t (records/2026-12-27-r176t.md) 两核共享 24 MiB 来宾 RAM，48 段各 512 KiB，主线程确认次线程退出才回收。158 次中复用 142 次，未遗留固定页。",
   "R176r (records/2026-12-27-r176r.md) Linux 用例复用 24 MiB 来宾内存 13 次，全数回收。FreeRTOS 比对 156222 字节。",
   "R176q1 (records/2026-12-27-r176q1.md) 首版 2 MiB 连续分配再次 ENOMEM。改为 48 段各 512 KiB，四包一次 SHARE。134 次全部回收，104 次复用，准备时间中位数 7589.5 降至 619 µs。",
@@ -369,6 +373,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 内屏 165 Hz 档读数 163.666 Hz，模式 3 唤醒 clean=2、post=8/8、bad=0、ur=0/0，未测光学闪烁。",
   "R176u1 (records/2026-12-28-r176u1.md) 接电唤醒 clean=2、post=8/8、bad=0，内屏 165 Hz 档实测 163.765 Hz，ur=0/0。",
   "R176t (records/2026-12-27-r176t.md) 待机模式 3，门控 8ff，唤醒 clean=2、post=8/8、ur=0/0，165 Hz 档实测 163.666 Hz。",
   "R176r (records/2026-12-27-r176r.md) SS3 后 165 Hz 档测得 163.664 Hz，模式 3，clean=2、post=8/8、ur=0/0。",
@@ -533,6 +538,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 保持 GPU_SET。恢复表 2904 项、四次 GX 停流握手和 55 次 TCS1 档位取样通过。Metal 十轮共享读写零差异。尚未验证完整 GX 断电。",
   "R176u1 (records/2026-12-28-r176u1.md) HFI 档位和带宽表分别为 74 与 160 字，应答、排空与命令回读均通过。85 次 TCS1 GX 档位编码均匹配，恢复表 2904 项一致。尚未验证 GX 断电。",
   "R176t (records/2026-12-27-r176t.md) A840 持电核对恢复表 2904 项、GX 停止握手 4 次。混合负载 8 轮 Metal 共享读写无差异，未验 GX 完整断电。",
   "R176r (records/2026-12-27-r176r.md) A840 恢复值 2904 项、停流 4 次、两轮系统 Metal 及共享读写通过，保持供电。",
@@ -815,6 +821,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 保持内屏共用 L11B，按顺序申请并逆序释放后摄 L10B/L7B/L6B。接电 SS3 实睡 12007 ms，24 次返回，唤醒后两路彩条通过。",
   "R176u1 (records/2026-12-28-r176u1.md) 模式 3 三轮息屏 15 次采样均为 GX 1、带宽 0，唤醒 15 次均为 15/11。接电 SS3 12007 ms、24 次返回。未测整机功耗。",
   "R176t (records/2026-12-27-r176t.md) 接电 SS3 实睡 12007 ms，24/24 次返回。息屏计算 10 组单核与双核往返中位数 935.022 和 510.154 ms。未测功耗。",
   "R176r (records/2026-12-27-r176r.md) 接电 SS3 12007 ms，24 次底层返回，零错误和短返回。唤醒后两种位深播放均正常。",
@@ -987,6 +994,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) S5KJNS 两种复位 ID 均可识别。后摄 4080×3072 RAW10 经 PHY3 转 640×480 YUY2，10 组 1734 帧合计 30.060 帧/秒，单次最长 900 帧。前摄 7 组 738 帧合计 30.260 帧/秒。均为内部彩条，未接入 AVFoundation。",
   "R176u1 (records/2026-12-28-r176u1.md) SS3 后前摄 GC08A8 彩条 64 帧经 CoreMedia 通过，30.272 fps。",
   "R176t (records/2026-12-27-r176t.md) SS3 唤醒后 GC08A8 测试图通过 64 帧 CoreMedia，30.264 fps。",
   "R176r (records/2026-12-27-r176r.md) 唤醒后 GC08A8 内置彩条 64 帧 30.248 帧/秒，实景未测。",
@@ -1049,6 +1057,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 4K AV1 P010 离屏 360/360，抽验 3 帧，29.842 帧/秒，最大间隔 96.474 ms，与 Metal 和 Linux 共同运行 0.853925 秒。",
   "R176u1 (records/2026-12-28-r176u1.md) 混合负载中 4K AV1 P010 离屏 360/360，29.844 fps，抽验 3 帧。与 Metal 和 Linux 同时运行 1.178282 s。",
   "R176t (records/2026-12-27-r176t.md) 运行 Linux 和 Metal 期间另跑 4K AV1 P010 离屏播放，观察到 360/360 帧，29.847 fps。三项同时重叠 0.992587 s。",
   "R176s (records/2026-12-27-r176s.md) 两条 4K 8/10 位 AV1 MP4 各修正 90 处 sdtp 多帧样本依赖标志，码流不变。修正副本直接定位 708/708、取消 354/354，原片仍失败。",
@@ -1150,6 +1159,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) R176v、R176v1、R176v2 均通过主机 12 组、单独 CDSP、W01/W04、VM16K、AVB2 三属性 2368 字节以及 boot_b 双备份和双读回。",
   "R176u1 (records/2026-12-28-r176u1.md) R176u、R176u1 均通过 12 组主机及 R173 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 双备份和双读回。",
   "R176t (records/2026-12-27-r176t.md) 12 组主机与 R173 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B 通过。boot_b 两份旧备份与两次新镜像读回均匹配。",
   "R176s (records/2026-12-27-r176s.md) 新增用户态 AV1 MP4 依赖检查和副本修正工具，M4 及平板产物一致。工具 ASan/UBSan、12 套主机及 R173 CDSP 通过。内核未变，无刷写。",
@@ -1240,6 +1250,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176v2 (records/2026-12-28-r176v2.md) 后摄保留复位 ID、GT9764 控制读数、剩余电源请求、行步幅与尾部检查。实机定位 0xee38 和 5100 字节行长问题。未移动镜头。",
   "R176u1 (records/2026-12-28-r176u1.md) 增加 dcvs_checked、hfi_perf、hfi_bw、vote 和 TCS1/3/5/9 的数据。实机 GMU 表回读行数为零，禁用差异结论。",
   "R176t (records/2026-12-27-r176t.md) 新增 vcpus、cpu1_runs、cpu1_active、cpu1_state、cpu1_rc 和 joined。70 次命令覆盖轮询和中断，验证输出边界及退出码。",
   "R176s (records/2026-12-27-r176s.md) 播放器探针增加 direct 与 all，逐个核对实际 PTS 及 Y、UV CRC。两种位深全部非关键帧耗时中位数 162.9275 和 166.6335 ms。",

@@ -7270,7 +7270,7 @@ cam_status_read SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, text, n + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, cam_status_read, "A", "Baldur Camera Phase-1 isolated-rail GC08A8 CCI2 status");
+    NULL, 0, cam_status_read, "A", "Baldur Camera Phase-1 GC08A8 CCI2 and S5KJNS CCI0 status");
 
 static int
 cam_probe_ctl SYSCTL_HANDLER_ARGS
@@ -7283,7 +7283,7 @@ cam_probe_ctl SYSCTL_HANDLER_ARGS
 	return baldur_cam_trigger_probe(val);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2, 9/10/11=red/green/blue, 12=continuous YUY2)");
+    NULL, 0, cam_probe_ctl, "I", "Front GC08A8 (1/2=ID at 100/400 kHz, 3=standby, 4=RX clocks, 5=CSID reset, 6=map, 7=RAW10 bars, 8=32-frame burst and YUY2, 9/10/11=red/green/blue, 12=continuous YUY2), 13/14=rear S5KJNS ID at 100/400 kHz, 15=standby bars, 16=RX clocks, 17=reset, 18=map, 19=RAW10 bars, 20=burst and YUY2, 21=rear continuous YUY2");
 
 static int
 video_status_read SYSCTL_HANDLER_ARGS

@@ -50,7 +50,9 @@ void baldur_virtual_uvc_start(void);
 size_t baldur_cam_run_phase0_census(char *dst, size_t cap);
 
 /* GC08A8 one-shot: ID at 100/400 kHz (1/2), standby (3), receiver clocks (4),
- * CSID reset (5), idle DMA mapping (6), internal RAW10 colour bars (7). */
+ * CSID reset (5), idle DMA mapping (6), internal RAW10 colour bars (7),
+ * burst (8), primary colours (9..11) and continuous YUY2 (12).
+ * S5KJNS 13..20 mirror 1..8, 21 selects continuous YUY2. */
 int    baldur_cam_trigger_probe(int mode);
 size_t baldur_cam_format_status(char *dst, size_t cap);
 

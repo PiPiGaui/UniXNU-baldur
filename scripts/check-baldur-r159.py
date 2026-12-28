@@ -747,56 +747,67 @@ CAM_CLOCK_TEST_SRC = r"""
 #include <string.h>
 #include "BaldurCamClock.h"
 #include "BaldurGc08a8.h"
+#include "BaldurS5kjns.h"
 #include "BaldurCamRaw.h"
 
 static struct {
     uint8_t bytes[65536];
     uint16_t reg;
     uint32_t fifo[5], irq, data;
-    unsigned n, writes, fail_at, bad_width;
+    unsigned n, writes, fail_at, bad_width, rear, delay, stream_test, polls;
 } sensor;
 
 static uint32_t cci_read(void *ctx, uint32_t region, uint32_t off) {
     (void)ctx;
     assert(region == 0);
+    const unsigned m = sensor.rear ? 0 : 1;
     if (off == CCI2_IRQ_STATUS_0) return sensor.irq;
-    if (off == CCI2_Q_CUR_WORD_CNT(1, 0) || off == CCI2_Q_CUR_WORD_CNT(1, 1)) return sensor.n;
-    if (off == CCI2_READ_BUF_LEVEL(1)) return 1;
-    assert(off == CCI2_READ_DATA(1));
+    if (off == CCI2_Q_CUR_WORD_CNT(m, 0) || off == CCI2_Q_CUR_WORD_CNT(m, 1)) return sensor.n;
+    if (off == CCI2_READ_BUF_LEVEL(m)) return 1;
+    assert(off == CCI2_READ_DATA(m));
     return sensor.data;
 }
 
 static void cci_write(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
     (void)ctx;
     assert(region == 0);
-    if (off == CCI2_Q_LOAD_DATA(1, 0) || off == CCI2_Q_LOAD_DATA(1, 1)) {
+    const unsigned m = sensor.rear ? 0 : 1;
+    if (off == CCI2_Q_LOAD_DATA(m, 0) || off == CCI2_Q_LOAD_DATA(m, 1)) {
         assert(sensor.n < 5);
         sensor.fifo[sensor.n++] = val;
     }
     if (off == CCI2_IRQ_CLEAR_0) sensor.irq &= ~val;
     if (off != CCI2_QUEUE_START) return;
-    assert(sensor.fifo[0] == ((0x31U << 4) | CCI2_OP_SET_PARAM));
+    assert(sensor.fifo[0] == (((sensor.rear ? 0x56U : 0x31U) << 4) | CCI2_OP_SET_PARAM));
     uint32_t cmd = sensor.fifo[1], len = (cmd >> 4) & 15U;
-    if (val == 8) {
+    if (val == (2U << (2 * m))) {
         assert(sensor.n == 2 && (cmd & 15U) == CCI2_OP_READ && (len == 1 || len == 2));
-        assert(sensor.writes == 444);
+        assert(sensor.stream_test || sensor.writes == (sensor.rear ? 327U : 444U));
         sensor.data = ((uint32_t)sensor.bytes[sensor.reg] << 8) |
                       ((uint32_t)sensor.bytes[sensor.reg + 1U] << 16);
         if (sensor.bad_width && sensor.reg == 0x034c) sensor.data ^= 1U << 16;
-        sensor.irq = CCI2_IRQ_M1_RD_DONE;
+        sensor.irq = m ? CCI2_IRQ_M1_RD_DONE : CCI2_IRQ_M0_RD_DONE;
     } else {
-        assert(val == 4 && (cmd & 15U) == CCI2_OP_WRITE && len >= 2 && len <= 4);
+        assert(val == (1U << (2 * m)) && (cmd & 15U) == CCI2_OP_WRITE && len >= 2 && len <= 4);
         assert(sensor.n == 3 + (len >> 2));
         assert(sensor.fifo[sensor.n - 1] == (CCI2_OP_REPORT | CCI2_REPORT_IRQ_EN));
         sensor.reg = (uint16_t)((cmd & 0xff00U) | ((cmd >> 16) & 255U));
-        sensor.irq = CCI2_IRQ_M1_Q0_REPORT;
+        sensor.irq = m ? CCI2_IRQ_M1_Q0_REPORT : CCI2_IRQ_M0_Q0_REPORT;
         if (len > 2) {
             ++sensor.writes;
-            assert(sensor.reg != 0x0100 || (len == 3 && (cmd >> 24) == 0));
-            if (sensor.writes == 1) assert(sensor.reg == 0x0100);
-            if (sensor.writes == 19) assert(sensor.reg == 0x039a && (cmd >> 24) == 0x43);
-            if (sensor.writes == 284) assert(sensor.reg == 0x0344 && (cmd >> 24) == 0);
-            if (sensor.writes == sensor.fail_at) sensor.irq = CCI2_IRQ_M1_Q0_NACK_ERR;
+            if (sensor.rear) {
+                assert(len == 4);
+                if (sensor.reg == 0x0100 && !sensor.stream_test) assert(!(cmd >> 24) && !sensor.fifo[2]);
+                if (sensor.writes == 7) assert(sensor.delay == 15000);
+                if (sensor.writes == 49) assert(sensor.delay == 20000);
+            } else {
+                assert(sensor.reg != 0x0100 || (len == 3 && (cmd >> 24) == 0));
+                if (sensor.writes == 1) assert(sensor.reg == 0x0100);
+                if (sensor.writes == 19) assert(sensor.reg == 0x039a && (cmd >> 24) == 0x43);
+                if (sensor.writes == 284) assert(sensor.reg == 0x0344 && (cmd >> 24) == 0);
+            }
+            if (sensor.writes == sensor.fail_at)
+                sensor.irq = m ? CCI2_IRQ_M1_Q0_NACK_ERR : CCI2_IRQ_M0_Q0_NACK_ERR;
             else {
                 sensor.bytes[sensor.reg] = (uint8_t)(cmd >> 24);
                 if (len == 4) sensor.bytes[sensor.reg + 1U] = (uint8_t)sensor.fifo[2];
@@ -806,9 +817,54 @@ static void cci_write(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
     sensor.n = 0;
 }
 
+static void cci_delay(void *ctx, uint32_t us) {
+    (void)ctx;
+    if (us == 100) return; /* CCI NACK recovery */
+    if (sensor.stream_test) {
+        assert(us == 5000);
+        ++sensor.polls;
+        return;
+    }
+    assert((sensor.writes == 6 && sensor.reg == 0x6010 && us == 15000) ||
+           (sensor.writes == 48 && sensor.reg == 0xb134 && us == 5000));
+    sensor.delay += us;
+}
+
+static void check_s5kjns(void) {
+    assert(baldur_s5kjns_id(0xee38) == 0x38ee && baldur_s5kjns_id(0x38ee) == 0x38ee);
+    assert(baldur_s5kjns_id(0x38ef) != 0x38ee && baldur_s5kjns_id(0) == 0);
+    QcomCamOps io = {.rd32 = cci_read, .wr32 = cci_write, .udelay = cci_delay};
+    struct BaldurSensorMode st;
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.rear = 1;
+    assert(baldur_s5kjns_prepare(&io, 0, &st));
+    assert(st.completed == 327 && !st.stream && st.width == 4080 && st.height == 3072);
+    assert(st.vts == 3184 && st.lanes == 4 && sensor.bytes[0x601] == 2);
+    sensor.stream_test = 1;
+    assert(!baldur_s5kjns_bars(&io));
+    assert(!baldur_s5kjns_stream(&io, true));
+    assert(sensor.bytes[0x100] == 1 && !sensor.bytes[0x101]);
+    sensor.bytes[0x005] = 0xff;
+    assert(!baldur_s5kjns_stream(&io, false));
+    assert(sensor.polls == 1 && !sensor.bytes[0x100]);
+    sensor.bytes[0x005] = sensor.bytes[0x601] = 0;
+    assert(baldur_s5kjns_bars(&io) != 0);
+    assert(baldur_s5kjns_stream(&io, false) == CCI2_ERR_TIMEOUT);
+    assert(sensor.polls == 21);
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.rear = 1;
+    sensor.fail_at = 48;
+    assert(!baldur_s5kjns_prepare(&io, 0, &st));
+    assert(sensor.writes == 48 && st.completed == 47 && st.reg == 0xb134);
+    assert(st.bus_rc == CCI2_IRQ_M0_Q0_NACK_ERR && sensor.delay == 15000);
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.rear = sensor.bad_width = 1;
+    assert(!baldur_s5kjns_prepare(&io, 0, &st));
+    assert(!st.bus_rc && st.reg == 0x034c && st.expected == 4080 && st.observed == 4081);
+}
+
 static void check_raw_mapping(void) {
-    static uint64_t pt[BALDUR_RAW_TABLE_BYTES / 8];
-    assert(BALDUR_RAW_BYTES == 0x986700 && BALDUR_RAW_ALLOC == 0x988000);
+    static uint64_t pt[0x14000 / 8];
     uint8_t stamp[5] = {0xa5,0xa5,0xa5,0xa5,0xa5};
     assert(!baldur_raw_row_fresh(stamp));
     stamp[4] = 0;
@@ -826,25 +882,37 @@ static void check_raw_mapping(void) {
     assert(baldur_gc08_primary(baldur_gc08_pattern(10),0x66666666U,0x8c3925));
     assert(baldur_gc08_primary(baldur_gc08_pattern(11),0x11111111U,0x29f06e));
     assert(!baldur_gc08_primary(5,0x11111111U,0x525af0));
-    assert(((2447U * BALDUR_RAW_STRIDE) & ~255U) + 512U <= BALDUR_RAW_BYTES);
-    assert(!baldur_raw_pt_init(pt, 4095));
-    assert(baldur_raw_pt_init(pt, 0x100000000ULL));
-    assert(pt[0] == 0x100001003ULL && pt[1] == 0);
-    assert(!pt[512 + 383] && !pt[512 + 394]);
-    for (unsigned i = 0; i < 10; ++i)
-        assert(pt[512 + 384 + i] == 0x100002003ULL + 4096 * i);
-    for (unsigned slot = 0; slot < 2; ++slot) {
-        unsigned base = 1024 + slot * 2560;
-        for (unsigned i = 0; i < 2440; ++i) {
-            uint64_t pa = 0x200000000ULL + slot * 0x2000000 + i * 8192;
-            assert(baldur_raw_pt_map(pt, slot, i * 4096, pa));
-            assert(pt[base + i] == (pa | (3ULL << 53) | 0xf47));
+    for (unsigned rear = 0; rear < 2; ++rear) {
+        const struct BaldurRawLayout l = baldur_raw_layout(rear);
+        assert(l.stride == (rear ? 5104U : 4080U));
+        assert(l.bytes == (rear ? 0xef4000U : 0x986700U));
+        assert(l.alloc == (rear ? 0xef8000U : 0x988000U));
+        assert(l.table_bytes == (rear ? 0x14000U : 0xc000U));
+        assert(l.blocks == (rear ? 8U : 5U));
+        assert(l.stride % 16 == 0 && l.bytes % 256 == 0 && l.bytes < l.alloc);
+        assert(l.stride - l.width / 4 * 5 == (rear ? 4U : 0U));
+        assert(baldur_raw_iova(&l, 1) == (rear ? 0x31000000U : 0x30a00000U));
+        assert((((l.height-1) * l.stride) & ~255U) + 512U <= l.bytes);
+        memset(pt, 0, sizeof(pt));
+        assert(!baldur_raw_pt_init(pt, 4095, &l));
+        assert(baldur_raw_pt_init(pt, 0x100000000ULL, &l));
+        assert(pt[0] == 0x100001003ULL && pt[1] == 0);
+        assert(!pt[512 + 383] && !pt[512 + 384 + l.blocks * 2]);
+        for (unsigned i = 0; i < l.blocks * 2; ++i)
+            assert(pt[512 + 384 + i] == 0x100002003ULL + 4096 * i);
+        for (unsigned slot = 0; slot < 2; ++slot) {
+            unsigned base = 1024 + slot * l.blocks * 512;
+            for (unsigned i = 0; i < l.alloc / 4096U; ++i) {
+                uint64_t pa = 0x200000000ULL + slot * 0x2000000 + i * 8192;
+                assert(baldur_raw_pt_map(pt, slot, i * 4096, pa, &l));
+                assert(pt[base + i] == (pa | (3ULL << 53) | 0xf47));
+            }
+            for (unsigned i = l.alloc / 4096U; i < l.blocks * 512U; ++i) assert(pt[base + i] == 0);
+            assert(!baldur_raw_pt_map(pt, slot, 0, 4096, &l));
+            assert(!baldur_raw_pt_map(pt, slot, l.alloc, 4096, &l));
         }
-        for (unsigned i = 2440; i < 2560; ++i) assert(pt[base + i] == 0);
-        assert(!baldur_raw_pt_map(pt, slot, 0, 4096));
-        assert(!baldur_raw_pt_map(pt, slot, BALDUR_RAW_ALLOC, 4096));
+        assert(!baldur_raw_pt_map(pt, 2, 0, 4096, &l));
     }
-    assert(!baldur_raw_pt_map(pt, 2, 0, 4096));
 }
 
 static void check_gc08a8(void) {
@@ -857,7 +925,7 @@ static void check_gc08a8(void) {
             assert(((words[1 + (i >> 2)] >> (8 * (i & 3))) & 255U) == i);
     }
     QcomCamOps io = {.rd32 = cci_read, .wr32 = cci_write};
-    struct BaldurGcMode st;
+    struct BaldurSensorMode st;
     assert(baldur_gc08a8_prepare(&io, 0, &st));
     assert(st.completed == 444 && !st.stream && st.width == 3264 && st.height == 2448);
     assert(st.vts == 2548 && st.lanes == 4);
@@ -877,6 +945,7 @@ struct mock_cam_hw {
     uint32_t drv_xo, drv_ahb, gdsc_cbcr, sleep_cbcr;
     uint32_t slow_cmd, slow_cfg, core_ahb, top_ahb;
     uint32_t titan_gdscr, titan_cfg;
+    uint32_t cci0_cmd, cci0_cfg, cci0_cbcr;
     uint32_t cci2_cmd, cci2_cfg, cci2_cbcr;
     uint32_t fail_off;
 };
@@ -902,6 +971,9 @@ static uint32_t *camcc_slot(struct mock_cam_hw *h, uint32_t off) {
     case BALDUR_CAMCC_CAM_TOP_AHB_CBCR:   return &h->top_ahb;
     case BALDUR_CAMCC_TITAN_TOP_GDSCR:    return &h->titan_gdscr;
     case BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR:return &h->titan_cfg;
+    case BALDUR_CAMCC_CCI_0_CMD_RCGR:     return &h->cci0_cmd;
+    case BALDUR_CAMCC_CCI_0_CFG_RCGR:     return &h->cci0_cfg;
+    case BALDUR_CAMCC_CCI_0_CBCR:         return &h->cci0_cbcr;
     case BALDUR_CAMCC_CCI_2_CMD_RCGR:     return &h->cci2_cmd;
     case BALDUR_CAMCC_CCI_2_CFG_RCGR:     return &h->cci2_cfg;
     case BALDUR_CAMCC_CCI_2_CBCR:         return &h->cci2_cbcr;
@@ -934,8 +1006,8 @@ static void m_cam_wr(void *ctx, uint32_t off, uint32_t val) {
         if (off == 4 && !val) h->pll[0] &= ~(1U << 31);
         return;
     }
-    const uint32_t roots[] = {0x200dc,0x212cc,0x21064,0x21144,0x21170,0x20044};
-    for (unsigned i = 0; i < 6; ++i) {
+    const uint32_t roots[] = {0x200dc,0x212cc,0x21064,0x21144,0x21170,0x20044,0x20064};
+    for (unsigned i = 0; i < 7; ++i) {
         if (off == roots[i]) { *p = off == h->fail_off ? val : (val & ~1U); return; }
         if (off == roots[i] + 4) { *p = val; return; }
     }
@@ -946,11 +1018,11 @@ static void m_cam_wr(void *ctx, uint32_t off, uint32_t val) {
         else h->titan_cfg &= ~BALDUR_CAM_GDSCR_PWR_ON;
         return;
     }
-    if (off == BALDUR_CAMCC_SLOW_AHB_CMD_RCGR || off == BALDUR_CAMCC_CCI_2_CMD_RCGR) {
+    if (off == BALDUR_CAMCC_SLOW_AHB_CMD_RCGR || off == BALDUR_CAMCC_CCI_0_CMD_RCGR || off == BALDUR_CAMCC_CCI_2_CMD_RCGR) {
         *p = (off == h->fail_off) ? val : (val & ~BALDUR_CAM_RCGR_UPDATE);
         return;
     }
-    if (off == BALDUR_CAMCC_SLOW_AHB_CFG_RCGR || off == BALDUR_CAMCC_CCI_2_CFG_RCGR) {
+    if (off == BALDUR_CAMCC_SLOW_AHB_CFG_RCGR || off == BALDUR_CAMCC_CCI_0_CFG_RCGR || off == BALDUR_CAMCC_CCI_2_CFG_RCGR) {
         *p = val;
         return;
     }
@@ -967,7 +1039,7 @@ static void m_cam_wr(void *ctx, uint32_t off, uint32_t val) {
 static void init_cold_hw(struct mock_cam_hw *h) {
     memset(h, 0, sizeof(*h));
     h->gcc_ahb = h->gcc_xo = h->drv_xo = h->drv_ahb = h->gdsc_cbcr =
-        h->sleep_cbcr = h->core_ahb = h->top_ahb = h->cci2_cbcr = BALDUR_CAM_CBCR_CLK_OFF;
+        h->sleep_cbcr = h->core_ahb = h->top_ahb = h->cci0_cbcr = h->cci2_cbcr = BALDUR_CAM_CBCR_CLK_OFF;
     h->titan_gdscr = BALDUR_CAM_GDSCR_SW_COLLAPSE;
     h->gcc_hf = BALDUR_CAM_CBCR_CLK_OFF;
     h->pll[0] = 0x100;
@@ -977,6 +1049,7 @@ static void init_cold_hw(struct mock_cam_hw *h) {
 
 int main(void) {
     check_gc08a8();
+    check_s5kjns();
     check_raw_mapping();
     struct mock_cam_hw hw;
     struct baldur_cam_clk_ops ops = { &hw, m_gcc_rd, m_gcc_wr, m_cam_rd, m_cam_wr, NULL };
@@ -984,7 +1057,8 @@ int main(void) {
 
     /* 1. Happy path enable + reverse disable restores all branches & GDSC */
     init_cold_hw(&hw);
-    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_OK);
+    assert(baldur_cam_clk_cci_enable(&ops, &st, false) == BALDUR_CAM_CLK_OK);
+    assert(hw.cci0_cbcr == BALDUR_CAM_CBCR_CLK_OFF);
     assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_CLK_OFF) == 0U);
     assert((hw.titan_cfg & BALDUR_CAM_GDSCR_PWR_ON) != 0U);
     assert(st.owned_mask == 0x3FFU);
@@ -1006,7 +1080,7 @@ int main(void) {
     assert(baldur_cam_rx_enable(&ops, &st, &rx) == BALDUR_CAM_CLK_ERR_RX_GATE);
     assert(st.owned_mask == 0x3ffU && hw.pll[6] == 9 && !(*camcc_slot(&hw, 0x20060) & 1U));
     hw.fail_off = 0;
-    baldur_cam_clk_cci2_disable(&ops, &st);
+    baldur_cam_clk_cci_disable(&ops, &st);
     assert(st.owned_mask == 0U);
     assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_ENABLE) == 0U);
     assert((hw.titan_gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE) != 0U);
@@ -1016,7 +1090,7 @@ int main(void) {
     /* 2. Fault injection at TITAN_TOP_GDSCR rolls back every prior clock cleanly */
     init_cold_hw(&hw);
     hw.fail_off = BALDUR_CAMCC_TITAN_TOP_GDSCR;
-    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_ERR_TITAN_GDSC);
+    assert(baldur_cam_clk_cci_enable(&ops, &st, false) == BALDUR_CAM_CLK_ERR_TITAN_GDSC);
     assert(st.owned_mask == 0U);
     assert((hw.top_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
     assert((hw.gcc_xo & BALDUR_CAM_CBCR_ENABLE) == 0U);
@@ -1025,11 +1099,38 @@ int main(void) {
     /* 3. Fault injection at CCI2_CBCR rolls back TITAN_TOP_GDSC + all clocks */
     init_cold_hw(&hw);
     hw.fail_off = BALDUR_CAMCC_CCI_2_CBCR;
-    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_ERR_CCI2_CBCR);
+    assert(baldur_cam_clk_cci_enable(&ops, &st, false) == BALDUR_CAM_CLK_ERR_CCI_CBCR);
     assert(st.owned_mask == 0U);
     assert((hw.titan_gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE) != 0U);
     assert((hw.gcc_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
 
+    /* CCI0 must restore its root even if the gate times out. Leave CCI2 alone. */
+    for (unsigned fail = 0; fail < 2; ++fail) {
+        init_cold_hw(&hw);
+        hw.cci0_cfg = 0x303;
+        hw.cci2_cfg = 0x105;
+        hw.fail_off = fail ? 0x21268 : 0;
+        int rc = baldur_cam_clk_cci_enable(&ops, &st, true);
+        if (!fail) {
+            assert(rc == 0 && st.rear && !hw.cci0_cfg && hw.cci0_cbcr == 1U);
+            assert(hw.cci2_cfg == 0x105 && hw.cci2_cbcr == BALDUR_CAM_CBCR_CLK_OFF);
+            assert(!baldur_cam_rx_enable(&ops, &st, &rx));
+            assert(*camcc_slot(&hw, 0x20068) == 0x301 && *camcc_slot(&hw, 0x2007c) == 1);
+            assert(*camcc_slot(&hw, 0x20080) == 1 && !*camcc_slot(&hw, 0x20048));
+            assert(!*camcc_slot(&hw, 0x2005c) && !*camcc_slot(&hw, 0x20060));
+            baldur_cam_rx_disable(&ops, &st, &rx);
+            assert(!*camcc_slot(&hw, 0x20068) && !(*camcc_slot(&hw, 0x20080) & 1));
+            hw.fail_off = 0x2007c;
+            assert(baldur_cam_rx_enable(&ops, &st, &rx) == BALDUR_CAM_CLK_ERR_RX_GATE);
+            assert(st.owned_mask == 0x3ff && !(*camcc_slot(&hw, 0x20080) & 1));
+            baldur_cam_clk_cci_disable(&ops, &st);
+        } else {
+            assert(rc == BALDUR_CAM_CLK_ERR_CCI_CBCR && st.last_reg == 0x21268);
+        }
+        assert(!st.owned_mask && hw.cci0_cfg == 0x303 && hw.cci2_cfg == 0x105);
+        assert(!(hw.cci0_cbcr & 1U) && hw.cci2_cbcr == BALDUR_CAM_CBCR_CLK_OFF);
+        assert(hw.titan_gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE);
+    }
     puts("  [3/4] Camera Phase-1 Kaanapali GCC+CAMCC clock & rollback tests PASS");
     return 0;
 }

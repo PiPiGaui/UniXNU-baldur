@@ -3,7 +3,7 @@
 #define BALDUR_CAM_FRAME_H
 #include <stdint.h>
 
-/* GC08A8 internal colour bars only. The writer runs one complete burst.
+/* GC08A8 or S5KJNS internal colour bars only. The writer runs one complete burst.
  * A concurrent reader asks for successive 1-based frame numbers using
  * the same nonzero session. No virtual or physical pointers cross the ABI. */
 #define BALDUR_CAM_FRAME_CTL "hw.baldur_cam_yuy2"
@@ -19,6 +19,13 @@ struct BaldurCamRequest {
 struct BaldurCamStart {
 	struct BaldurCamRequest id;
 	uint32_t count;
+};
+/* A 16-byte writer request explicitly selects the rear sensor.
+ * Older kernels reject the length instead of returning front-camera bars. */
+#define BALDUR_CAM_FRAME_S5KJNS 0x38eeU
+struct BaldurCamSensorStart {
+	struct BaldurCamStart start;
+	uint32_t chipID;
 };
 struct BaldurCamFrame {
 	struct BaldurCamRequest id;
