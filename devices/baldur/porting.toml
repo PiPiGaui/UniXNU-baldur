@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 新增 hw.baldur_sleep_proxy 和 hw.baldur_sleep_poll_ms，范围 50 至 2000 毫秒。复测恢复 500 毫秒、12 秒定时、0x0200c354。",
   "R177a (records/2026-12-28-r177a.md) 新增只读 hw.baldur_sleep_subsystems 和 hw.baldur_sleep_votes。测试后恢复 0x0200c354、12 秒和自动管理。",
   "R177 (records/2026-12-28-r177.md) 新增只读 hw.baldur_sleep_residency。开机使用 0x0200c354 和 12 秒定时，测试后已还原。",
   "R176z (records/2026-12-28-r176z.md) GMU 初始化策略 1 与固件 0x50030021 启用共享寄存器页，开机仍用 200 MHz。",
@@ -142,6 +143,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 六次 AOP 启动查询分别围绕 ADSP、CDSP 的代理请求与交接，时间段不重叠。",
   "R177a (records/2026-12-28-r177a.md) 按原厂 qcom_stats 协议读取 SMEM 全局及私有记录，AOP DDR 与 CX 应答共用 0x1f0 位置，79 次查询均成功。",
   "R177 (records/2026-12-28-r177.md) CPUCP 协议 0x80 GET 0x11 返回 62 项遥测表，校验 SS3 名称。读取 RPMh v4 的 aosd、cxsd 和 ddr 记录。",
   "R176z (records/2026-12-28-r176z.md) Gen8 GENERAL_11、DTCM+4 及共享页第 18 项一致，HFI 两表确认与 TCS1 档位均匹配。",
@@ -196,6 +198,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) PSCI、CPUCP 和 APSS 三路次数一致，七轮均恢复 8 核。Linux 30 次、FreeRTOS 20 次和 EL0 7 次通过。",
   "R177a (records/2026-12-28-r177a.md) APSS 全局 631 记录增加 456366084 ticks。每轮恢复 8 核。Linux 30、FreeRTOS 20、EL0 7 次均回收。",
   "R177 (records/2026-12-28-r177.md) v6 计数器 60/61 为 ss3ent_0 与 ss3tnr_0。五轮均恢复 8 核。Linux 30 次、FreeRTOS 20 次与 EL0 7 次全部回收。",
   "R176z (records/2026-12-28-r176z.md) Linux 46 次全部回收，单核 16 次、双核 30 次。FreeRTOS 20 次和 EL0 任务 7 次均通过。",
@@ -283,6 +286,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 87 次运行期采样 DDR[2] 均为 0x21000400。48 次 GPU 与 MEMLAT 交叉试验通过。",
   "R177a (records/2026-12-28-r177a.md) 48 次交叉试验中高下限对应 DDR[1]=0x20003ee3 共 24 次。DDR[2] 在 79 次采样中均为 0x21000400，来源待核对。",
   "R177 (records/2026-12-28-r177.md) MEMLAT 与遥测复用通道锁和序号，五轮 11 个监控器均有效。Linux 内存池复用 29 次。",
   "R176z (records/2026-12-28-r176z.md) 在 GMU 的 0x6000c000 映射独立 4 KiB 页，长度 1024 个字。Linux 内存池复用 45 次。",
@@ -397,6 +401,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 七轮唤醒内屏 165 Hz 档实测 163.778 Hz，clean=2、post=8/8、ur=0/0。",
   "R177a (records/2026-12-28-r177a.md) 三轮唤醒 165 Hz 档实测均为 163.666 Hz，ur=0/0。未测光学闪屏。",
   "R177 (records/2026-12-28-r177.md) 五轮唤醒内屏 165 Hz 档均为 163.666 Hz，模式 3、clean=2、post=8/8、bad=0、ur=0/0。",
   "R176z (records/2026-12-28-r176z.md) 内屏 165 Hz 档实测 163.971 Hz，模式 3 记录 9/9，clean=2、post=8/8、bad=0、ur=0/0。",
@@ -521,6 +526,7 @@ procedure = [
   "Compare the event service displayUUID with the built-in IOMFBUUID. Check BaldurDirectFrames, BaldurDirectFailures and BaldurDirectMaxContacts alongside one-finger scrolling, title bar dragging, pinch, rotation, switching spaces and releasing fingers in different orders.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) PON 和霍尔采样周期可调。七轮均由定时器唤醒。较长间隔可能漏掉短按，尚未实测按键。",
   "R168b / R169 adds manual-summon BaldurTouchKeyboard.app (floating 96x40 pill, full macOS layout, resizable, zero auto-popup) and fixes senseReq latch re-entry + pen proximity-exit coordinate preservation in BaldurTouch.cpp / BaldurHidInput.cpp. See records/2026-12-27-r168b.md and records/2026-12-27-r169.md.",
   "R167 adds TouchBurst post-lift peak telemetry (last_hz / peak_hz / last_edge_hz / last_move_hz / last_avg_dt_us / last_max_dt_us) to hw.baldur_touch_status in BaldurTouch.cpp while retaining 330 Hz TLMM GPIO 158 rising-edge RAW latch default. See records/2026-12-26-r167.md.",
   "R166 cures 41.67 Hz single-finger drag stutter on the 165 Hz panel by implementing SM8850P TLMM GPIO 158 rising-edge RAW hardware latch (INTR_ENABLE=0, preserving [31:5], orig_cfg=0x00000742->int_cfg=0x00000756), ACK-before-SPI 19.2 MHz GENI SE-DMA reads, 250 us active deadline wakeup at BASEPRI_KERNEL+2, exact multi-contact deduplication, timed lift debounce, BatchInterval=0 / ReportInterval=4000, sleep restore / wake re-arm, and hw.baldur_touch_status + hw.baldur_touch_sense (default 2, rollback touch-sense=0/3 or touch-raw-poll=1) across BaldurNt36536.{h,c}, BaldurTouch.{h,cpp}, and BaldurHidInput.cpp. Live TB323FU user dragging proved 91.2% of real NT36536 pulses had already returned low before level polling (edge_cnt=3493, edge_low=3185), delivered hid=3192 / unique=3178 (99.6%) at spi_us=91-100 / hid_us=29 with 0 errors (spi_err=0, hid_err=0, wdt=0, latch_fb=0), verified sleep restore / wake re-arm and runtime 2->3->0->2 mode switching, and was confirmed smooth by the user. See records/2026-12-26-r166.md.",
@@ -568,6 +574,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 112 次 VRB 及 TCS1 核对与 10 轮 Metal 共享回读通过，仍保留 GPU_SET。",
   "R177a (records/2026-12-28-r177a.md) 息屏 BW0 和 BW1 各 24 次分别对应 DDR[9]=0 和 0x2000064c。112 次 VRB 和 TCS1 检查与 10 轮 Metal 共享回读通过。",
   "R177 (records/2026-12-28-r177.md) 64 次 VRB、TCS1 读取正常，10 轮 Metal 共享回读零差异。保留 GPU_SET。",
   "R176z (records/2026-12-28-r176z.md) 两档和 SS3 前后 140 次读取均确认固件回写。27 轮 Metal 共享读写均通过。完整 GX 断电待验证。",
@@ -813,6 +820,7 @@ procedure = [
   "Test stereo playback and microphone capture separately.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) ADSP 请求前后 DDR[2] 从 0x2119e3b3 变为 0x21000400，交接后保持该值。未改音频路径。",
   "R175s (records/2026-12-27-r175s.md) ShengAudio was active at 48 kHz with one input and two outputs before and after four timed sleeps. A one-second silent PCM playback returned success on both sides. Physical output and microphone capture were not measured.",
   "R173 migrates ADSP PAS IPCC signaling and IRQ delivery in wuji_adsp_pas.cpp / BaldurAudioGlue.cpp onto the shared BaldurIpcc SPI 246 hub so ADSP AudioReach and CDSP Hexagon HTP v81 NPU coexist cleanly on the single hardware IPCC interrupt line (live-verified on TB323FU R173k: hub=148/0/0). See records/2026-12-27-r173.md.",
   "R164 applies R10 hardening across BaldurMicHw.cpp, wuji_audio.cpp (linkEpoch / stream lifecycle), and wuji_aw88480_proto.c (ACF validation bounds), live-verified on TB323FU. See records/2026-12-26-r164.md.",
@@ -858,6 +866,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) SS3 六轮 84 次，WFI 对照零次。500、1000、2000 毫秒检查周期下 APSS 休眠占比 98.9472%、99.4316%、99.6762%。RPMh 三域无增长。未测离电功耗。",
   "R177a (records/2026-12-28-r177a.md) 接电 SS3、WFI、SS3 三轮各 12 秒，APSS 与 CPUCP 的计数增量都为 24、0、24。RPMh 三域均无增长，未测离电功耗。",
   "R177 (records/2026-12-28-r177.md) 接电 SS3 三轮 5007、12007、60007 毫秒，CPUCP 实际进入 10、24、120 次。WFI 两轮均为零，RPMh 三项均无新增。未测离电功耗。",
   "R176z (records/2026-12-28-r176z.md) 接电 SS3 12007 毫秒，24 次正常返回。保留 GPU_SET 测 PERF。未量到实际低功耗驻留。",
@@ -1037,6 +1046,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 七轮休眠后前后摄内部彩条各 64 帧，30.249 与 30.063 帧/秒。",
   "R177a (records/2026-12-28-r177a.md) 三轮后前后摄内部彩条各 64 帧，前摄 30.248、后摄 30.068 帧/秒。",
   "R177 (records/2026-12-28-r177.md) 60 秒 SS3 后前后摄内部彩条各 64 帧，前摄 30.264、后摄 30.064 帧/秒。",
   "R176z (records/2026-12-28-r176z.md) SS3 后前摄和后摄内部彩条各 64 帧，分别为 30.257 和 30.060 帧/秒。另一次前摄 64 帧为 30.271 帧/秒。",
@@ -1106,6 +1116,7 @@ procedure = [
   "For AV1, follow records/2026-12-27-r176l.md. Compare all visible rows of both planes with the independent reference. Check PTS, hardware status, errors, drops, decoder session changes and release.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 混合负载下 4K AV1 P010 离屏 360/360 帧，29.844 帧/秒。",
   "R177a (records/2026-12-28-r177a.md) 混合负载下 4K AV1 P010 离屏 360/360 帧，29.817 帧/秒。",
   "R177 (records/2026-12-28-r177.md) 亮屏并发 Linux、Metal 和 4K AV1 P010 离屏播放，360/360 帧，29.839 帧/秒。",
   "R176z (records/2026-12-28-r176z.md) 两档混合负载各通过 360/360 帧 4K AV1 P010 离屏播放，分别 29.847 与 29.833 帧/秒。",
@@ -1159,6 +1170,7 @@ procedure = [
   "On TB323FU, check sysctl hw.baldur_cdsp_status and hw.baldur_ane_status, run cdsp-smoke and htp-smoke against Hexagon HTP v81, start baldur-aned, and verify baldur-ane-e2e and baldur-hvx-bench (ran_on_htp=1, max_abs_err=0.000000).",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) CDSP 启动前、请求后及交接后 DDR[2] 均为 0x21000400。六次 ANE、5 秒空闲释放和独立 HTP 通过，关闭计数 13/0。",
   "R177a (records/2026-12-28-r177a.md) 休眠前后共 6 轮 ANE 计算、5 秒空闲释放与独立八线程 HTP 通过。映射均从 3 归零，关闭计数从 1/0 到 13/0。",
   "R176f (records/2026-12-27-r176f.md) 校正旧待办，沿用 R175r 的八线程和 5 秒空闲释放。短提示独立 llama.cpp 仍慢于 CPU，本轮未重测速度。",
   "R175r (records/2026-12-27-r175r.md) The 28-layer CoreML model used 196 mapped LUT4 projections and matched the nine-token reference. Eight decode steps ran at 2.01 tok/s and sixteen at 1.92. Default MLModel won 24/24 MLP and 6/6 LM-head pairs. Separate short GGUF decode still trails CPU.",
@@ -1215,6 +1227,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) W01 首次拦截格式化循环的后索引读，拆分后重编。主机 12 组及 CDSP、W01 九对象、W04、VM16K、三属性 AVB2 2368 字节及双备份双回读均通过。",
   "R177a (records/2026-12-28-r177a.md) PON 套件增加分区、短记录与 DDR 表边界检查。主机 12 组及 CDSP、W01 九对象及 A840 497 读 263 写、W04、VM16K、AVB2 2368 字节与双备份双回读通过。",
   "R177 (records/2026-12-28-r177.md) 补查三个休眠与 CPUCP 对象，修正邮箱写回指令。主机 12 组及 CDSP、W01 九对象及 A840 497 读 263 写、W04、VM16K、AVB2 2368 字节与双备份双回读通过。",
   "R176z (records/2026-12-28-r176z.md) 12 组与独立 CDSP、W01 六对象及 A840 497 读 263 写、W04、VM16K、三属性 AVB2 2368 字节、双备份与双回读通过。",
@@ -1312,6 +1325,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R177b (records/2026-12-28-r177b.md) 四个超范围值被拒绝。每次启动仅保留六个 DSP 阶段的首份记录，读取接口不会重发 AOP 请求。",
   "R177a (records/2026-12-28-r177a.md) 七项 SMEM 独立返回状态。六项可读，modem 返回 -7。区分未闭合区间和累计值。",
   "R177 (records/2026-12-28-r177.md) 按需查询，不在休眠中发送 SCMI。五轮 15 次采样均成功，CPU0 的 C4 计数偶有延迟，使用 2 秒复查。",
   "R176z (records/2026-12-28-r176z.md) vrb 六项区分发布、寄存器、固件指针、长度、回写及联合验证。一次带宽条件变化中止配对，恢复后四对完整。",

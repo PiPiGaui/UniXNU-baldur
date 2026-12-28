@@ -4,7 +4,7 @@
  * Native macOS System Sleep Phase 1 Coordinator (`platform-sleep=1`):
  *   - Registers IOPMrootDomain sleep/wake interest to quiesce/restore Display
  *     (LP DCS + DISP_CC clock gate), Adreno 840 GPU (IFPC OOB release), and CPUFreq.
- *   - Registers ArmCpu platform-sleep board callbacks + lock-free 500 ms wake poll
+ *   - Registers ArmCpu platform-sleep board callbacks + lock-free wake poll (500 ms by default)
  *     on PMK8850 PON_HLOS (0x013 reg 0x10 bit 7) and TLMM GPIO 65 (Hall lid sensor),
  *     without enabling forbidden TLMM summary GIC INTID 240.
  *   - Exposes hw.baldur_sleep_stats, hw.baldur_sleep_wake_after, hw.baldur_sleep_psci.
@@ -70,6 +70,7 @@ static SleepWakePollHw gWakeHw = { nullptr, nullptr, -1, nullptr, nullptr, 0U, 0
 static IONotifier     *gSleepNotifier = nullptr;
 static thread_call_t   gSleepRetryCall = nullptr;
 static uint32_t        gSleepStarted = 0U;
+static int             gPollMs = 0;
 static volatile uint32_t gSystemSleeping = 0U;
 static volatile uint32_t gWillSleepCount = 0U;
 static volatile uint32_t gDidWakeCount = 0U;
@@ -241,7 +242,8 @@ void sleepInterestRetryWorker(thread_call_param_t, thread_call_param_t)
 	if (armcpu_sleep_is_enabled && armcpu_sleep_is_enabled() != 0) {
 		if (armcpu_sleep_register) (void)armcpu_sleep_register(&gBaldurSleepBoard);
 		if (armcpu_sleep_register_poll && (gWakeHw.ponChVa || gWakeHw.hallPinVa)) {
-			(void)armcpu_sleep_register_poll(&baldurSleepPollWake, 500U);
+			if (!armcpu_sleep_register_poll(&baldurSleepPollWake, 500U))
+				__atomic_store_n(&gPollMs, 500, __ATOMIC_RELEASE);
 		}
 	}
 	baldur_boot_log("BALDUR-SLEEP: ready=%u notifier=%u pon_apid=%d hall=%u\n",
@@ -470,56 +472,109 @@ sleep_subsystems_read SYSCTL_HANDLER_ARGS
 
 static uint32_t sleepVoteBusy;
 
+struct AopVotes {
+	uint32_t magic, count, off;
+	int ddrRc, cxRc;
+	uint32_t ddr[kBaldurDdrWords], cx[kBaldurCxWords];
+};
+
+/* The AOP uses one response buffer for both commands. Keep the transaction
+ * serialized through the last read, including the DSP cold-boot samples. */
+static int readAopVotes(AopVotes &v, bool includeCx)
+{
+	if (baldur_system_is_sleeping()) return EBUSY;
+	SleepStatsView ram;
+	if (!ram.open(0x0c3f0000ULL, 0x400)) return ENXIO;
+	v.magic = mmioRd32(ram.p, kBaldurDdrStats);
+	v.count = mmioRd32(ram.p, kBaldurDdrStats + 4);
+	v.off = baldur_vote_offset(v.magic, v.count);
+	if (!v.off) return 0;
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&sleepVoteBusy, &expected, 1U, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return EBUSY;
+	auto snapshot = [&](const char *msg, uint32_t *words, uint32_t n) -> int {
+		if (baldur_system_is_sleeping()) return -EBUSY;
+		const int rc = baldur_aoss_qmp_send_msg(msg, includeCx ? 250U : 50U);
+		if (rc) return rc;
+		if (mmioRd32(ram.p, kBaldurDdrStats) != v.magic ||
+		    mmioRd32(ram.p, kBaldurDdrStats + 4) != v.count) return -EAGAIN;
+		for (uint32_t i = 0; i < n; ++i) words[i] = mmioRd32(ram.p, v.off + 4 * i);
+		return 0;
+	};
+	v.ddrRc = snapshot("{class: ddr, res: drvs_ddr_votes}", v.ddr, kBaldurDdrWords);
+	if (!v.ddrRc && includeCx)
+		v.cxRc = snapshot("{class: misc_debug, res: cx_vote}", v.cx, kBaldurCxWords);
+	__atomic_store_n(&sleepVoteBusy, 0U, __ATOMIC_RELEASE);
+	return 0;
+}
+
+struct ProxySample {
+	uint32_t state;
+	uint64_t begin, end;
+	int rc;
+	uint32_t ddr2;
+};
+static ProxySample gProxySamples[kBaldurProxyCount];
+
+static int
+sleep_proxy_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	static const char *const labels[] = {"adsp_pre", "adsp_on", "adsp_end", "cdsp_pre", "cdsp_on", "cdsp_end"};
+	static_assert(sizeof(labels) / sizeof(labels[0]) == kBaldurProxyCount, "proxy stages");
+	char buf[448] = {};
+	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
+	size_t n = 0;
+	for (unsigned i = 0; i < kBaldurProxyCount; ++i) {
+		const ProxySample &s = gProxySamples[i];
+		const bool done = __atomic_load_n(&s.state, __ATOMIC_ACQUIRE) == 2U;
+		const int bytes = snprintf(buf + n, sizeof(buf) - n, "%s%s=%d/%08x/%llu/%llu",
+		    i ? " " : "", labels[i], done ? s.rc : -EINPROGRESS, done ? s.ddr2 : 0U,
+		    done ? s.begin : 0ULL, done ? s.end : 0ULL);
+		if (bytes < 0 || (size_t)bytes >= sizeof(buf) - n) return EOVERFLOW;
+		n += bytes;
+	}
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+
+/* Keep the word load separate from the formatter's induction variable.
+ * Clang would otherwise fold it to ldr wN, [xM], #4 (W01). */
+static __attribute__((noinline)) int
+formatVoteWord(char *dst, size_t space, const uint32_t *word)
+{
+	return snprintf(dst, space, "/%08x", *word);
+}
+
 static int
 sleep_votes_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
 	char buf[640] = {};
 	if (!req->oldptr) return SYSCTL_OUT(req, buf, sizeof(buf));
-	if (baldur_system_is_sleeping()) return EBUSY;
-	SleepStatsView ram;
-	if (!ram.open(0x0c3f0000ULL, 0x400)) return ENXIO;
-	const uint32_t magic = mmioRd32(ram.p, kBaldurDdrStats);
-	const uint32_t count = mmioRd32(ram.p, kBaldurDdrStats + 4);
-	const uint32_t off = baldur_vote_offset(magic, count);
-	int n = snprintf(buf, sizeof(buf), "magic=%08x n=%u off=%x", magic, count, off);
+	AopVotes v = {};
+	const int rc = readAopVotes(v, true);
+	if (rc) return rc;
+	int n = snprintf(buf, sizeof(buf), "magic=%08x n=%u off=%x", v.magic, v.count, v.off);
 	if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
-	if (!off) return SYSCTL_OUT(req, buf, (size_t)n + 1);
-
-	/* The existing QMP owner lock covers a transaction. Serialize the
-	 * two snapshots here as well. No writes to the vote RAM or TCS. */
-	uint32_t expected = 0;
-	if (!__atomic_compare_exchange_n(&sleepVoteBusy, &expected, 1U, false,
-	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return EBUSY;
-	struct VoteRequest {
-		const char *name, *msg;
-		uint32_t words;
-	};
-	static const VoteRequest requests[] = {
-		{"ddr", "{class: ddr, res: drvs_ddr_votes}", kBaldurDdrWords},
-		{"cx", "{class: misc_debug, res: cx_vote}", kBaldurCxWords},
-	};
-	int error = 0;
-	for (const VoteRequest &request : requests) {
-		int rc = baldur_system_is_sleeping() ? -EBUSY : baldur_aoss_qmp_send_msg(request.msg, 250U);
-		if (!rc && (mmioRd32(ram.p, kBaldurDdrStats) != magic ||
-		    mmioRd32(ram.p, kBaldurDdrStats + 4) != count)) rc = -EAGAIN;
-		const int len = snprintf(buf + n, sizeof(buf) - n, " %s=%d", request.name, rc);
-		if (len < 0 || (size_t)len >= sizeof(buf) - n) { error = EOVERFLOW; break; }
+	if (!v.off) return SYSCTL_OUT(req, buf, (size_t)n + 1);
+	struct Result { const char *name; int error; const uint32_t *data; uint32_t words; };
+	const Result rows[] = {{"ddr", v.ddrRc, v.ddr, kBaldurDdrWords}, {"cx", v.cxRc, v.cx, kBaldurCxWords}};
+	for (const Result &row : rows) {
+		const int len = snprintf(buf + n, sizeof(buf) - n, " %s=%d", row.name, row.error);
+		if (len < 0 || (size_t)len >= sizeof(buf) - n) return EOVERFLOW;
 		n += len;
-		if (rc) break;
-		for (uint32_t i = 0; i < request.words; ++i) {
-			const int bytes = snprintf(buf + n, sizeof(buf) - n, "/%08x", mmioRd32(ram.p, off + 4 * i));
-			if (bytes != 9 || (size_t)bytes >= sizeof(buf) - n) { error = EOVERFLOW; break; }
+		if (row.error) break;
+		for (uint32_t i = 0; i < row.words; ++i) {
+			const int bytes = formatVoteWord(buf + n, sizeof(buf) - n, row.data + i);
+			if (bytes != 9 || (size_t)bytes >= sizeof(buf) - n) return EOVERFLOW;
 			n += bytes;
 		}
-		if (error) break;
 	}
-	__atomic_store_n(&sleepVoteBusy, 0U, __ATOMIC_RELEASE);
-	if (error) return error;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
 
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_proxy, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sleep_proxy_read, "A", "First DSP boot samples: status, DDR slot 2 and start/end ticks");
 SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_subsystems, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sleep_subsystems_read, "A", "Per-subsystem SMEM sleep status, counts and ticks");
 SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -607,6 +662,32 @@ sleep_stats_read SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, buf, (size_t)n + 1U);
 }
 
+/* Same callback, new interval for the next sleep. ArmCpu uses the earlier
+ * of the input poll and the absolute wake deadline. Longer intervals are
+ * opt-in: the power key uses a level sample and needs to be held longer. */
+static int
+sleep_poll_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)arg1; (void)arg2;
+	int v = __atomic_load_n(&gPollMs, __ATOMIC_ACQUIRE);
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || !req->newptr) return err;
+	if (v < 50 || v > 2000) return EINVAL;
+	if (!armcpu_sleep_register_poll || !__atomic_load_n(&gPollMs, __ATOMIC_ACQUIRE)) return ENOTSUP;
+	static uint32_t busy;
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&busy, &expected, 1U, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return EBUSY;
+	err = baldur_system_is_sleeping() ? EBUSY : armcpu_sleep_register_poll(&baldurSleepPollWake, v);
+	if (!err) __atomic_store_n(&gPollMs, v, __ATOMIC_RELEASE);
+	__atomic_store_n(&busy, 0U, __ATOMIC_RELEASE);
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_poll_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sleep_poll_ctl, "I", "PON and Hall poll interval for next sleep in ms (50..2000, default 500)");
+
 static int
 sleep_wake_after_ctl SYSCTL_HANDLER_ARGS
 {
@@ -650,6 +731,25 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
     NULL, 0, sleep_psci_ctl, "IU", "PSCI CPU_SUSPEND power_state for boot core during platform-sleep=1 (0=WFI)");
 
 } /* namespace */
+
+/* Only called by the two boot workers, outside the DRV2 and QMP locks.
+ * A busy or unavailable AOP must never abort the DSP boot sequence. */
+extern "C" void
+baldur_sleep_proxy_record(enum BaldurProxyStage stage)
+{
+	if (static_cast<unsigned>(stage) >= kBaldurProxyCount) return;
+	ProxySample &s = gProxySamples[stage];
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&s.state, &expected, 1U, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+	s.begin = mach_absolute_time();
+	AopVotes v = {};
+	const int rc = __atomic_load_n(&baldur_aoss_qmp_owner, __ATOMIC_ACQUIRE) ? EBUSY : readAopVotes(v, false);
+	s.rc = rc ? -rc : (!v.off ? -ENODATA : v.ddrRc);
+	if (!s.rc) s.ddr2 = v.ddr[2];
+	s.end = mach_absolute_time();
+	__atomic_store_n(&s.state, 2U, __ATOMIC_RELEASE);
+}
 
 extern "C" bool
 baldur_system_is_sleeping(void)
