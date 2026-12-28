@@ -1747,29 +1747,41 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_rm_probe,
 static int
 vm_run_ctl SYSCTL_HANDLER_ARGS
 {
-	(void)oidp; (void)arg1; (void)arg2;
+	(void)oidp; (void)arg1;
+	const bool linuxBoot = arg2 == 1;
 	if (!req->newptr) {
 		if (req->oldptr) return EINVAL;
 		return SYSCTL_OUT(req, nullptr, sizeof(BaldurVmReply));
 	}
-	if (!req->oldptr || req->oldlen < sizeof(BaldurVmReply) ||
-	    req->newlen != sizeof(BaldurVmRequest)) return EINVAL;
+	if (!req->oldptr || req->oldlen < sizeof(BaldurVmReply)) return EINVAL;
+	const size_t bytes = req->newlen;
+	if (linuxBoot) {
+		if (bytes < sizeof(BaldurLinuxRequest) + 64 ||
+		    bytes > sizeof(BaldurLinuxRequest) + BALDUR_LINUX_IMAGE) return EINVAL;
+	} else if (bytes != sizeof(BaldurVmRequest)) return EINVAL;
 	IOLock *l = getAtomicLock(&gBaldurRmLock);
 	if (!l) return ENOMEM;
-	auto *request = static_cast<BaldurVmRequest *>(IOMallocZeroData(sizeof(BaldurVmRequest)));
+	auto *request = static_cast<uint8_t *>(IOMallocData(bytes));
 	if (!request) return ENOMEM;
 	auto *reply = static_cast<BaldurVmReply *>(IOMallocZeroData(sizeof(BaldurVmReply)));
-	int err = reply ? SYSCTL_IN(req, request, sizeof(*request)) : ENOMEM;
+	int err = reply ? SYSCTL_IN(req, request, bytes) : ENOMEM;
 	if (!err) {
 		IOLockLock(l);
-		err = baldur_vm_run(request, reply, gBaldurRmStatus, sizeof(gBaldurRmStatus));
+		if (linuxBoot)
+			err = baldur_linux_run(&request, bytes, reply, gBaldurRmStatus, sizeof(gBaldurRmStatus));
+		else
+			err = baldur_vm_run(reinterpret_cast<const BaldurVmRequest *>(request), reply,
+			                    gBaldurRmStatus, sizeof(gBaldurRmStatus));
 		IOLockUnlock(l);
 		if (!err) err = SYSCTL_OUT(req, reply, sizeof(*reply));
 	}
 	if (reply) IOFreeData(reply, sizeof(*reply));
-	IOFreeData(request, sizeof(*request));
+	if (request) IOFreeData(request, bytes);
 	return err;
 }
+SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_linux,
+    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 1, vm_run_ctl, "S,BaldurVmReply", "Boot an arm64 Linux Image and return its ramoops console");
 SYSCTL_PROC(_hw, OID_AUTO, baldur_vm_run,
     CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, vm_run_ctl, "S,BaldurVmReply", "Run an AArch64 workload in a Gunyah guest");

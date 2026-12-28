@@ -73,19 +73,56 @@ static int read_image(FILE *file, struct BaldurVmRequest *req)
 	return 1;
 }
 
+static int boot_linux(FILE *image, uint32_t flags)
+{
+	struct BaldurLinuxRequest *p = calloc(1, sizeof(*p) + BALDUR_LINUX_IMAGE);
+	if (!p) { fclose(image); perror("allocate request"); return 2; }
+	p->version = BALDUR_VM_ABI;
+	p->flags = flags;
+	uint8_t *data = (uint8_t *)(p + 1);
+	p->imageBytes = read_all(image, data, BALDUR_LINUX_IMAGE);
+	fclose(image);
+	if (p->imageBytes < 64 || memcmp(data + 56, "ARM\x64", 4)) {
+		fprintf(stderr, "Expected an uncompressed arm64 Linux Image with built-in initramfs\n");
+		free(p);
+		return 2;
+	}
+	p->inputBytes = read_all(stdin, p->input, sizeof(p->input));
+	static struct BaldurVmReply reply;
+	size_t length = sizeof(reply);
+	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+	if (sysctlbyname(BALDUR_LINUX_CTL, &reply, &length, p, sizeof(*p) + p->imageBytes)) {
+		perror(BALDUR_LINUX_CTL);
+		free(p);
+		return 1;
+	}
+	uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+	free(p);
+	if (length != sizeof(reply) || reply.version != BALDUR_VM_ABI ||
+	    !reply.outputBytes || reply.outputBytes > BALDUR_VM_IO ||
+	    reply.currentEL != 4 || !reply.hz) return 1;
+	fprintf(stderr, "guest_el=1 linux=1 exit_type=%u console=%u hz=%u host_us=%llu\n",
+	        reply.detail, reply.outputBytes, reply.hz, (unsigned long long)(elapsed / 1000U));
+	if (fwrite(reply.output, 1, reply.outputBytes, stdout) != reply.outputBytes ||
+	    fflush(stdout)) return 1;
+	return reply.detail == 1 ? 0 : 3;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t flags = 0;
-	int arg = 1;
+	int arg = 1, linux_boot = 0;
 	for (; arg < argc; ++arg) {
 		if (!strcmp(argv[arg], "--paged")) flags |= BALDUR_VM_PAGED;
+		else if (!strcmp(argv[arg], "--linux")) linux_boot = 1;
 		else if (!strcmp(argv[arg], "--rtos")) flags |= BALDUR_VM_RTOS;
 		else if (!strcmp(argv[arg], "--poll")) flags |= BALDUR_VM_POLL;
 		else if (!strcmp(argv[arg], "--no-floor")) flags |= BALDUR_VM_NO_FLOOR;
 		else break;
 	}
-	if (arg + 1 != argc || ((flags & BALDUR_VM_RTOS) && (flags & BALDUR_VM_PAGED))) {
-		fprintf(stderr, "Usage: %s [--paged|--rtos] [--poll] [--no-floor] guest.bin|guest.elf <input >output\n", argv[0]);
+	if (arg + 1 != argc || (linux_boot && (flags & (BALDUR_VM_RTOS | BALDUR_VM_PAGED))) ||
+	    ((flags & BALDUR_VM_RTOS) && (flags & BALDUR_VM_PAGED))) {
+		fprintf(stderr, "Usage: %s [--paged|--rtos|--linux] [--poll] [--no-floor] guest.bin|guest.elf|Image <input >output\n", argv[0]);
 		return 2;
 	}
 	static struct BaldurVmRequest request;
@@ -93,6 +130,7 @@ int main(int argc, char **argv)
 	const char *path = argv[arg];
 	FILE *image = fopen(path, "rb");
 	if (!image) { perror(path); return 2; }
+	if (linux_boot) return boot_linux(image, flags);
 	request.version = BALDUR_VM_ABI;
 	request.flags = flags;
 	const int valid = read_image(image, &request);

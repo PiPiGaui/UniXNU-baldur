@@ -739,18 +739,19 @@ static void test_tmr_flight_recorder_recovery(MmioRegion &flight) {
 namespace RmTest {
 static BaldurRmProbe probe;
 static const BaldurRmInfo queues = {992,993,8,240,8,240,14,15};
-static uint8_t memory[kBaldurGuestBytes];
+static uint8_t memory[kLinuxRam];
 static BaldurRmHeader req;
 static unsigned allocations, shares, resets, releases, delay, fragment, rxWaits;
 static bool denied, failReclaim, failInit, isShared, alive, inUse;
 static bool damageWord, wrongOrigin, timerEarly;
 static bool wrongIrq;
+static unsigned activeRegions, failAt;
 static uint32_t notification;
 
 static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received) {
     uint8_t *p = static_cast<uint8_t *>(buf);
     if (send) {
-        assert(channel == queues.tx && n >= 8 && n <= 52);
+        assert(channel == queues.tx && n >= 8 && n <= 240);
         memcpy(&req, p, 8);
         assert(req.api == 0x21 && req.type == 1);
         uint32_t id = 0;
@@ -759,12 +760,18 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
         else if (req.msg == kBaldurRmAlloc) { assert(!id && n == 12); ++allocations; }
         else if (req.msg == kBaldurRmShare) {
             BaldurRmShare s = {};
-            assert(n == 52 && !isShared);
+            unsigned regions = probe.mode == 9 ? 12 : 1;
+            assert(n == 52 + 16*(regions - 1) && !isShared);
             memcpy(&s, p+8, kBaldurShareBytes);
             assert(s.aclCount == 2 && s.guest.vmid == 128 && s.host.vmid == 3);
             assert(s.guest.perms == (probe.mode == 3 ? 6 : 7) && s.host.perms == 7);
-            assert(s.regionCount == 1 && s.start == 0x400000000 && !s.attributes);
-            assert(s.length == (probe.mode == 3 ? 0x4000 : kBaldurGuestBytes));
+            assert(s.regionCount == regions && !memcmp(p+n-4,"\0\0\0\0",4));
+            for (unsigned i=0; i<regions; ++i) {
+                uint64_t range[2];
+                memcpy(range,p+32+i*16,16);
+                assert(range[0] == 0x400000000ULL + i*0x800000ULL);
+                assert(range[1] == (probe.mode == 3 ? 0x4000 : kBaldurGuestBytes));
+            }
             ++shares;
             isShared = !denied;
         } else if (req.msg == kBaldurRmReclaim) {
@@ -856,6 +863,20 @@ static int run(uint64_t cap, uint32_t *state) {
         }
         uint32_t result[] = {word + 27,19200000,5,4200,wrongIrq ? 30U : 27U,1,5,0,0x12,1U << 27};
         memcpy(memory+0x4008,result,sizeof(result));
+    } else if (probe.mode == 9) {
+        assert(!memcmp(memory,kLinuxBoot,sizeof(kLinuxBoot)));
+        assert(!memcmp(memory+kLinuxEntry,probe.app->linuxImage,probe.app->in.imageBytes));
+        const std::string dt(reinterpret_cast<const char *>(memory+kBaldurGuestDtb),kBaldurGuestDtBytes);
+        assert(dt.find("ramoops.mem_address=0x80020000") != std::string::npos &&
+               dt.find("reserved-memory") == std::string::npos &&
+               (uint8_t)dt[44] == 0x80 && (uint8_t)dt[60] == 0x80 && dt[61] == 2 &&
+               dt.find("arm,armv8-timer") != std::string::npos &&
+               dt.find("baldur,input") != std::string::npos && dt.find("input") != std::string::npos);
+        uint32_t result[] = {0xedfe0dd0,19200000,0x80100000,0,0xc50838};
+        memcpy(memory+0x4008,result,sizeof(result));
+        uint32_t ring[] = {0x43474244,5,damageWord ? kLinuxConsoleBytes : 5U};
+        memcpy(memory+kLinuxConsole,ring,sizeof(ring));
+        memcpy(memory+kLinuxConsole+12,"hello",5);
     } else if (probe.mode == 8 && (probe.app->in.flags & BALDUR_VM_RTOS)) {
         uint32_t branch, n;
         memcpy(&branch, memory, 4);
@@ -905,14 +926,17 @@ static int run(uint64_t cap, uint32_t *state) {
     return 0;
 }
 static int alloc(BaldurGuestRam *ram, size_t len) {
-    assert(!inUse && len <= sizeof(memory));
-    *ram = {memory,memory,0x400000000ULL};
+    if (failAt && activeRegions == failAt) return ENOMEM;
+    assert(activeRegions < kLinuxPieces && len <= kBaldurGuestBytes);
+    auto *p = memory + activeRegions*kBaldurGuestBytes;
+    *ram = {p,p,0x400000000ULL + activeRegions*0x800000ULL};
+    ++activeRegions;
     inUse = true;
     return 0;
 }
 static void unpin(BaldurGuestRam *) {
-    assert(inUse && !isShared && !alive);
-    inUse = false;
+    assert(inUse && activeRegions && !isShared && !alive);
+    inUse = --activeRegions != 0;
 }
 static void check() {
     const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
@@ -996,7 +1020,46 @@ static void check() {
     memcpy(job.in.image,"test",4);
     job.in.imageBytes = BALDUR_VM_IMAGE+1;
     assert(app() == EINVAL && allocations == releases);
-    puts("PASS Gunyah RM guest lifecycle, late reply, reclaim retry and fragmented vCPU resources");
+    static uint64_t arm64[8] = {0,0,4096,10,0,0,0,0x644d5241};
+    job.linuxImage = reinterpret_cast<const uint8_t *>(arm64);
+    job.in.imageBytes = sizeof(arm64);
+    job.in.flags = 0;
+    auto boot = [&]() {return probe.execute(ops,queues,9,status,sizeof(status),&job);};
+    delay = 500;
+    assert(boot() == ETIMEDOUT && inUse && activeRegions == 12 && isShared && app() == EBUSY);
+    assert(!boot() && !inUse && !isShared && probe.verified && job.out.outputBytes == 5);
+    assert(job.bootArg == 0x80100000 && !memcmp(job.out.output,"hello",5));
+    failAt = 6;
+    assert(boot() == ENOMEM && !inUse && !activeRegions && !isShared && allocations == releases);
+    failAt = 0;
+    static uint8_t large[kBaldurGuestBytes + 7];
+    memcpy(large,arm64,sizeof(arm64));
+    large[kBaldurGuestBytes + 6] = 0x42;
+    const uint64_t imageSize = sizeof(large);
+    memcpy(large+16,&imageSize,8);
+    job.in.imageBytes = sizeof(large);
+    job.linuxImage = large;
+    assert(!boot() && !inUse && !activeRegions && probe.verified);
+    job.in.imageBytes = sizeof(arm64);
+    job.linuxImage = reinterpret_cast<const uint8_t *>(arm64);
+    damageWord = true;
+    assert(boot() == EIO && !inUse && !isShared && !job.out.outputBytes);
+    damageWord = false;
+    for (auto i : {1,2,3,7}) {
+        arm64[i] ^= 1ULL << 31;
+        assert(boot() == EINVAL);
+        arm64[i] ^= 1ULL << 31;
+    }
+    job.in.inputBytes = BALDUR_LINUX_INPUT + 1;
+    assert(boot() == EINVAL && allocations == releases);
+    const uint32_t head[] = {0x43474244,3,kLinuxConsoleBytes - 12};
+    memcpy(memory,head,sizeof(head));
+    memcpy(memory+12,"abc",3);
+    memcpy(memory+kLinuxConsoleBytes-2,"xy",2);
+    const uint32_t box[7] = {0,4,0xedfe0dd0,19200000,0,0,0};
+    assert(baldur_linux_result(job,box,memory,1) && job.out.outputBytes == BALDUR_VM_IO);
+    assert(!memcmp(job.out.output + BALDUR_VM_IO - 5, "xyabc", 5));
+    puts("PASS Gunyah RM guest lifecycle, Linux console, late reply, reclaim retry and fragmented vCPU resources");
 }
 } // namespace RmTest
 
