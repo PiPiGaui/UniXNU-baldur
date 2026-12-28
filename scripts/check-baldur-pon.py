@@ -746,21 +746,46 @@ static bool denied, failReclaim, failInit, isShared, alive, inUse;
 static bool damageWord, wrongOrigin, timerEarly;
 static bool wrongIrq;
 static unsigned activeRegions, failAt;
+static BaldurLinuxPool pool;
+static bool failTx;
+static uint8_t assembly[804];
+static size_t assembled;
 static uint32_t notification;
 
-static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received) {
+static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *received, bool push) {
     uint8_t *p = static_cast<uint8_t *>(buf);
     if (send) {
         assert(channel == queues.tx && n >= 8 && n <= 240);
-        memcpy(&req, p, 8);
-        assert(req.api == 0x21 && req.type == 1);
+        BaldurRmHeader packet;
+        memcpy(&packet,p,8);
+        if (packet.msg == kBaldurRmShare && probe.mode == 9) {
+            if (!assembled) {
+                assert(packet.type == 13);
+                req = packet;
+                assembled = 8;
+            } else {
+                assert(packet.type == 12 && packet.seq == req.seq);
+                if (failTx) {failTx = false; return 61;}
+            }
+            assert(packet.api == 0x21 && assembled + n-8 <= sizeof(assembly));
+            memcpy(assembly+assembled,p+8,n-8);
+            assembled += n-8;
+            if (!push) {assert(n == 240 && assembled < sizeof(assembly)); return 0;}
+            assert(assembled == sizeof(assembly) && n == 108);
+            n = assembled;
+            assembled = 0;
+            p = assembly;
+        } else {
+            assert(push && !assembled && packet.api == 0x21 && packet.type == 1);
+            req = packet;
+        }
         uint32_t id = 0;
         if (n >= 12) memcpy(&id, p+8, 4);
         if (req.msg == kBaldurRmGetVmid) assert(n == 8);
         else if (req.msg == kBaldurRmAlloc) { assert(!id && n == 12); ++allocations; }
         else if (req.msg == kBaldurRmShare) {
             BaldurRmShare s = {};
-            unsigned regions = probe.mode == 9 ? 12 : 1;
+            unsigned regions = probe.mode == 9 ? 48 : 1;
             assert(n == 52 + 16*(regions - 1) && !isShared);
             memcpy(&s, p+8, kBaldurShareBytes);
             assert(s.aclCount == 2 && s.guest.vmid == 128 && s.host.vmid == 3);
@@ -770,7 +795,7 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
                 uint64_t range[2];
                 memcpy(range,p+32+i*16,16);
                 assert(range[0] == 0x400000000ULL + i*0x800000ULL);
-                assert(range[1] == (probe.mode == 3 ? 0x4000 : kBaldurGuestBytes));
+                assert(range[1] == (probe.mode == 3 ? 0x4000 : probe.mode == 9 ? 0x80000 : kBaldurGuestBytes));
             }
             ++shares;
             isShared = !denied;
@@ -928,7 +953,7 @@ static int run(uint64_t cap, uint32_t *state) {
 static int alloc(BaldurGuestRam *ram, size_t len) {
     if (failAt && activeRegions == failAt) return ENOMEM;
     assert(activeRegions < kLinuxPieces && len <= kBaldurGuestBytes);
-    auto *p = memory + activeRegions*kBaldurGuestBytes;
+    auto *p = memory + activeRegions*len;
     *ram = {p,p,0x400000000ULL + activeRegions*0x800000ULL};
     ++activeRegions;
     inUse = true;
@@ -941,7 +966,7 @@ static void unpin(BaldurGuestRam *) {
 static void check() {
     const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
                              [](bool receive) {if (receive) ++rxWaits;},
-                             []() -> uint64_t {static uint64_t us; return ++us;}};
+                             []() -> uint64_t {static uint64_t us; return ++us;},&pool};
     char status[512];
     auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
     assert(!test(1) && !allocations);
@@ -1026,7 +1051,10 @@ static void check() {
     job.in.flags = 0;
     auto boot = [&]() {return probe.execute(ops,queues,9,status,sizeof(status),&job);};
     delay = 500;
-    assert(boot() == ETIMEDOUT && inUse && activeRegions == 12 && isShared && app() == EBUSY);
+    failTx = true;
+    assert(boot() == EIO && inUse && activeRegions == 48 && !isShared && probe.sent == 232);
+    assert(app() == EBUSY && assembled == 240);
+    assert(boot() == ETIMEDOUT && inUse && activeRegions == 48 && isShared && app() == EBUSY);
     assert(!boot() && !inUse && !isShared && probe.verified && job.out.outputBytes == 5);
     assert(job.bootArg == 0x80100000 && !memcmp(job.out.output,"hello",5));
     failAt = 6;
@@ -1042,6 +1070,21 @@ static void check() {
     assert(!boot() && !inUse && !activeRegions && probe.verified);
     job.in.imageBytes = sizeof(arm64);
     job.linuxImage = reinterpret_cast<const uint8_t *>(arm64);
+    pool.set(true,unpin);
+    assert(!boot() && !probe.reused && pool.full && activeRegions == 48 && !isShared);
+    memset(memory,0xab,sizeof(memory));
+    failAt = 1;
+    assert(!boot() && probe.reused && pool.full && activeRegions == 48);
+    assert(!memory[0x30000] && !memory[kLinuxEntry-1] && !memory[kLinuxEntry+64] && !memory[kLinuxRam-1]);
+    delay = 500;
+    assert(boot() == ETIMEDOUT && probe.reused && !pool.full && activeRegions == 48);
+    pool.set(false,unpin);
+    assert(activeRegions == 48 && !boot() && !inUse && !pool.full);
+    failAt = 0;
+    pool.set(true,unpin);
+    assert(!boot() && pool.full && !probe.reused);
+    pool.set(false,unpin);
+    assert(!inUse && !activeRegions && !pool.full);
     damageWord = true;
     assert(boot() == EIO && !inUse && !isShared && !job.out.outputBytes);
     damageWord = false;

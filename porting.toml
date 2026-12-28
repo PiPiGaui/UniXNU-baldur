@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 新增 hw.baldur_vm_pool，默认 1，写 0 释放并禁用。baldur-vm --linux-cmd 通过可选 BusyBox 镜像执行来宾任务。",
   "R176p1 (records/2026-12-27-r176p1.md) 新增 hw.baldur_vm_linux 与 baldur-vm --linux，单核共享来宾，从 0x80200000 进入 arm64 Image。保持既有任务接口。",
   "R176o (records/2026-12-27-r176o.md) baldur-a840-gmu-init=1 在启用硬件门控时使用 Gen8.2 常开域模式 02220000。默认 IFPC 保持供电。",
   "R176n (records/2026-12-27-r176n.md) GPUCC 初始化独立请求八路 bit 0。hw.baldur_gpu_ifpc_diag 分别报告启动前、启动后和运行时使能与 CLK_OFF。日用 GPU 保持供电。",
@@ -130,6 +131,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 原厂 RM 实机支持四包请求，796 B 载荷，单一共享句柄。各次 x0=80100000，PSCI 关机退出类型 1。",
   "R176p1 (records/2026-12-27-r176p1.md) 原厂 Gunyah RM 在首版 VM_START 返回 3。修订版采用 FDT 头部保留表、分段 SHARE，实机原始 x0=80100000，PSCI 1.1，GICv3。",
   "R176o (records/2026-12-27-r176o.md) 按原厂 Canoe 顺序请求六处 GPUCC bit 0。93a4 和 90cc 的使能在写入前已置位。",
   "R176n (records/2026-12-27-r176n.md) 原机两份 vendor_boot 中 gpucc-canoe.ko 完全相同。反汇编确认 PLL 配置后六处 bit 0 请求，其中三处在本轮执行。",
@@ -173,6 +175,7 @@ procedure = [
   "Build the flat and cached FreeRTOS examples per package/BaldurArmCpu/README.md. Check guest SCTLR, compare counter ticks against accepted timer interrupts, verify output and confirm VMID and memory reclamation.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 原厂 Gunyah EL1 运行 112 次 Linux 命令与 22 次原 CRC 任务，系统休眠前后正常。另有 20 FreeRTOS 和 7 EL0 任务通过。",
   "R176p1 (records/2026-12-27-r176p1.md) Linux 6.12.41 在 EL1 实跑 100 次，PID 1 创建子进程并验证输入，往返中位数 34828.5 µs。FreeRTOS 20 次及分页 EL0 7 次回归通过。",
   "R176o (records/2026-12-27-r176o.md) 20 次 FreeRTOS 和 7 次分页 EL0 任务全部通过，160 次有效节拍和 160 次唤醒。",
   "R176n (records/2026-12-27-r176n.md) 20 次 FreeRTOS 共 160 个有效节拍、160 次唤醒，均满足时间下限。7 次 EL0 来宾回归通过。",
@@ -222,7 +225,7 @@ limits = [
   "Stock Gunyah owns physical EL2. FreeRTOS and the arm64 Linux example run at EL1 with one vCPU. Nested EL2 and Apple Hypervisor.framework remain unavailable in this setup.",
 ]
 next_action = [
-  "Test standard Linux user programs and collect their exit codes and output. Check CPU topology and guest scheduling under host load.",
+  "Check guest CPU topology and scheduling under concurrent host activity. Test a second vCPU only after confirming its resource and interrupt layout.",
   "Compare the observed affinity and timer rate for CPUs 6 and 7 with the low cluster, then check IPI delivery on all cores.",
 ]
 evidence = [
@@ -249,6 +252,7 @@ procedure = [
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 首版 2 MiB 连续分配再次 ENOMEM。改为 48 段各 512 KiB，四包一次 SHARE。134 次全部回收，104 次复用，准备时间中位数 7589.5 降至 619 µs。",
   "R176p1 (records/2026-12-27-r176p1.md) 首次 32 MiB 连续分配重试失败。改为 12 段各 2 MiB 一次 SHARE，实机 100 次全部回收。单次内存准备最长 49921 µs。",
   "R176o (records/2026-12-27-r176o.md) 27 次虚拟机运行均释放 VMID 并回收共享区，FreeRTOS 输出 156222 字节一致。",
   "R176n (records/2026-12-27-r176n.md) 27 个 2 MiB 来宾内存区全部回收，未增加心跳预留空间。",
@@ -290,10 +294,10 @@ completion = [
 ]
 limits = [
   "Per-master DMA translation and isolation have yet to be measured. A successful root mount cannot validate the Wi-Fi, GPU or USB mappings.",
-  "The diskless Linux guest uses twelve 2 MiB host allocations for one 24 MiB guest address space. This is a trusted shared VM. Allocation under sustained host memory pressure remains untested.",
+  "A trusted Linux guest uses 48 x 512 KiB. The default pool retains 24 MiB of host memory after the first successful run until explicitly disabled or rebooted.",
 ]
 next_action = [
-  "Track allocation failures under fragmentation and compare guest setup with repeated single-region workloads.",
+  "Check allocation and reuse during longer sessions and under competing graphics and decoder loads.",
   "Compare the UEFI map and ADT reservations for the exact image, then check each stream ID against observed DMA addresses.",
 ]
 evidence = [
@@ -353,6 +357,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) SS3 后 165 Hz 档测得 163.761 Hz，clean=2、post=8/8、ur=0/0。",
   "R176p1 (records/2026-12-27-r176p1.md) 唤醒后 165 Hz 档测得 163.961 Hz，clean=2，post=8/8，ur=0/0。",
   "R176o (records/2026-12-27-r176o.md) 三轮均恢复 165 Hz 档，采样 163.665 Hz、clean=2、post=8/8、ur=0/0。光学未测。",
   "R176n (records/2026-12-27-r176n.md) 待机模式 3，接电 SS3 后 165 Hz 档采样 163.789 Hz，clean=2、post=8/8、bad=0、ur=0/0。光学未测。",
@@ -513,6 +518,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 2904 项恢复值和两轮系统 Metal 共享读写未见差异，停流确认 4/4。未测 GX 完整断电。",
   "R176p1 (records/2026-12-27-r176p1.md) 保留 GPU_SET，2904 项恢复值及两轮 Metal 共享读写一致，停流确认 4/4。GX 完整断电待验。",
   "R176o (records/2026-12-27-r176o.md) 22 份快照的 AO 模式、延迟及滞回均为 02220000/00110111/00055555。2904 项恢复值和 14 轮 Metal 共享读写一致。9008、90bc、8060 使能仍为 0。",
   "R176n (records/2026-12-27-r176n.md) 两次启动均为 cc_vote=3e/be/be、cc_off=80/00/00。CXO_AON 与 AHB 使能读回为 0，GX 断电仍待验。2904 项恢复值、四次停流和三轮系统 Metal 通过。",
@@ -791,6 +797,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 接电 SS3 12007 ms，24 次底层返回，零错误及短返回。池中内存跨睡眠复用成功。",
   "R176p1 (records/2026-12-27-r176p1.md) 接电 SS3 12007 ms，进入和唤醒各一次，24 次底层返回，零错误及短返回。",
   "R176o (records/2026-12-27-r176o.md) 接电 SS3 连续三进三出，累计 72 次底层返回，零错误、零短返回。未测离电和实际节电量。",
   "R176n (records/2026-12-27-r176n.md) 接电 SS3 进出各一次，24 次返回无错误，独立时钟差增加 12007164.62 µs。两次正常启动恢复前次心跳。",
@@ -959,6 +966,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 前摄内置彩条 64 帧 30.273 帧/秒，未测实景。",
   "R176p1 (records/2026-12-27-r176p1.md) 前摄传感器内置彩条 64 帧经 Core Media 交付，30.260 帧/秒。",
   "R176o (records/2026-12-27-r176o.md) 前摄 64 帧内置彩条经 Core Media 交付，30.250 帧/秒。",
   "R176n (records/2026-12-27-r176n.md) 前摄内置彩条经 Core Media 交付 64 帧，30.252 帧/秒。",
@@ -1113,6 +1121,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 可选构建静态 BusyBox 来宾。12 套主机及 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B、boot_b 刷前后各两次回读均通过。",
   "R176p1 (records/2026-12-27-r176p1.md) 首版和修订版分别验证 12 套主机及 CDSP、W01/W04、VM16K、AVB2 三属性 2368 B。两次仅写 boot_b，刷前后各两次全量回读。",
   "R176o (records/2026-12-27-r176o.md) 12 组主机及 CDSP 专项、W01/W04、A840 415 读和 226 写、VM16K、AVB2 三属性 2368 B 均通过，boot_b 刷前后各两次完整回读。",
   "R176n (records/2026-12-27-r176n.md) 12 组主机测试、CDSP 专项、W01/W04、A840 416 读和 226 写、VM16K、AVB2 三属性 2368 B 通过。仅写 boot_b，前后各两次回读。",
@@ -1198,6 +1207,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R176q1 (records/2026-12-27-r176q1.md) 新增 reused、pool_bytes。实机 11280 B 命令输入，33824 B 逐字节一致。退出码及超长拒绝通过，M4 ASan/UBSan 回放通过。",
   "R176p1 (records/2026-12-27-r176p1.md) 通过 ramoops 回收来宾控制台。实机 34503 B 输入逐项匹配。1415 次接收等待中有 446 次触发 1 ms 重查，无整笔事务超时。",
   "R176o (records/2026-12-27-r176o.md) 主标记 004c4652，恢复心跳序号 87 和九个阶段时间戳。GPUCC 五处原值按请求前后及运行期分别回读。",
   "R176n (records/2026-12-27-r176n.md) 冗余心跳恢复保留 panic 优先级。实测主记录标志 000c4650 丢四位，仍恢复序号 103。两次重启九阶段各 9/9 一致。",

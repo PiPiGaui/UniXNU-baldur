@@ -198,6 +198,7 @@ uint32_t baldur_c4_mask_get(void);
 int      baldur_c4_mask_set(uint32_t mask);
 size_t   baldur_c4_stats(char *buf, size_t cap);
 size_t   baldur_hypervisor_status(char *buf, size_t cap);
+int      baldur_vm_pool(int value);
 int      baldur_rm_probe(int mode, char *buf, size_t cap);
 struct BaldurVmRequest;
 struct BaldurVmReply;
