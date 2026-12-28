@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R175u](records/2026-12-27-r175u.md) Y700 试验内核直接使用 SS3，定时 12 秒和 90 秒均能唤醒，8 核、SSH、165 Hz 内屏和 Metal 恢复。AV1 8 位和 10 位 1080p 硬解通过。USB 空端口熄屏时每次主中断对应的辅助轮询由 3 次降至 2 次。GPU 空闲检查通过，仍保留供电。
+**最近一次真机验证**　[R175v](records/2026-12-27-r175v.md) Y700 前摄 GC08A8 亮屏、熄屏各 6 次完整写入并读回 3264×2448 四通道配置。传感器保持待机，尚未取得图像。
+
+**R175u 记录**　[R175u](records/2026-12-27-r175u.md) Y700 试验内核直接使用 SS3，定时 12 秒和 90 秒均能唤醒，8 核、SSH、165 Hz 内屏和 Metal 恢复。AV1 8 位和 10 位 1080p 硬解通过。USB 空端口熄屏时每次主中断对应的辅助轮询由 3 次降至 2 次。GPU 空闲检查通过，仍保留供电。
 
 **R175t 记录**　[R175t](records/2026-12-27-r175t.md) GPU 供电保持对照通过。专用轮询内核释放供电请求后重启一次，最后阶段标记为 a8404002，尚未确认 GX 断电。实机已恢复 R175t4 动态调频和中断，保留供电。8 秒定时休眠后 8 核、SSH、165 Hz 内屏和 Metal 全部恢复。
 
@@ -592,7 +594,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R175u](records/2026-12-27-r175u.md) The trial kernel resumed from 12 s and 90 s timed SS3 sleeps with eight CPUs, SSH, the 165 Hz panel and Metal working. Hardware decoding passed for both 8-bit and 10-bit 1080p AV1. Screen-off polling with empty USB ports dropped from three secondary polls per primary interrupt to two. GPU idle checks passed with power held.
+**Last device test**　[R175v](records/2026-12-27-r175v.md) The Y700 GC08A8 front sensor passed six 3264×2448 four-lane standby configuration checks each with the display on and off. Image capture is still pending.
+
+**R175u baseline**　[R175u](records/2026-12-27-r175u.md) The trial kernel resumed from 12 s and 90 s timed SS3 sleeps with eight CPUs, SSH, the 165 Hz panel and Metal working. Hardware decoding passed for both 8-bit and 10-bit 1080p AV1. Screen-off polling with empty USB ports dropped from three secondary polls per primary interrupt to two. GPU idle checks passed with power held.
 
 **R175t baseline**　[R175t](records/2026-12-27-r175t.md) The GPU control passed with GPU_SET held. Releasing the power request on a polling build reset the tablet once. The last marker was a8404002. GX power loss is unconfirmed. R175t4 restored dynamic clocks and interrupts with power held. All eight cores, SSH, the 165 Hz panel and Metal recovered after a timed eight-second sleep.
 

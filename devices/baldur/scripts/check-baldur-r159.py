@@ -738,6 +738,88 @@ CAM_CLOCK_TEST_SRC = r"""
 #include <stdio.h>
 #include <string.h>
 #include "BaldurCamClock.h"
+#include "BaldurGc08a8.h"
+
+static struct {
+    uint8_t bytes[65536];
+    uint16_t reg;
+    uint32_t fifo[5], irq, data;
+    unsigned n, writes, fail_at, bad_width;
+} sensor;
+
+static uint32_t cci_read(void *ctx, uint32_t region, uint32_t off) {
+    (void)ctx;
+    assert(region == 0);
+    if (off == CCI2_IRQ_STATUS_0) return sensor.irq;
+    if (off == CCI2_Q_CUR_WORD_CNT(1, 0) || off == CCI2_Q_CUR_WORD_CNT(1, 1)) return sensor.n;
+    if (off == CCI2_READ_BUF_LEVEL(1)) return 1;
+    assert(off == CCI2_READ_DATA(1));
+    return sensor.data;
+}
+
+static void cci_write(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
+    (void)ctx;
+    assert(region == 0);
+    if (off == CCI2_Q_LOAD_DATA(1, 0) || off == CCI2_Q_LOAD_DATA(1, 1)) {
+        assert(sensor.n < 5);
+        sensor.fifo[sensor.n++] = val;
+    }
+    if (off == CCI2_IRQ_CLEAR_0) sensor.irq &= ~val;
+    if (off != CCI2_QUEUE_START) return;
+    assert(sensor.fifo[0] == ((0x31U << 4) | CCI2_OP_SET_PARAM));
+    uint32_t cmd = sensor.fifo[1], len = (cmd >> 4) & 15U;
+    if (val == 8) {
+        assert(sensor.n == 2 && (cmd & 15U) == CCI2_OP_READ && (len == 1 || len == 2));
+        assert(sensor.writes == 444);
+        sensor.data = ((uint32_t)sensor.bytes[sensor.reg] << 8) |
+                      ((uint32_t)sensor.bytes[sensor.reg + 1U] << 16);
+        if (sensor.bad_width && sensor.reg == 0x034c) sensor.data ^= 1U << 16;
+        sensor.irq = CCI2_IRQ_M1_RD_DONE;
+    } else {
+        assert(val == 4 && (cmd & 15U) == CCI2_OP_WRITE && len >= 2 && len <= 4);
+        assert(sensor.n == 3 + (len >> 2));
+        assert(sensor.fifo[sensor.n - 1] == (CCI2_OP_REPORT | CCI2_REPORT_IRQ_EN));
+        sensor.reg = (uint16_t)((cmd & 0xff00U) | ((cmd >> 16) & 255U));
+        sensor.irq = CCI2_IRQ_M1_Q0_REPORT;
+        if (len > 2) {
+            ++sensor.writes;
+            assert(sensor.reg != 0x0100 || (len == 3 && (cmd >> 24) == 0));
+            if (sensor.writes == 1) assert(sensor.reg == 0x0100);
+            if (sensor.writes == 19) assert(sensor.reg == 0x039a && (cmd >> 24) == 0x43);
+            if (sensor.writes == 284) assert(sensor.reg == 0x0344 && (cmd >> 24) == 0);
+            if (sensor.writes == sensor.fail_at) sensor.irq = CCI2_IRQ_M1_Q0_NACK_ERR;
+            else {
+                sensor.bytes[sensor.reg] = (uint8_t)(cmd >> 24);
+                if (len == 4) sensor.bytes[sensor.reg + 1U] = (uint8_t)sensor.fifo[2];
+            }
+        }
+    }
+    sensor.n = 0;
+}
+
+static void check_gc08a8(void) {
+    const uint8_t data[11] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    uint32_t words[5];
+    for (unsigned n = 1; n <= 11; ++n) {
+        unsigned count = qcom_cam_cci_encode_write(0x31, data, n, words);
+        assert(count == 3 + (n >> 2) && words[count - 1] == (CCI2_OP_REPORT | CCI2_REPORT_IRQ_EN));
+        for (unsigned i = 1; i <= n; ++i)
+            assert(((words[1 + (i >> 2)] >> (8 * (i & 3))) & 255U) == i);
+    }
+    QcomCamOps io = {.rd32 = cci_read, .wr32 = cci_write};
+    struct BaldurGcMode st;
+    assert(baldur_gc08a8_prepare(&io, 0, &st));
+    assert(st.completed == 444 && !st.stream && st.width == 3264 && st.height == 2448);
+    assert(st.vts == 2548 && st.lanes == 4);
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.fail_at = 19;
+    assert(!baldur_gc08a8_prepare(&io, 0, &st));
+    assert(sensor.writes == 19 && st.completed == 18 && st.reg == 0x039a && st.bus_rc == CCI2_IRQ_M1_Q0_NACK_ERR);
+    memset(&sensor, 0, sizeof(sensor));
+    sensor.bad_width = 1;
+    assert(!baldur_gc08a8_prepare(&io, 0, &st));
+    assert(!st.bus_rc && st.reg == 0x034c && st.expected == 3264 && st.observed == 3265);
+}
 
 struct mock_cam_hw {
     uint32_t gcc_ahb, gcc_xo;
@@ -824,6 +906,7 @@ static void init_cold_hw(struct mock_cam_hw *h) {
 }
 
 int main(void) {
+    check_gc08a8();
     struct mock_cam_hw hw;
     struct baldur_cam_clk_ops ops = { &hw, m_gcc_rd, m_gcc_wr, m_cam_rd, m_cam_wr, NULL };
     struct baldur_cam_clk_state st;
@@ -1098,7 +1181,7 @@ def main() -> None:
         )
         compile_and_run(
             args.cc, td, "test_cam_clock", CAM_CLOCK_TEST_SRC,
-            [ROOT / "package/BaldurCamera/BaldurCamClock.c"],
+            [ROOT / "package/BaldurCamera/BaldurCamClock.c", ROOT / "package/BaldurCamera/QcomCamCci.c"],
             [ROOT / "package/BaldurCamera", ROOT / "package"], args.no_sanitizers,
         )
         compile_and_run(
