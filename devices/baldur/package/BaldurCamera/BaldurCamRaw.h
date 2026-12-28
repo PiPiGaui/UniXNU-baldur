@@ -5,13 +5,33 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-/* Gen4 IFE Lite RDI0. Each frame uses five L3 tables with a hole
- * before the next frame. This domain maps only the two RAW10 buffers. */
-#define BALDUR_RAW_STRIDE 4080U
-#define BALDUR_RAW_BYTES (2448U * BALDUR_RAW_STRIDE)
-#define BALDUR_RAW_ALLOC ((BALDUR_RAW_BYTES + 0x3fffU) & ~0x3fffU)
-#define BALDUR_RAW_TABLE_BYTES 0xc000U
-#define BALDUR_RAW_IOVA(i) (0x30000000U + (i) * 0xa00000U)
+/* Gen4 IFE Lite RDI0. Map only the two page-rounded RAW10 buffers.
+ * Leave the rest of each 2 MiB block unmapped as a guard. */
+struct BaldurRawLayout {
+	uint32_t width, height, stride, bytes, alloc, blocks, table_bytes;
+};
+
+static inline struct BaldurRawLayout baldur_raw_layout(bool rear)
+{
+	struct BaldurRawLayout l;
+	l.width = rear ? 4080U : 3264U;
+	l.height = rear ? 3072U : 2448U;
+	/* VFE_BUS_WM_FRAME_INCR uses 16-byte rows. S5KJNS has
+	 * 5100 bytes of packed samples followed by four padding bytes. */
+	l.stride = (l.width / 4U * 5U + 15U) & ~15U;
+	l.bytes = l.height * l.stride;
+	/* Keep a checked tail even when the frame ends on a VM page. */
+	l.alloc = (l.bytes + 0x4000U) & ~0x3fffU;
+	l.blocks = (l.alloc + 0x1fffffU) >> 21;
+	l.table_bytes = ((2U + 2U * l.blocks) * 4096U + 0x3fffU) & ~0x3fffU;
+	return l;
+}
+
+static inline uint32_t baldur_raw_iova(const struct BaldurRawLayout *l, unsigned slot)
+{
+	return 0x30000000U + slot * (l->blocks << 21);
+}
+
 #define BALDUR_RAW_SID 0x1c00U
 #define BALDUR_RAW_BURST 32U
 
@@ -54,21 +74,22 @@ static inline bool baldur_raw_yuy_range(const uint8_t *p)
 }
 
 static inline bool
-baldur_raw_pt_init(uint64_t *pt, uint64_t pa)
+baldur_raw_pt_init(uint64_t *pt, uint64_t pa, const struct BaldurRawLayout *l)
 {
-	if (!pt || !pa || (pa & 0xfffU) || pa > (1ULL << 40) - BALDUR_RAW_TABLE_BYTES) return false;
+	if (!pt || !pa || (pa & 0xfffU) || pa > (1ULL << 40) - l->table_bytes) return false;
 	pt[0] = (pa + 0x1000U) | 3U;
-	for (unsigned i = 0; i < 10; ++i)
-		pt[512U + (BALDUR_RAW_IOVA(0) >> 21) + i] = (pa + 0x2000U + 4096U * i) | 3U;
+	for (unsigned i = 0; i < 2U * l->blocks; ++i)
+		pt[512U + (baldur_raw_iova(l, 0) >> 21) + i] = (pa + 0x2000U + 4096U * i) | 3U;
 	return true;
 }
 
 static inline bool
-baldur_raw_pt_map(uint64_t *pt, unsigned slot, uint32_t offset, uint64_t pa)
+baldur_raw_pt_map(uint64_t *pt, unsigned slot, uint32_t offset, uint64_t pa,
+                  const struct BaldurRawLayout *l)
 {
-	if (!pt || slot >= 2 || offset >= BALDUR_RAW_ALLOC || (offset & 0xfffU) ||
+	if (!pt || slot >= 2 || offset >= l->alloc || (offset & 0xfffU) ||
 	    !pa || (pa & 0xfffU) || pa >= (1ULL << 40)) return false;
-	uint64_t *entry = &pt[1024U + slot * 2560U + offset / 4096U];
+	uint64_t *entry = &pt[1024U + slot * (l->blocks * 512U) + offset / 4096U];
 	if (*entry) return false;
 	*entry = pa | (3ULL << 53) | 0xf47U; /* WBWA, RW, Inner-SH, AF, nG, XN */
 	return true;

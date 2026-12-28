@@ -78,6 +78,8 @@ int baldur_rpmh_vote_camera_rails(bool rear, bool enable);
 /* Isolated front GC08A8 sensor rails ONLY (L16B_E0, L18B_E0, L10B_E0 + C11A_E0).
  * Never touches shared L1D_E0 / L3D_E0 / L11B_E0 / L3I_E0 rails! */
 int baldur_rpmh_vote_cam_front_isolated_rails(bool enable);
+/* Caller holds the camera lock. Never vote on the panel's L11B or the PHY here. */
+int baldur_rpmh_vote_cam_rear_sensor_rails(bool enable, uint32_t *mask);
 /* Shared refcounted MMCX/MXC >= NOM + MMNOC MM1 vote for CAMCC TITAN_TOP_GDSC. */
 int baldur_rpmh_vote_camcc_rails(bool enable);
 int baldur_rpmh_vote_video_rails(bool enable);

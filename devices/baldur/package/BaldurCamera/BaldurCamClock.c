@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Clean-room Kaanapali GCC + CAMCC TITAN_TOP_GDSC & CCI2 Clock Driver.
+ * Clean-room Kaanapali GCC + CAMCC TITAN_TOP_GDSC & CCI0/CCI2 Clock Driver.
  */
 #include "BaldurCamClock.h"
 #include <string.h>
@@ -88,7 +88,7 @@ set_rcg2(const struct baldur_cam_clk_ops *ops,
 	*saved_cfg_out  = cur_cfg;
 	*saved_flag_out = true;
 
-	/* The CCI2 and slow AHB roots select BI_TCXO with target = 0. */
+	/* The CCI and slow AHB roots select BI_TCXO with target = 0. */
 	uint32_t new_cfg = (cur_cfg & ~0x0000371FU) | target;
 	ops->camcc_wr32(ops->ctx, cfg_off, new_cfg);
 	ops->camcc_wr32(ops->ctx, cmd_off, cur_cmd | BALDUR_CAM_RCGR_UPDATE);
@@ -170,15 +170,28 @@ enable_titan_top_gdsc(const struct baldur_cam_clk_ops *ops,
 	return -1;
 }
 
+struct cci_clocks {
+	uint32_t cmd, cfg, gate;
+};
+
+static const struct cci_clocks cci0 = {
+	BALDUR_CAMCC_CCI_0_CMD_RCGR, BALDUR_CAMCC_CCI_0_CFG_RCGR, BALDUR_CAMCC_CCI_0_CBCR
+};
+static const struct cci_clocks cci2 = {
+	BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR, BALDUR_CAMCC_CCI_2_CBCR
+};
+
 int
-baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
-                           struct baldur_cam_clk_state *st)
+baldur_cam_clk_cci_enable(const struct baldur_cam_clk_ops *ops,
+                          struct baldur_cam_clk_state *st, bool rear)
 {
 	if (!ops || !st || !ops->gcc_rd32 || !ops->gcc_wr32 ||
 	    !ops->camcc_rd32 || !ops->camcc_wr32) {
 		return BALDUR_CAM_CLK_ERR_ARG;
 	}
 	memset(st, 0, sizeof(*st));
+	st->rear = rear;
+	const struct cci_clocks *bus = rear ? &cci0 : &cci2;
 
 	int err = BALDUR_CAM_CLK_OK;
 
@@ -233,26 +246,26 @@ baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
 		goto fail;
 	}
 
-	/* 5. Configure CCI2 RCG2 to BI_TCXO (19.2 MHz) and enable CCI2 branch */
-	if (set_rcg2(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR, 0U,
-	                &st->saved_cci2_cfg, &st->saved_cci2, st) != 0) {
-		err = BALDUR_CAM_CLK_ERR_CCI2_RCG;
+	/* 5. Only enable the selected CCI at BI_TCXO (19.2 MHz). */
+	if (set_rcg2(ops, bus->cmd, bus->cfg, 0U,
+	                &st->saved_cci_cfg, &st->saved_cci, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_CCI_RCG;
 		goto fail;
 	}
-	if (enable_branch(ops, false, BALDUR_CAMCC_CCI_2_CBCR, BALDUR_CAM_CLK_OWN_CCI2_CBCR, st) != 0) {
-		err = BALDUR_CAM_CLK_ERR_CCI2_CBCR;
+	if (enable_branch(ops, false, bus->gate, BALDUR_CAM_CLK_OWN_CCI_CBCR, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_CCI_CBCR;
 		goto fail;
 	}
 
 	return BALDUR_CAM_CLK_OK;
 
 fail:
-	baldur_cam_clk_cci2_disable(ops, st);
+	baldur_cam_clk_cci_disable(ops, st);
 	return err;
 }
 
 void
-baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
+baldur_cam_clk_cci_disable(const struct baldur_cam_clk_ops *ops,
                             struct baldur_cam_clk_state *st)
 {
 	if (!ops || !st || !ops->gcc_rd32 || !ops->gcc_wr32 ||
@@ -260,12 +273,13 @@ baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
 		return;
 	}
 
-	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CCI2_CBCR) != 0U) {
-		cbcr_off(ops, false, BALDUR_CAMCC_CCI_2_CBCR);
+	const struct cci_clocks *bus = st->rear ? &cci0 : &cci2;
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CCI_CBCR) != 0U) {
+		cbcr_off(ops, false, bus->gate);
 	}
 	/* R164: Restore saved RCG2 configurations before collapsing CAMCC branches/GDSC. */
-	restore_rcg2(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR,
-	             st->saved_cci2_cfg, &st->saved_cci2);
+	restore_rcg2(ops, bus->cmd, bus->cfg,
+	             st->saved_cci_cfg, &st->saved_cci);
 	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_TOP_AHB) != 0U) {
 		cbcr_off(ops, false, BALDUR_CAMCC_CAM_TOP_AHB_CBCR);
 	}
@@ -308,7 +322,7 @@ baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
 }
 
 /* Kaanapali CAMCC PLL0 and its MAIN/EVEN/ODD outputs feed these six
- * roots. CCI2 remains on BI_TCXO during changes and reverse teardown. */
+ * roots. The selected CCI remains on BI_TCXO during changes and reverse teardown. */
 static const struct { uint32_t cmd, cfg; } rx_roots[BALDUR_CAM_RX_ROOT_COUNT] = {
 	{0x200dc, 0x105}, /* FAST_AHB */
 	{0x212cc, 0x202}, /* CAMNOC_RT */
@@ -318,11 +332,26 @@ static const struct { uint32_t cmd, cfg; } rx_roots[BALDUR_CAM_RX_ROOT_COUNT] = 
 	{0x20044, 0x301}, /* CSI2PHYTIMER */
 };
 
-/* CAMCC branch offsets relative to 0x20000. The first branch is GCC. */
+/* Both inputs use the same IFE Lite path. Only the PHY timer root and
+ * two PHY branches depend on the input. Offsets from camcc-canoe. */
+static uint32_t rx_root_cmd(unsigned i, bool rear)
+{
+	return rear && rx_roots[i].cmd == 0x20044U ? 0x20064U : rx_roots[i].cmd;
+}
+
+/* CAMCC branch offsets relative to 0x20000. */
 static const uint16_t rx_branches[] = {
 	0x136c, 0x12e4, 0x12f8, 0x116c, 0x1330, 0x119c,
 	0x115c, 0x1198, 0x1188, 0x0060, 0x005c,
 };
+static uint32_t rx_gate(unsigned i, bool rear)
+{
+	const uint32_t off = 0x20000U + rx_branches[i];
+	if (rear && off == 0x20060U) return 0x20080U;
+	if (rear && off == 0x2005cU) return 0x2007cU;
+	return off;
+}
+
 #define RX_BRANCH_COUNT (sizeof(rx_branches) / sizeof(rx_branches[0]))
 #define RX_GCC_HF (1U << 10)
 #define RX_BRANCH(i) (1U << (11U + (i)))
@@ -388,12 +417,13 @@ baldur_cam_rx_disable(const struct baldur_cam_clk_ops *o, struct baldur_cam_clk_
 {
 	for (unsigned i = RX_BRANCH_COUNT; i-- > 0;) {
 		if (st->owned_mask & RX_BRANCH(i)) {
-			cbcr_off(o, false, 0x20000U + rx_branches[i]);
+			cbcr_off(o, false, rx_gate(i, st->rear));
 			st->owned_mask &= ~RX_BRANCH(i);
 		}
 	}
 	for (unsigned i = BALDUR_CAM_RX_ROOT_COUNT; i-- > 0;) {
-		restore_rcg2(o, rx_roots[i].cmd, rx_roots[i].cmd + 4, rx->cfg[i], &rx->saved[i]);
+		const uint32_t cmd = rx_root_cmd(i, st->rear);
+		restore_rcg2(o, cmd, cmd + 4, rx->cfg[i], &rx->saved[i]);
 	}
 	if (rx->pll_owned) {
 		void *p = o->ctx;
@@ -433,7 +463,7 @@ baldur_cam_rx_enable(const struct baldur_cam_clk_ops *o, struct baldur_cam_clk_s
 		goto fail;
 	}
 	for (unsigned i = 0; i < BALDUR_CAM_RX_ROOT_COUNT; ++i) {
-		uint32_t off = rx_roots[i].cmd;
+		uint32_t off = rx_root_cmd(i, st->rear);
 		err = BALDUR_CAM_CLK_ERR_RX_ROOT;
 		if (set_rcg2(o, off, off + 4, rx_roots[i].cfg, &rx->cfg[i], &rx->saved[i], st)) goto fail;
 		uint32_t cfg = o->camcc_rd32(o->ctx, off + 4);
@@ -445,7 +475,7 @@ baldur_cam_rx_enable(const struct baldur_cam_clk_ops *o, struct baldur_cam_clk_s
 	}
 	err = BALDUR_CAM_CLK_ERR_RX_GATE;
 	for (unsigned i = 0; i < RX_BRANCH_COUNT; ++i) {
-		if (enable_branch(o, false, 0x20000U + rx_branches[i], RX_BRANCH(i), st)) goto fail;
+		if (enable_branch(o, false, rx_gate(i, st->rear), RX_BRANCH(i), st)) goto fail;
 	}
 	return BALDUR_CAM_CLK_OK;
 fail:

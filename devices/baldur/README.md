@@ -25,7 +25,9 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R176u1](records/2026-12-28-r176u1.md) A840 启动档位表与带宽表传输核对通过。三轮息屏唤醒和混合负载共 85 次，TCS1 的 GX 档位编码均与请求一致。GMU 内部表未读到有效行数，完整 GX 断电仍待验证。
+**最近一次真机验证**　[R176v2](records/2026-12-28-r176v2.md) 后摄 S5KJNS 已支持 4080×3072 RAW10 内部彩条。17 次 CoreMedia 采集中，后摄 1734 帧合计 30.060 帧/秒，前摄 738 帧合计 30.260 帧/秒。SS3 唤醒后可切换。实景和系统相机仍待接入。
+
+**R176u1 记录**　[R176u1](records/2026-12-28-r176u1.md) A840 启动档位表与带宽表传输核对通过。三轮息屏唤醒和混合负载共 85 次，TCS1 的 GX 档位编码均与请求一致。GMU 内部表未读到有效行数，完整 GX 断电仍待验证。
 
 **R176t 记录**　[R176t](records/2026-12-27-r176t.md) 原厂 Gunyah 双核 Linux 实机通过。158 次启动中双核 101 次、单核 57 次，全部回收。双进程计算 42 组中双核快 41 组。物理 EL2 仍由 Gunyah 管理。
 
@@ -646,7 +648,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R176u1](records/2026-12-28-r176u1.md) A840 acknowledged both HFI tables and the ring contents matched. The GX code in TCS1 matched all 85 request samples. Internal GMU table counts were unavailable. Full GX power collapse remains unverified.
+**Last device test**　[R176v2](records/2026-12-28-r176v2.md) S5KJNS rear sensor bars now reach Core Media through 4080×3072 RAW10. Across 17 sessions, the rear path delivered 1,734 frames at 30.060 fps and the front path delivered 738 at 30.260 fps. Both worked after SS3. Live capture and system camera integration remain open.
+
+**R176u1 baseline**　[R176u1](records/2026-12-28-r176u1.md) A840 acknowledged both HFI tables and the ring contents matched. The GX code in TCS1 matched all 85 request samples. Internal GMU table counts were unavailable. Full GX power collapse remains unverified.
 
 **R176t baseline**　[R176t](records/2026-12-27-r176t.md) Stock Gunyah ran 101 dual-vCPU and 57 single-vCPU Linux guests on Y700. All 158 shut down and released their resources. Two vCPUs finished sooner in 41 of 42 paired runs of a two-process workload.
 
