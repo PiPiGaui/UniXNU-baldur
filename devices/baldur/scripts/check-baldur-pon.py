@@ -748,7 +748,8 @@ static bool wrongIrq;
 static unsigned activeRegions, failAt;
 static BaldurLinuxPool pool;
 static bool failTx;
-static unsigned peerCase;
+static unsigned peerCase, wakeOpen, wakeClose;
+static uint32_t primaryIrq = 994, secondaryIrq = 995;
 static uint8_t assembly[804];
 static size_t assembled;
 static uint32_t notification;
@@ -848,6 +849,7 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
             r.header.type = 4;
             memcpy(p,&r.header,8);
             p[16] = 0x67;
+            memcpy(p+28,&primaryIrq,4);
             *received = 48;
             return 0;
         }
@@ -859,11 +861,13 @@ static int transfer(bool send, uint64_t channel, void *buf, size_t n, size_t *re
             // Secondary before primary. The primary cap is in the continuation.
             p[192] = 4; p[200] = peerCase == 2 ? 0 : 1;
             p[204] = peerCase == 3 ? 0x67 : 0x68;
+            memcpy(p+216,&secondaryIrq,4);
         }
     }
     return 0;
 }
-static int run(uint64_t cap, uint32_t *state) {
+static int run(uint64_t cap, uint32_t *state, BaldurVcpuTiming *timing) {
+    assert(timing == (cap == 0x68 ? &probe.peer.timing : &probe.timing));
     if (cap == 0x68) {
         assert(probe.smp && alive && isShared);
         if (peerCase == 5) return -1;
@@ -981,6 +985,17 @@ static void unpin(BaldurGuestRam *) {
     inUse = --activeRegions != 0;
 }
 static void check() {
+    BaldurVcpuTiming timing = {};
+    assert(timing.delayNs(200, 200, 19200000) == 0);
+    assert(timing.delayNs(199, 200, 19200000) == 0);
+    assert(timing.delayNs(201, 200, 19200000) == 53);
+    assert(timing.delayNs(2600, 200, 19200000) == 125000);
+    assert(timing.delayNs(9800, 200, 19200000) == 500000);
+    assert(timing.delayNs(19400, 200, 19200000) == 1000000);
+    assert(timing.delayNs(UINT64_MAX, 0, 19200000) == 1000000);
+    assert(timing.delayNs(1, 0, 0) == 1000000);
+    assert(timing.delayNs(1, 0, UINT64_MAX) == 1000000);
+    assert(timing.timed == 9 && timing.expired == 2 && timing.shortened == 3);
     const BaldurRmOps ops = {transfer,run,alloc,unpin,[](const void *, size_t) {assert(!isShared);},
                              [](bool receive) {if (receive) ++rxWaits;},
                              []() -> uint64_t {static uint64_t us; return ++us;},&pool,
@@ -988,6 +1003,22 @@ static void check() {
                                  if (peerCase == 4) return EAGAIN;
                                  peer->execute(run, [](bool){});
                                  return 0;
+                             },
+                             [](BaldurVcpuTiming &main, BaldurVcpuTiming *peer, bool enable) {
+                                 static uint32_t seq[2];
+                                 assert(alive && isShared);
+                                 assert(&main == &probe.timing && !main.secondary);
+                                 assert((peer != nullptr) == probe.smp);
+                                 if (enable) { assert(wakeOpen == wakeClose); ++wakeOpen; }
+                                 else { assert(wakeOpen == wakeClose+1); ++wakeClose; }
+                                 main.signal = main.virq && enable ? seq : nullptr;
+                                 if (peer) {
+                                     assert(peer->secondary && (enable || peerCase == 4 || probe.peer.done));
+                                     peer->signal = peer->virq && enable ? seq+1 : nullptr;
+                                     assert(peer->waitInRun(2) == (peer->signal != nullptr));
+                                 }
+                                 assert(main.waitInRun(1) == (main.signal != nullptr));
+                                 assert(!main.waitInRun(2) && main.waitInRun(8) && !main.waitInRun(3));
                              }};
     char status[512];
     auto test = [&](int mode) {return probe.execute(ops,queues,mode,status,sizeof(status));};
@@ -1082,10 +1113,22 @@ static void check() {
     job.in.flags = BALDUR_LINUX_SMP;
     assert(!boot() && probe.peer.runs == 3 && probe.peer.active == 1 && probe.peer.done);
     assert(!probe.peer.cap && !inUse && !isShared && !alive && probe.verified);
+    assert(probe.timing.virq == 994 && probe.peer.timing.virq == 995 && !probe.timing.signal);
+    assert(wakeOpen == 2 && wakeClose == wakeOpen);
+    job.in.flags |= BALDUR_VM_POLL;
+    assert(!boot() && wakeOpen == 2 && wakeClose == 2);
+    job.in.flags = BALDUR_LINUX_SMP;
+    secondaryIrq = primaryIrq;
+    assert(!boot() && !probe.timing.virq && !probe.peer.timing.virq);
+    primaryIrq = 993; secondaryIrq = 1020;
+    assert(!boot() && !probe.timing.virq && !probe.peer.timing.virq);
+    primaryIrq = 994; secondaryIrq = 995;
     for (peerCase = 1; peerCase <= 5; ++peerCase) {
+        assert(wakeOpen == wakeClose);
         assert(boot() == (peerCase <= 3 ? ENODEV : (peerCase == 4 ? EAGAIN : EIO)));
         assert(!inUse && !alive && !isShared && allocations == releases && !probe.verified);
     }
+    assert(wakeOpen == wakeClose && !probe.timing.signal && !probe.peer.timing.signal);
     peerCase = 0;
     job.in.flags = 0;
     failAt = 6;

@@ -28,19 +28,49 @@ struct BaldurLinuxPool {
 	}
 };
 
+// Per proxy, including the secondary while it owns its vCPU. Gunyah
+// VCPU_RUN state 8 supplies an absolute system counter deadline in x4.
+// Keep a one-poll upper bound even with the proxy wake IRQ installed.
+struct BaldurVcpuTiming {
+	uint32_t timed, expired, shortened, waitIrq, blocked;
+	uint32_t virq, route, irqs, wakes, races, timeouts;
+	uint32_t *signal;
+	bool secondary;
+
+	bool waitInRun(uint32_t state) const
+	{
+		return state == 8 || (signal && (state == 1 || (secondary && state == 2)));
+	}
+
+	uint32_t delayNs(uint64_t deadline, uint64_t now, uint64_t hz)
+	{
+		++timed;
+		const uint32_t pollNs = 1000000U;
+		if (!hz || hz > UINT32_MAX) return pollNs;
+		if (deadline <= now) { ++expired; return 0; }
+		const uint64_t delta = deadline - now;
+		if (delta >= (hz + 999U) / 1000U) return pollNs;
+		// The bound above also keeps the product within 64 bits.
+		const uint32_t ns = static_cast<uint32_t>((delta * 1000000000ULL + hz - 1) / hz);
+		if (ns < pollNs) ++shortened;
+		return ns;
+	}
+};
+
 // CPU1 is initially powered off. It may transition through PSCI CPU_ON
 // and CPU_OFF more than once. Only CPU0 and RM decide when the VM exits.
 // The worker touches no RM queue, memory parcel or user buffer.
 struct BaldurRmSecondary {
 	uint64_t cap;
 	uint32_t runs, active, state, stop, done;
+	BaldurVcpuTiming timing;
 	int rc, error;
 
-	void execute(int (*run)(uint64_t, uint32_t *), void (*pause)(bool))
+	void execute(int (*run)(uint64_t, uint32_t *, BaldurVcpuTiming *), void (*pause)(bool))
 	{
 		while (!__atomic_load_n(&stop, __ATOMIC_ACQUIRE)) {
 			++runs;
-			rc = run(cap, &state);
+			rc = run(cap, &state, &timing);
 			if (rc) { error = EIO; break; }
 			if (state == 0x100) break;
 			if (state != 0 && state != 1 && state != 2 && state != 3 && state != 8) {
@@ -48,7 +78,7 @@ struct BaldurRmSecondary {
 				break;
 			}
 			if (state != 2) ++active;
-			if (state) pause(false);
+			if (state && !timing.waitInRun(state)) pause(false);
 		}
 		// Last access. The owner joins us before any stop/reset/reclaim.
 		__atomic_store_n(&done, 1U, __ATOMIC_RELEASE);
@@ -57,7 +87,7 @@ struct BaldurRmSecondary {
 
 struct BaldurRmOps {
 	int (*transfer)(bool, uint64_t, void *, size_t, size_t *, bool);
-	int (*run)(uint64_t, uint32_t *);
+	int (*run)(uint64_t, uint32_t *, BaldurVcpuTiming *);
 	int (*allocate)(BaldurGuestRam *, size_t);
 	void (*free)(BaldurGuestRam *);
 	void (*sync)(const void *, size_t);
@@ -65,6 +95,7 @@ struct BaldurRmOps {
 	uint64_t (*nowUs)();
 	BaldurLinuxPool *pool;
 	int (*startSecondary)(BaldurRmSecondary *);
+	void (*wakeRoutes)(BaldurVcpuTiming &, BaldurVcpuTiming *, bool);
 };
 
 /* One transaction at a time under gBaldurRmLock. Keep ownership and the
@@ -83,6 +114,7 @@ struct BaldurRmProbe {
 	uint32_t handle, input;
 	uint64_t vcpu;
 	BaldurRmSecondary peer;
+	BaldurVcpuTiming timing;
 	bool smp;
 	bool shared, running, resetNeeded, exited, resetDone, resetFailed;
 	int firstError;
@@ -208,7 +240,7 @@ struct BaldurRmProbe {
 		return v;
 	}
 
-	bool findVcpu()
+	bool findVcpu(const BaldurRmInfo &rm)
 	{
 		// 4-byte count, packed 44-byte entries, cap_id at +12.
 		resourceCount = word();
@@ -223,10 +255,18 @@ struct BaldurRmProbe {
 			uint64_t id;
 			memcpy(&id, p + 12, 8);
 			if (id == UINT64_MAX) return false;
+			// The resource carries the absolute wake INTID at offset 24.
+			// A missing or unusable IRQ leaves the polling path intact.
+			uint32_t irq;
+			memcpy(&irq, p + 24, 4);
+			if (irq >= 32 && irq <= 1019 && irq != rm.rx_irq && irq != rm.tx_irq)
+				(label ? peer.timing : timing).virq = irq;
 			if (label) peer.cap = id;
 			else vcpu = id;
 			matches |= 1U << label;
 		}
+		if (smp && timing.virq == peer.timing.virq) timing.virq = peer.timing.virq = 0;
+		peer.timing.secondary = true;
 		return smp ? (matches == 3 && vcpu != peer.cap) : matches == 1;
 	}
 
@@ -420,7 +460,7 @@ struct BaldurRmProbe {
 			*where = "resources";
 			rc = rpc(kBaldurRmResources);
 			if (!rc) {
-				if (!findVcpu()) return ENODEV;
+				if (!findVcpu(rm)) return ENODEV;
 				phase = mode >= 5 ? Start : Reset;
 			}
 			break;
@@ -445,14 +485,14 @@ struct BaldurRmProbe {
 					break;
 				}
 				++runs;
-				runRc = ops.run(vcpu, &runState);
+				runRc = ops.run(vcpu, &runState, &timing);
 				if (runRc) { rc = EIO; break; }
 				if (runState == 0x100 || runState == 2) { rc = 0; break; }
 				if (runState != 0 && runState != 1 && runState != 3 && runState != 8) {
 					rc = EIO;
 					break;
 				}
-				if (runState) ops.pause(false);
+				if (runState && !timing.waitInRun(runState)) ops.pause(false);
 			}
 			if (smp) {
 				__atomic_store_n(&peer.stop, 1U, __ATOMIC_RELEASE);
@@ -536,7 +576,13 @@ struct BaldurRmProbe {
 		while (phase != Idle) {
 			const auto from = phase;
 			const uint64_t start = ops.nowUs();
+			// The route is active only while RM owns a running Linux guest.
+			// Run joins the secondary on every path, including failures.
+			const bool routes = from == Run && mode == 9 && ops.wakeRoutes &&
+			                    !(app->in.flags & BALDUR_VM_POLL);
+			if (routes) ops.wakeRoutes(timing, smp ? &peer.timing : nullptr, true);
 			rc = advance(ops, rm, &step);
+			if (routes) ops.wakeRoutes(timing, smp ? &peer.timing : nullptr, false);
 			// Charge retries to the original phase, excluding time in
 			// userspace between a timeout and the matching retry.
 			phaseUs[from] += static_cast<uint32_t>(ops.nowUs() - start);

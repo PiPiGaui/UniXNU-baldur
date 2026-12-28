@@ -992,10 +992,86 @@ static int rmQueue (bool send, uint64_t channel, void *data, size_t bytes, size_
   return static_cast<int> (response.x0);
 }
 
+// Each proxy can signal WFI completion before the next poll. SPI
+// registrations live until shutdown. The ISR only sees this static
+// sequence, never the transaction or the worker that may have exited.
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked);
+struct RmVcpuSource {
+  uint32_t intid, route, sequence;
+};
+static RmVcpuSource rmSources[2];
+static bool rmWakeEnabled = true;
+
+// Read or changed under gBaldurRmLock.
+extern "C" int baldur_vm_wake_irq (int value)
+{
+  if (value >= 0) rmWakeEnabled = value != 0;
+  return rmWakeEnabled ? 1 : 0;
+}
+
+static void rmVcpuSignal (void *context)
+{
+  auto *seq = static_cast<uint32_t *> (context);
+  __atomic_fetch_add (seq, 1U, __ATOMIC_RELEASE);
+  thread_wakeup (reinterpret_cast<event_t> (seq));
+}
+
+static void rmVcpuRoute (BaldurVcpuTiming &t, bool enable)
+{
+  if (!enable) {
+    if (t.signal) {
+      armcpu_spi_mask (t.virq, true);
+      t.irqs = __atomic_load_n (t.signal, __ATOMIC_ACQUIRE) - t.irqs;
+      t.signal = nullptr;
+    }
+    return;
+  }
+  if (!rmWakeEnabled || !t.virq ||
+      (t.virq >= kIpiSpiBase && t.virq < kIpiSpiBase + 8U)) return;
+  // Match by interrupt rather than by CPU so a change in RM ordering
+  // reuses the existing exclusive route. Never grow beyond two slots.
+  RmVcpuSource *source = nullptr;
+  for (auto &s : rmSources) {
+    if (s.intid == t.virq) { source = &s; break; }
+    if (!s.intid && !source) source = &s;
+  }
+  if (!source) return;
+  if (!source->intid) {
+    if (armcpu_spi_attach (t.virq, true, rmVcpuSignal, &source->sequence, &source->route, nullptr)) return;
+    source->intid = t.virq;
+  } else if (armcpu_spi_mask (t.virq, false)) return;
+  t.route = source->route;
+  if ((t.route & 6U) != 6U) { armcpu_spi_mask (t.virq, true); return; }
+  t.signal = &source->sequence;
+  t.irqs = __atomic_load_n (t.signal, __ATOMIC_ACQUIRE);
+}
+
+static void rmVcpuRoutes (BaldurVcpuTiming &primary, BaldurVcpuTiming *secondary, bool enable)
+{
+  rmVcpuRoute (primary, enable);
+  if (secondary) rmVcpuRoute (*secondary, enable);
+}
+
+static void rmVcpuWait (BaldurVcpuTiming &t, uint32_t before, uint32_t ns)
+{
+  if (!ns) return;
+  const event_t event = t.signal ? reinterpret_cast<event_t> (t.signal) : reinterpret_cast<event_t> (&t);
+  if (assert_wait_timeout (event, THREAD_UNINT, ns, 1) != THREAD_WAITING) return;
+  if (t.signal && __atomic_load_n (t.signal, __ATOMIC_ACQUIRE) != before) {
+    ++t.races;
+    clear_wait (current_thread (), THREAD_AWAKENED);
+    return;
+  }
+  if (thread_block (THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++t.timeouts;
+  else ++t.wakes;
+}
+
 // Donate this timeslice to one proxy vCPU supplied by RM. No MMIO
 // emulation or caller-supplied resume registers.
-static int rmVcpuRun (uint64_t cap, uint32_t *state)
+static int rmVcpuRun (uint64_t cap, uint32_t *state, BaldurVcpuTiming *timing)
 {
+  // Sample before HVC. An edge before wait registration must not be lost.
+  const uint32_t before = timing->signal ? __atomic_load_n (timing->signal, __ATOMIC_ACQUIRE) : 0;
   register uint64_t x0 __asm__ ("x0") = 0xc6008065U;
   register uint64_t x1 __asm__ ("x1") = cap;
   register uint64_t x2 __asm__ ("x2") = 0;
@@ -1005,6 +1081,14 @@ static int rmVcpuRun (uint64_t cap, uint32_t *state)
   __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5)
                     : : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
   *state = static_cast<uint32_t> (x1);
+  if (x0 == 0) {
+    if (*state == 1) ++timing->waitIrq;
+    if (*state == 3) ++timing->blocked;
+    if (timing->waitInRun (*state)) {
+      const uint32_t ns = *state == 8 ? timing->delayNs (x4, counter (), gCounterHz) : 1000000U;
+      rmVcpuWait (*timing, before, ns);
+    }
+  }
   return static_cast<int> (x0);
 }
 
@@ -1098,7 +1182,7 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
               rmProbe.released ? 0U : rmProbe.guest, rmProbe.ram.owner ? 1U : 0U);
     return ENODEV;
   }
-  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs, &rmPool, rmStartSecondary };
+  const BaldurRmOps ops = { rmQueue, rmVcpuRun, rmAllocate, rmFree, cleanToMemory, rmPause, rmNowUs, &rmPool, rmStartSecondary, rmVcpuRoutes };
   rmRxBegin (rm, job && (job->in.flags & BALDUR_VM_POLL));
   const uint32_t before = __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE);
   const bool vote = job && !(job->in.flags & BALDUR_VM_NO_FLOOR) &&
@@ -1110,16 +1194,24 @@ static int rmInvoke (int mode, char *b, size_t cap, BaldurVmJob *job)
   if (used < cap) {
     using P = BaldurRmProbe;
     const auto *us = rmProbe.phaseUs;
+    const auto &t = rmProbe.timing;
+    const auto &p = rmProbe.peer.timing;
     snprintf (b + used, cap - used, " rx_intid=%u rx_route=%x rx_irqs=%u rx_wait=%u rx_race=%u rx_to=%u"
               " vm_floor=%u id_us=%u prep_us=%u share_us=%u config_us=%u init_us=%u start_us=%u"
-              " run_us=%u exit_us=%u reset_us=%u reclaim_us=%u release_us=%u",
+              " run_us=%u exit_us=%u reset_us=%u reclaim_us=%u release_us=%u"
+              " timer=%u/%u/%u wait_irq=%u blocked=%u timer1=%u/%u/%u wait_irq1=%u blocked1=%u"
+              " vcpu_irq=%u/%x/%u/%u/%u/%u vcpu_irq1=%u/%x/%u/%u/%u/%u",
               rmRx.enabled ? rmRx.intid : 0U, rmRx.route,
               __atomic_load_n (&rmRxSequence, __ATOMIC_ACQUIRE) - before,
               rmRx.waits, rmRx.races, rmRx.timeouts, vote ? 1U : 0U,
               us[P::Query] + us[P::Allocate], rmProbe.prepareUs, us[P::Share] - rmProbe.prepareUs,
               us[P::Configure], us[P::Init], us[P::Resources] + us[P::Start], us[P::Run],
               us[P::WaitExit] + us[P::Stop] + us[P::WaitStop], us[P::Reset] + us[P::WaitReset],
-              us[P::Reclaim], us[P::Release]);
+              us[P::Reclaim], us[P::Release],
+              t.timed, t.expired, t.shortened, t.waitIrq, t.blocked,
+              p.timed, p.expired, p.shortened, p.waitIrq, p.blocked,
+              t.virq, t.route, t.irqs, t.wakes, t.races, t.timeouts,
+              p.virq, p.route, p.irqs, p.wakes, p.races, p.timeouts);
   }
   return rc;
 }
