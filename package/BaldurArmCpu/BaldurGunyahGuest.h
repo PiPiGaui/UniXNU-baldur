@@ -210,25 +210,154 @@ static constexpr uint32_t kBaldurGuestTask[] = {
 	0x17ffffffU, // b .-4
 };
 
+/* Mode 7. Use only the virtual distributor and redistributor described
+ * by the guest DT (0x08000000 and 0x080a0000). The guest enables only
+ * its own virtual timer PPI 27. No host interrupt state is changed.
+ * Finite polling observes the return from the handler, never ISTATUS.
+ * Vector 5 is IRQ taken from the current EL using SP_EL1. */
+static constexpr uint32_t kBaldurGuestIrq[] = {
+	0x14000003U, // b entry
+	0x1400004cU, // b on_irq
+	0x14000046U, // b poweroff
+	// entry
+	0x10000009U, // adr x9,.
+	0xd1003129U, // sub x9,x9,#12
+	0xd5034fdfU, // msr daifset,#15
+	0xd50041bfU, // msr spsel,#1
+	0x91200130U, // add x16,x9,#2048
+	0xd518c010U, // msr vbar_el1,x16
+	0xd5033fdfU, // isb
+	0x91401129U, // add x9,x9,#4,lsl #12
+	0xd538424aU, // mrs x10,CurrentEL
+	0xb900052aU, // str w10,[x9,#4]
+	0xd53be00aU, // mrs x10,cntfrq_el0
+	0xb9000d2aU, // str w10,[x9,#12]
+	0x52800021U, // mov w1,#1
+	0xd518cca1U, // msr icc_sre_el1,x1
+	0xd5033fdfU, // isb
+	0x52a10002U, // mov w2,#0x08000000
+	0x52a10143U, // mov w3,#0x080a0000
+	0x52a10164U, // mov w4,#0x080b0000
+	0xb9401465U, // ldr w5,[x3,#20]
+	0x121e78a5U, // bic w5,w5,#2
+	0xb9001465U, // str w5,[x3,#20]
+	0xd5033f9fU, // dsb sy
+	0x52a00026U, // mov w6,#0x10000
+	// wake
+	0xb9401465U, // ldr w5,[x3,#20]
+	0x36100085U, // tbz w5,#2,ready
+	0x710004c6U, // subs w6,w6,#1
+	0x54ffffa1U, // b.ne wake
+	0x1400002aU, // b poweroff
+	// ready
+	0x52a10006U, // mov w6,#0x08000000
+	0xb9408085U, // ldr w5,[x4,#128]
+	0x2a0600a5U, // orr w5,w5,w6
+	0xb9008085U, // str w5,[x4,#128]
+	0x52801005U, // mov w5,#0x80
+	0x39106c85U, // strb w5,[x4,#0x41b]
+	0xb9010086U, // str w6,[x4,#256]
+	0xb9400045U, // ldr w5,[x2]
+	0x321f00a5U, // orr w5,w5,#2
+	0xb9000045U, // str w5,[x2]
+	0xd5033f9fU, // dsb sy
+	0xb9400045U, // ldr w5,[x2]
+	0xb9002925U, // str w5,[x9,#40]
+	0xb9410085U, // ldr w5,[x4,#256]
+	0xb9002d25U, // str w5,[x9,#44]
+	0x52801fe2U, // mov w2,#255
+	0xd5184602U, // msr icc_pmr_el1,x2
+	0xd518cc9fU, // msr icc_ctlr_el1,xzr
+	0xd518cce1U, // msr icc_igrpen1_el1,x1
+	0xd5033fdfU, // isb
+	0x5280000fU, // mov w15,#0
+	0x52800011U, // mov w17,#0
+	0x52a00212U, // mov w18,#0x100000
+	0xd53be04dU, // mrs x13,cntvct_el0
+	0x914005aeU, // add x14,x13,#1,lsl #12
+	0xd51be34eU, // msr cntv_cval_el0,x14
+	0xd51be321U, // msr cntv_ctl_el0,x1
+	0xd5033fdfU, // isb
+	0xd50342ffU, // msr daifclr,#2
+	// wait_irq
+	0x35000071U, // cbnz w17,resumed
+	0x71000652U, // subs w18,w18,#1
+	0x54ffffc1U, // b.ne wait_irq
+	// resumed
+	0xd50342dfU, // msr daifset,#2
+	0xd51be33fU, // msr cntv_ctl_el0,xzr
+	0xd5033fdfU, // isb
+	0xb9001d31U, // str w17,[x9,#28]
+	0xb940012bU, // ldr w11,[x9]
+	0x0b0f016bU, // add w11,w11,w15
+	0xb900092bU, // str w11,[x9,#8]
+	0xd50b7e29U, // dc civac,x9
+	0xd5033f9fU, // dsb sy
+	// poweroff
+	0x52800100U, // mov w0,#8
+	0x72b08000U, // movk w0,#0x8400,lsl #16
+	0xd4000002U, // hvc #0
+	0xd503207fU, // wfi
+	0x17ffffffU, // b .-4
+	// on_irq
+	0xd538cc0fU, // mrs x15,icc_iar1_el1
+	0xd5033fdfU, // isb
+	0xd53be32cU, // mrs x12,cntv_ctl_el0
+	0xd53be04eU, // mrs x14,cntvct_el0
+	0xd51be33fU, // msr cntv_ctl_el0,xzr
+	0xd5033fdfU, // isb
+	0xcb0d01ceU, // sub x14,x14,x13
+	0xb900112cU, // str w12,[x9,#16]
+	0xb900152eU, // str w14,[x9,#20]
+	0xb900192fU, // str w15,[x9,#24]
+	0xd5384010U, // mrs x16,spsr_el1
+	0x12001210U, // and w16,w16,#31
+	0xb9002130U, // str w16,[x9,#32]
+	0x11000631U, // add w17,w17,#1
+	0x7100063fU, // cmp w17,#1
+	0x54fffd81U, // b.ne poweroff
+	0x71006dffU, // cmp w15,#27
+	0x54fffd41U, // b.ne poweroff
+	0xd518cc2fU, // msr icc_eoir1_el1,x15
+	0xd5033fdfU, // isb
+	0xd69f03e0U, // eret
+};
+
+struct BaldurGuestInterrupt {
+	uint32_t hz, ctl, ticks, iar, count, origin, gicd, enable;
+	bool check(const uint32_t *box, uint32_t input)
+	{
+		hz = box[3]; ctl = box[4]; ticks = box[5];
+		iar = box[6]; count = box[7]; origin = box[8];
+		gicd = box[10]; enable = box[11];
+		return hz && (ctl & 7) == 5 && ticks >= 4096 && iar == 27 &&
+		       count == 1 && origin == 5 && box[2] == input + 27 &&
+		       (enable & (1U << 27)) && (gicd & 2);
+	}
+};
+
 static constexpr uint32_t kGuestVector = 0x800;
 static constexpr uint32_t kGuestInput = kBaldurGuestMailbox + 0x1000;
 static constexpr uint32_t kGuestOutput = kBaldurGuestMailbox + 0x2000;
 static constexpr uint32_t kGuestWords = 1024;
 static_assert(sizeof(kBaldurGuestTask) <= kGuestVector &&
+              sizeof(kBaldurGuestIrq) <= kGuestVector &&
               kGuestVector + 0x800 <= kBaldurGuestMailbox &&
               kGuestOutput + 4 * kGuestWords <= kBaldurGuestDtb, "guest layout");
 
-static inline void baldur_guest_task(uint8_t *data, uint32_t input)
+static inline void baldur_guest_task(uint8_t *data, uint32_t input, bool irq)
 {
-	memcpy(data, kBaldurGuestTask, sizeof(kBaldurGuestTask));
-	// Lower-EL AArch64 sync (offset 0x400) dispatches to the SVC handler.
+	if (irq) memcpy(data, kBaldurGuestIrq, sizeof(kBaldurGuestIrq));
+	else memcpy(data, kBaldurGuestTask, sizeof(kBaldurGuestTask));
+	// Either current EL SPx IRQ (0x280) or lower-EL AArch64 sync (0x400).
 	// All other exceptions take the fixed shutdown path and fail verification.
 	for (uint32_t i = 0; i < 16; ++i) {
 		const uint32_t pc = kGuestVector + 128 * i;
-		const uint32_t target = i == 8 ? 4 : 8;
+		const uint32_t target = i == (irq ? 5U : 8U) ? 4 : 8;
 		const uint32_t insn = 0x14000000U | (((target - pc) >> 2) & 0x03ffffffU);
 		memcpy(data + pc, &insn, sizeof(insn));
 	}
+	if (irq) return;
 	for (uint32_t i = 0; i < kGuestWords; ++i) {
 		uint32_t v = input + i * 3U;
 		memcpy(data + kGuestInput + 4 * i, &v, sizeof(v));

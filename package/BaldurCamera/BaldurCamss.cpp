@@ -596,6 +596,7 @@ struct RawReport {
 	uint16_t bars[8];
 	uint32_t frames, fresh, minUs, maxUs, spanUs, cfa, yuv[8];
 	uint32_t edges, edgeMask, yErr, uvPairs, uvErr, rangeErr;
+	uint8_t pattern;
 	bool held;
 };
 
@@ -603,7 +604,7 @@ static bool rawTestPattern(const QcomCamOps *io, RawReport &s)
 {
 	for (unsigned i = 0; i < 2; ++i) {
 		const uint16_t reg = i ? 0x008c : 0x008d;
-		const uint8_t want = i ? 1U : 0x10U;
+		const uint8_t want = i ? 1U : s.pattern;
 		s.cci = qcom_cam_cci_write_reg(io, 0, 1, 0x31, reg, want, 1);
 		if (s.cci) return false;
 		uint8_t got = 0;
@@ -639,7 +640,8 @@ static bool rawInspect(RawContext &ctx, RawReport &s)
 		for (unsigned j = 0; j < i; ++j) if (s.bars[i] == s.bars[j]) seen = true;
 		if (!seen) ++s.levels;
 	}
-	return s.guard == 0 && s.sampled == 3 && s.levels >= 3;
+	return s.guard == 0 && s.sampled == 3 &&
+	       (s.pattern == 0x10 ? s.levels >= 3 : s.levels == 1);
 }
 
 /* Each completed DMA buffer must overwrite the markers we left before
@@ -785,7 +787,12 @@ static bool rawPreview(RawContext &ctx, RawReport &s)
 			for (unsigned k = 0; k < i; ++k) if (s.yuv[k] == s.yuv[i]) seen = true;
 			if (!seen) ++unique;
 		}
-		if (!rawCompare(a, yuy, s) || unique < 4) rc = -1;
+		if (!rawCompare(a, yuy, s)) rc = -1;
+		if (s.pattern == 0x10) {
+			if (unique < 4) rc = -1;
+		} else if (unique != 1 || !baldur_gc08_primary(s.pattern, s.cfa, s.yuv[0])) {
+			rc = -1;
+		}
 	}
 	IOFreeData(yuy, cap);
 	return rc == 0;
@@ -881,7 +888,10 @@ static bool rawTrial(FrontReceiver &r, const QcomCamOps *io, RawReport &s,
 			s.attachRc = rawAttachLocked(c);
 			baldur_apps_smmu_unlock();
 			ok = s.attachRc == 0;
-			if (ok && mode >= 7) ok = rawCapture(r, c, io, s, step, mode == 8);
+			if (ok && mode >= 7) {
+				s.pattern = baldur_gc08_pattern(mode);
+				ok = s.pattern != 0xff && rawCapture(r, c, io, s, step, mode >= 8);
+			}
 			if (c.attached && !c.keep) {
 				if (!baldur_apps_smmu_lock()) {
 					c.keep = !rawDetachLocked(c);
@@ -984,7 +994,7 @@ baldur_cam_format_status(char *dst, size_t cap)
 extern "C" int
 baldur_cam_trigger_probe(int mode)
 {
-	if (mode < 1 || mode > 8) return EINVAL;
+	if (mode < 1 || mode > 11) return EINVAL;
 	if (__atomic_load_n(&gCam, __ATOMIC_ACQUIRE)) return EBUSY;
 	IOLock *l = getCamPhase1Lock();
 	if (!l) return ENOMEM;
@@ -1171,15 +1181,15 @@ teardown:
 		         raw.bars[0], raw.bars[1], raw.bars[2], raw.bars[3], raw.bars[4], raw.bars[5],
 		         raw.bars[6], raw.bars[7]);
 	}
-	if (mode == 8) {
+	if (mode >= 8) {
 		const size_t pos = strlen(gCamPhase1Status);
 		snprintf(gCamPhase1Status + pos, sizeof(gCamPhase1Status) - pos,
 		         " frames=%u fresh=%u span_us=%u min_us=%u max_us=%u cfa=%08x"
 		         " yuv=%06x/%06x/%06x/%06x/%06x/%06x/%06x/%06x"
-		         " edges=%u edge_mask=%x y_err=%u uv_pairs=%u uv_err=%u range_err=%u",
+		         " edges=%u edge_mask=%x y_err=%u uv_pairs=%u uv_err=%u range_err=%u pat=%x",
 		         raw.frames, raw.fresh, raw.spanUs, raw.minUs, raw.maxUs, raw.cfa, raw.yuv[0],
 		         raw.yuv[1], raw.yuv[2], raw.yuv[3], raw.yuv[4], raw.yuv[5], raw.yuv[6], raw.yuv[7],
-		         raw.edges, raw.edgeMask, raw.yErr, raw.uvPairs, raw.uvErr, raw.rangeErr);
+		         raw.edges, raw.edgeMask, raw.yErr, raw.uvPairs, raw.uvErr, raw.rangeErr, raw.pattern);
 	}
 	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
 	if (IOService *res = IOService::getResourceService()) {

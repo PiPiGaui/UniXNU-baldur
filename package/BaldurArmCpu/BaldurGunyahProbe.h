@@ -42,6 +42,7 @@ struct BaldurRmProbe {
 	uint32_t sharedBytes, reclaimed, released, resourceCount, started;
 	uint32_t runs, runState, exitType, vmStatus, el, value, verified;
 	BaldurGuestResult task;
+	BaldurGuestInterrupt irq;
 	int runRc, tx, rx;
 	uint32_t error, size, other, polls, notifications;
 	BaldurRmHeader pending;
@@ -174,7 +175,7 @@ struct BaldurRmProbe {
 			memcpy(ram.data, &input, sizeof(input));
 		} else {
 			if (!baldur_guest_fdt(ram.data + kBaldurGuestDtb, kBaldurGuestDtBytes)) return EIO;
-			if (mode == 6) baldur_guest_task(ram.data, input);
+			if (mode >= 6) baldur_guest_task(ram.data, input, mode == 7);
 			else memcpy(ram.data, kBaldurGuestText, sizeof(kBaldurGuestText));
 			memcpy(ram.data + kBaldurGuestMailbox, &input, sizeof(input));
 		}
@@ -185,7 +186,7 @@ struct BaldurRmProbe {
 	void verify(const BaldurRmOps &ops)
 	{
 		// Do not touch the parcel between SHARE and acknowledged RECLAIM.
-		uint32_t box[10];
+		uint32_t box[12];
 		auto p = ram.data + (mode == 3 ? 0 : kBaldurGuestMailbox);
 		ops.sync(p, sizeof(box));
 		memcpy(box, p, sizeof(box));
@@ -195,7 +196,7 @@ struct BaldurRmProbe {
 		if (mode == 6) {
 			ops.sync(ram.data + kGuestOutput, kGuestWords * sizeof(uint32_t));
 			result = task.check(ram.data, box, input);
-		}
+		} else if (mode == 7) result = irq.check(box, input);
 		verified = !firstError && box[0] == input && (mode < 5 ?
 		           el == 0 && value == 0 : started && runs && exited &&
 		           el == 4 && result);
@@ -341,7 +342,7 @@ struct BaldurRmProbe {
 	int execute(const BaldurRmOps &ops, const BaldurRmInfo &rm, int requested,
 	            char *buf, size_t cap)
 	{
-		if (requested < 1 || requested > 6 || !buf || !cap) return EINVAL;
+		if (requested < 1 || requested > 7 || !buf || !cap) return EINVAL;
 		if (phase != Idle && requested != mode) return EBUSY;
 		if (phase == Idle) {
 			uint16_t saved = seq;
@@ -389,6 +390,10 @@ struct BaldurRmProbe {
 			snprintf(buf + written, cap - written, " hz=%u ctl=%x ticks=%u svc=%x/%x origin=%x/%x words=%u",
 			         task.hz, task.ctl, task.ticks, task.svc1, task.svc2,
 			         task.origin1, task.origin2, task.matches);
+		if (mode == 7 && written > 0 && static_cast<size_t>(written) < cap)
+			snprintf(buf + written, cap - written,
+			         " hz=%u ctl=%x ticks=%u iar=%u irqs=%u origin=%x gicd=%x enable=%x",
+			         irq.hz, irq.ctl, irq.ticks, irq.iar, irq.count, irq.origin, irq.gicd, irq.enable);
 		return rc;
 	}
 };
