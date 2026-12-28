@@ -1870,6 +1870,17 @@ int main(void) {
     assert(baldur_a840_clock_vote(0x08000000u) == 0x08000001u);
     assert(baldur_a840_clock_vote(0x08000003u) == 0x08000003u);
     assert(baldur_a840_clock_vote(0x88000002u) == 0x88000003u);
+    unsigned votes = 0;
+    for (unsigned i = 0; i < BALDUR_A840_GPUCC_COUNT; ++i) {
+        unsigned bit = baldur_a840_gpucc_order[i];
+        assert(bit < 11 && !(votes & (1u << bit)));
+        votes |= 1u << bit;
+        if (i == 5) assert(votes == 0x707u);
+    }
+    assert(votes == 0x7ffu);
+    assert(baldur_a840_cgc_mode(0) == 0 && baldur_a840_cgc_mode(1) == 0x02220000u);
+    assert(baldur_a840_gbif_gate_off(0x20023001u, 1) == 0x20003001u);
+    assert(baldur_a840_gbif_gate_off(0x20023001u, 0) == 0x20023000u);
     assert(baldur_a840_gx_wait_config(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
 
     uint8_t buf[4096];
