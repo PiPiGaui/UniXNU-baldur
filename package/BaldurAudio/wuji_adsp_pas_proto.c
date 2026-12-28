@@ -91,7 +91,22 @@ wuji_adsp_plan_rpmh(const uint8_t *cmd_db, size_t cmd_db_bytes,
 		QcomRpmhResource r;
 		if (qcom_cmd_db_find(cmd_db, cmd_db_bytes, kBcmNames[i], &r) == QcomRpmhOk) {
 			out->bcm[out->bcm_count++] = r;
+			/* Missing optional resources compact the array. Never infer LP0
+			 * from bcm[0] or release an address shared with another vote. */
+			if (i == 0U) out->lp0_addr = r.address;
+			else if (r.address == out->lp0_addr) out->lp0_addr = 0U;
 		}
 	}
+	if (out->lp0_addr == out->lcx.address || out->lp0_addr == out->lmx.address ||
+	    (out->has_xo && out->lp0_addr == out->xo.address)) out->lp0_addr = 0U;
 	return QcomRpmhOk;
+}
+
+uint32_t
+wuji_adsp_lp0_release_addr(const struct wuji_adsp_rpmh_plan *plan,
+                           uint32_t slave_bits, bool boot_voted)
+{
+	if (!plan || !boot_voted || !(slave_bits & WUJI_ADSP_SMP2P_HANDOVER) ||
+	    (slave_bits & WUJI_ADSP_SMP2P_FATAL)) return 0U;
+	return plan->lp0_addr;
 }

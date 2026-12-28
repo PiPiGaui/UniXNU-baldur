@@ -21,7 +21,8 @@ extern "C" {
 /* SM8850 ADSP BCM vote encoding verified from canoe_v2.dts rproc_ddr/crypto_ddr
  * and live SM8850 silicon bring-up: valid | commit | x=0x400 | y=0x400. */
 #define WUJI_ADSP_BCM_VOTE_ON  ((1U << 30) | (1U << 29) | (0x400U << 14) | 0x400U)
-#define WUJI_ADSP_BCM_VOTE_OFF ((1U << 30) | (1U << 29))
+/* The last command in a zero-bandwidth BCM batch commits with VALID clear. */
+#define WUJI_ADSP_BCM_VOTE_OFF (1U << 30)
 
 /* Shared RPMh DRV2 & AOSS QMP CAS lock owner tag ('ADSP') */
 #define WUJI_ADSP_LOCK_OWNER   0x41445350U
@@ -82,6 +83,7 @@ struct wuji_adsp_rpmh_plan {
 	QcomRpmhResource lmx;
 	QcomRpmhResource xo;
 	QcomRpmhResource bcm[4]; /* LP0, MC0, SH0, SN0 */
+	uint32_t         lp0_addr; /* zero when absent or aliased */
 	uint32_t         lcx_max_idx;
 	uint32_t         lmx_max_idx;
 	uint32_t         xo_max_idx;
@@ -91,6 +93,10 @@ struct wuji_adsp_rpmh_plan {
 
 int wuji_adsp_plan_rpmh(const uint8_t *cmd_db, size_t cmd_db_bytes,
                         struct wuji_adsp_rpmh_plan *out);
+
+/* Only a completed boot request on the LPASS-only path can be retired. */
+uint32_t wuji_adsp_lp0_release_addr(const struct wuji_adsp_rpmh_plan *plan,
+                                    uint32_t slave_bits, bool boot_voted);
 
 #ifdef __cplusplus
 }

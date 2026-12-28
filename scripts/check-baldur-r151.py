@@ -17,9 +17,47 @@ ROOT = Path(__file__).resolve().parents[1]
 
 ADSP_SLEEP_TEST = r"""
 #include <assert.h>
+#include <string.h>
+#include "wuji_adsp_pas_proto.h"
 #include "wuji_qcom_smp2p.h"
 
+static void test_lp0_handover(void) {
+    /* Synthetic cmd-db. Deliberately put MC0 before optional LP0. */
+    static const char names[][8] = {"lcx.lvl", "lmx.lvl", "MC0", "LP0", "SH0", "SN0"};
+    uint8_t db[144 + sizeof(names) / 8 * 24 + 4] = {0};
+    db[4] = 0xdb; db[5] = 0x30; db[6] = 0x03; db[7] = 0x0c;
+    db[8] = 1; db[12] = 6 * 24; db[14] = 6;
+    db[sizeof(db) - 2] = 1;
+    for (unsigned i = 0; i < 6; ++i) {
+        uint8_t *entry = db + 144 + i * 24;
+        memcpy(entry, names[i], 8);
+        entry[16] = (uint8_t)(4 * (i + 1));
+        if (i < 2) entry[20] = 4;
+    }
+    struct wuji_adsp_rpmh_plan plan;
+    const uint32_t handover = WUJI_ADSP_SMP2P_HANDOVER;
+    assert(wuji_adsp_plan_rpmh(db, sizeof(db), &plan) == 0);
+    assert(plan.bcm_count == 4 && plan.lp0_addr == 16);
+    assert(!wuji_adsp_lp0_release_addr(&plan, handover, false));
+    assert(!wuji_adsp_lp0_release_addr(&plan, WUJI_ADSP_SMP2P_READY, true));
+    assert(!wuji_adsp_lp0_release_addr(&plan, handover | WUJI_ADSP_SMP2P_FATAL, true));
+    const uint32_t addr = wuji_adsp_lp0_release_addr(&plan, handover, true);
+    const uint32_t data = WUJI_ADSP_BCM_VOTE_OFF;
+    QcomRscLayout layout = qcom_rsc_layout(0x40300);
+    QcomRpmhWrite cmd[9];
+    assert(qcom_rpmh_active_request(&layout, 1, &addr, &data, 1, cmd, 9) == 9);
+    assert(cmd[3].value == 16 && cmd[4].value == 0x40000000 && cmd[6].value == 1);
+    db[144 + 3 * 24 + 16] = 12; /* aliases MC0 */
+    assert(wuji_adsp_plan_rpmh(db, sizeof(db), &plan) == 0);
+    assert(!wuji_adsp_lp0_release_addr(&plan, handover, true));
+    db[144 + 3 * 24] = 'X'; /* absent, compact list starts with MC0 */
+    assert(wuji_adsp_plan_rpmh(db, sizeof(db), &plan) == 0);
+    assert(plan.bcm_count == 3 && plan.bcm[0].address == 12);
+    assert(!wuji_adsp_lp0_release_addr(&plan, handover, true));
+}
+
 int main(void) {
+    test_lp0_handover();
     QcomSmp2p p = {0};
     uint32_t words[QCOM_SMP2P_ITEM_BYTES / 4] = {0};
     assert(wuji_adsp_sleepstate(&p, 0, 1) < 0);
@@ -2340,12 +2378,15 @@ def main():
         stdin_src=ARMCPU_SLEEP_TEST,
     )
 
-    # 11. LPASS-only AP sleep notification on the original outbound SMEM item.
+    # 11. LPASS boot bandwidth handover and AP sleep notification.
     run_test(
         "adsp_sleep",
         "cc",
         "-std=gnu11",
-        [str(ROOT / "package/BaldurPlatformIpc/BaldurQcomSmp2p.c")],
+        [str(ROOT / "package/BaldurPlatformIpc/BaldurQcomSmp2p.c"),
+         str(ROOT / "package/BaldurPlatformIpc/BaldurQcomRpmh.c"),
+         str(ROOT / "package/BaldurPlatformIpc/BaldurQcomMdt.c"),
+         str(ROOT / "package/BaldurAudio/wuji_adsp_pas_proto.c")],
         [*san, "-I", str(ROOT / "package/BaldurAudio")],
         stdin_src=ADSP_SLEEP_TEST,
     )

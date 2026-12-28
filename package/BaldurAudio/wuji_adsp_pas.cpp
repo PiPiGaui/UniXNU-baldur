@@ -116,6 +116,7 @@ struct AdspRuntime {
 
 	uint32_t          slaveBits;
 	bool              handedOver;
+	bool              bcmVoted;
 	volatile uint32_t pendingEv;
 	volatile uint32_t readySignal;
 
@@ -457,6 +458,12 @@ rscSendPolledTcs1(AdspRuntime *rt, const uint32_t *addrs, const uint32_t *vals, 
 	return rc;
 }
 
+/* One cold boot per runtime. Expose the completed command results without
+ * having the diagnostic reader touch DRV2 or wake a sleeping DSP. */
+static uint32_t gLp0Addr;
+static int gLp0On = -EINPROGRESS;
+static int gLp0Off = -EINPROGRESS;
+
 int
 voteProxyRails(AdspRuntime *rt, uint32_t lcxIdx, uint32_t lmxIdx, bool enableBcm)
 {
@@ -472,6 +479,10 @@ voteProxyRails(AdspRuntime *rt, uint32_t lcxIdx, uint32_t lmxIdx, bool enableBcm
 	int rc = rscSendPolledTcs1(rt, addrs, vals, n);
 	if (rc != 0) return rc;
 
+	if (enableBcm) {
+		__atomic_store_n(&gLp0Addr, rt->rpmhPlan.lp0_addr, __ATOMIC_RELAXED);
+		if (!rt->rpmhPlan.lp0_addr) __atomic_store_n(&gLp0On, -ENOENT, __ATOMIC_RELEASE);
+	}
 	if (enableBcm && rt->rpmhPlan.bcm_count > 0U) {
 		unsigned bn = rt->rpmhPlan.bcm_count;
 		if (bn > 4U) bn = 4U;
@@ -480,7 +491,9 @@ voteProxyRails(AdspRuntime *rt, uint32_t lcxIdx, uint32_t lmxIdx, bool enableBcm
 			vals[i]  = WUJI_ADSP_BCM_VOTE_ON;
 		}
 		/* Best-effort BCM interconnect vote (non-fatal if a board omits one) */
-		(void)rscSendPolledTcs1(rt, addrs, vals, bn);
+		const int bcmRc = rscSendPolledTcs1(rt, addrs, vals, bn);
+		rt->bcmVoted = bcmRc == 0;
+		if (rt->rpmhPlan.lp0_addr) __atomic_store_n(&gLp0On, bcmRc, __ATOMIC_RELEASE);
 	}
 	rt->diag.rpmh_votes = (lcxIdx & 0xFFU) | ((lmxIdx & 0xFFU) << 8) |
 	                      ((uint32_t)rt->rpmhPlan.bcm_count << 16);
@@ -915,7 +928,17 @@ serviceSmp2p(AdspRuntime *rt)
 	}
 	if ((value & WUJI_ADSP_SMP2P_HANDOVER) && !rt->handedOver) {
 		rt->handedOver = true;
-		(void)voteProxyRails(rt, 0U, 0U, false);
+		const int arcRc = voteProxyRails(rt, 0U, 0U, false);
+		/* The remote processor owns its DDR path now. Keep the shared
+		 * MC0, SH0 and SN0 requests intact. Never release on a warm attach. */
+		const uint32_t addr = wuji_adsp_lp0_release_addr(&rt->rpmhPlan, value, rt->bcmVoted);
+		if (addr) {
+			uint32_t release = 1U;
+			(void)PE_parse_boot_argn("baldur-adsp-lp0-release", &release, sizeof(release));
+			const uint32_t data = WUJI_ADSP_BCM_VOTE_OFF;
+			const int rc = arcRc ? arcRc : (release ? rscSendPolledTcs1(rt, &addr, &data, 1U) : -ECANCELED);
+			__atomic_store_n(&gLp0Off, rc, __ATOMIC_RELEASE);
+		}
 		baldur_sleep_proxy_record(kBaldurAdspEnd);
 	}
 }
@@ -1604,6 +1627,15 @@ extern "C" bool
 wuji_adsp_is_ready(void)
 {
 	return wuji_adsp_state() >= (int32_t)WUJI_ADSP_STATE_GLINK;
+}
+
+extern "C" int
+baldur_adsp_lp0_status(char *buf, size_t len)
+{
+	const int off = __atomic_load_n(&gLp0Off, __ATOMIC_ACQUIRE);
+	const int on = __atomic_load_n(&gLp0On, __ATOMIC_ACQUIRE);
+	const uint32_t addr = __atomic_load_n(&gLp0Addr, __ATOMIC_RELAXED);
+	return snprintf(buf, len, " lp0=%08x/%d/%d", addr, on, off);
 }
 
 /* Normal IOPM context, never the IRQ-masked wait loop. The GLINK
