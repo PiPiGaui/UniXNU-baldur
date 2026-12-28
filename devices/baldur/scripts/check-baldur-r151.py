@@ -15,6 +15,40 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+ADSP_SLEEP_TEST = r"""
+#include <assert.h>
+#include "wuji_qcom_smp2p.h"
+
+int main(void) {
+    QcomSmp2p p = {0};
+    uint32_t words[QCOM_SMP2P_ITEM_BYTES / 4] = {0};
+    assert(wuji_adsp_sleepstate(&p, 0, 1) < 0);
+    qcom_smp2p_init_out(&p, words, 0, 2);
+    int master = qcom_smp2p_add_entry(&p, "master-kernel");
+    int state = qcom_smp2p_add_entry(&p, "sleepstate");
+    assert(master == 0 && state == 1);
+    assert(qcom_smp2p_update(&p, master, 0xff, 6) == 1);
+    assert(qcom_smp2p_update(&p, state, 0xff, 0xa5) == 1);
+    assert(wuji_adsp_sleepstate(&p, state, 1) == 1);
+    assert(qcom_smp2p_out_value(&p, state) == 0x10a5);
+    assert(wuji_adsp_sleepstate(&p, state, 1) == 0);
+    assert(wuji_adsp_sleepstate(&p, state, 0) == 1);
+    assert(qcom_smp2p_out_value(&p, state) == 0xa5);
+    assert(wuji_adsp_sleepstate(&p, state, 0) == 0);
+    assert(wuji_adsp_sleepstate(&p, state, 1) == 1);
+    assert(wuji_adsp_sleepstate(&p, -1, 1) < 0);
+    assert(wuji_adsp_sleepstate(&p, QCOM_SMP2P_MAX_ENTRIES, 0) < 0);
+    assert(qcom_smp2p_out_value(&p, state) == 0x10a5);
+    QcomSmp2p view = {.in = words};
+    assert(!qcom_smp2p_check_in(view.in, 2, 0));
+    assert(qcom_smp2p_check_in(view.in, 0, 2) < 0);
+    assert(qcom_smp2p_find_in(&view, "sleepstate") == state);
+    assert(qcom_smp2p_find_in(&view, "missing") < 0);
+    assert(qcom_smp2p_out_value(&p, master) == 6);
+    return 0;
+}
+"""
+
 CPUFREQ_TEST = r"""
 #include <assert.h>
 #include <stdint.h>
@@ -2272,6 +2306,16 @@ def main():
         [],
         [*san, "-I", str(ROOT / "package/BaldurArmCpu")],
         stdin_src=ARMCPU_SLEEP_TEST,
+    )
+
+    # 11. LPASS-only AP sleep notification on the original outbound SMEM item.
+    run_test(
+        "adsp_sleep",
+        "cc",
+        "-std=gnu11",
+        [str(ROOT / "package/BaldurPlatformIpc/BaldurQcomSmp2p.c")],
+        [*san, "-I", str(ROOT / "package/BaldurAudio")],
+        stdin_src=ADSP_SLEEP_TEST,
     )
 
 
