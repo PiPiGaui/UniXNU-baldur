@@ -202,8 +202,11 @@ gpu_spin_us(uint32_t us)
 static uint32_t
 gpu_rd(vm_offset_t b, uint32_t o)
 {
-	uint32_t v = *(volatile uint32_t *)(b + o);
-	__asm__ volatile ("dmb oshld" ::: "memory");
+	/* Keep address updates outside the trapped access. Adjacent SMMU
+	 * reads otherwise become a pre-indexed LDR with writeback. */
+	uint32_t v;
+	__asm__ volatile ("ldr %w0, [%1]\n\tdmb oshld"
+	    : "=r" (v) : "r" (b + o) : "memory");
 	return v;
 }
 
@@ -307,9 +310,8 @@ gpu_dump(vm_offset_t b, uint32_t first, uint32_t end, const char *name)
 static void
 gpu_wr(vm_offset_t b, uint32_t o, uint32_t v)
 {
-	__asm__ volatile ("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)(b + o) = v;
-	__asm__ volatile ("dsb osh" ::: "memory");
+	__asm__ volatile ("dmb oshst\n\tstr %w0, [%1]\n\tdsb osh"
+	    :: "r" (v), "r" (b + o) : "memory");
 }
 
 static uint32_t
@@ -786,6 +788,11 @@ gpu_level4a(void)
 #define GMU_AHB_FENCE_RANGE_0     0x23b11u
 #define GBIF_CX_CONFIG            0x3c00u
 #define GBIF_QSB_SIDE0            0x3c03u
+#define GBIF_HALT                 0x3c45u
+#define GBIF_HALT_ACK             0x3c46u
+#define GPU_RSCC_BASE             (GPU_PA + 0x50000u - GMU_PA)
+static uint32_t gmu_boot_policy, rpmh_before, rpmh_init, rpmh_started, rpmh_gx;
+static uint32_t gbif_before, gbif_init, gbif_started;
 #define GMU_DTCM_BASE             0x10004000u
 #define GMU_CHIPID                0x08020100u
 
@@ -953,7 +960,7 @@ gpu_level5(void)
 	}
 	uint32_t rst = gmu_rd(GMU_CM3_SYSRESET), hfi = gmu_rd(GMU_HFI_CTRL_STATUS);
 	uint32_t tcm = gpu_rd(gpu_gmu, 0x03d9e000u + 0x39u * 4 - GMU_PA);
-	uint32_t rscc = gpu_rd(gpu_gmu, 0x03d50000u + 0x101u * 4 - GMU_PA);
+	uint32_t rscc = gpu_rd(gpu_gmu, GPU_RSCC_BASE + 0x101u * 4);
 	if (rst != 1 || (hfi & 1) || tcm || rscc) {
 		printf("[BALDUR-A840]: GMU not idle in reset (sysreset %u hfi %08x tcm_ret %u rscc %u): stop\n",
 		    rst, hfi, tcm, rscc);
@@ -966,6 +973,12 @@ gpu_level5(void)
 	}
 
 	gpu_step("GMU: FAL veto, firmware, HFI table, configuration");
+	/* Downstream Gen8 initializes the state mailbox before the FAL
+	 * votes while CM3 is still in reset. Only firmware owns it later. */
+	(void)PE_parse_boot_argn("baldur-a840-gmu-init", &gmu_boot_policy, sizeof(gmu_boot_policy));
+	rpmh_before = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
+	if (gmu_boot_policy == 1) gmu_wr(BALDUR_A840_GMU_RPMH_POWER_STATE, 0xf);
+	rpmh_init = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
 	gmu_wr(GMU_CX_FALNEXT_INTF, 1);
 	gmu_wr(GMU_CX_FAL_INTF, 1);
 	bool loaded = gmu_fw_load(fw, fwlen);
@@ -989,6 +1002,12 @@ gpu_level5(void)
 	gpu_wr(gbif, 0, 0x20023000);
 	gpu_wr(gbif, 0, 0x20023000);
 	gmu_wr(GMU_MRC_GBIF_QOS_CTRL, 0x33);
+	/* Clear retained GBIF halt requests before releasing CM3. Keep
+	 * the existing CP bring-up write of zero once GX is accessible. */
+	const uint32_t halt = 4 * (GBIF_HALT - GBIF_CX_CONFIG);
+	gbif_before = gpu_rd(gbif, halt);
+	if (gmu_boot_policy == 1) gpu_wr(gbif, halt, 1u << 3);
+	gbif_init = gpu_rd(gbif, halt);
 	gmu_wr(GMU_SYS_BUS_CONFIG, 1);
 	gmu_wr(GMU_ICACHE_CONFIG, 1);
 	gmu_wr(GMU_DCACHE_CONFIG, 1);
@@ -1015,6 +1034,8 @@ gpu_level5(void)
 
 	gmu_wr(GMU_HFI_CTRL_INIT, 1);
 	r = gpu_poll(gpu_gmu, GMU_REG(GMU_HFI_CTRL_STATUS), 1, 1, 10000, &ok);
+	rpmh_started = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
+	gbif_started = gpu_rd(gbif, halt);
 	printf("[BALDUR-A840]: GMU HFI ctrl status %08x %s\n", r, ok ? "READY" : "NOT READY");
 	const uint32_t *log = (const uint32_t *)gmu_bufs[2].va;
 	flush_dcache64((addr64_t)gmu_bufs[2].pa, 64, TRUE);
@@ -1632,9 +1653,10 @@ gpu_level8(void)
 	 * and IRQ observe is armed (prevents premature IFPC collapse with an empty reglist). */
 	ok = gpu_oob_hold_set(GPU_OOB_HOLD_BOOT, true);
 	uint32_t st = gmu_rd(GMU_PWR_CLK_STATUS);
+	rpmh_gx = gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE);
 	printf("[BALDUR-A840]: OOB GPU_SET %s; GX %s: pwr_clk_status %08x rpmh_power_state %08x ao_host_irq %08x\n",
 	    ok ? "acked" : "NOT ACKED", ok ? "ON" : "still off",
-	    st, gmu_rd(BALDUR_A840_GMU_RPMH_POWER_STATE), gmu_rd(GMU_AO_HOST_INTR_STATUS));
+	    st, rpmh_gx, gmu_rd(GMU_AO_HOST_INTR_STATUS));
 	if (ok) {
 		gpu_step("GPU: RBBM_STATUS");
 		uint32_t gx_gdsc = 0xdeadbeefu, gx_cfg = 0xdeadbeefu;
@@ -1726,7 +1748,6 @@ gpu_level9(void)
 #define CP_INTERRUPT_STATUS_GLOBAL 0x8b5u
 #define CP_INTERRUPT_STATUS_PIPE  0x8b7u
 #define CP_SQE_STATUS_PIPE        0x8bbu
-#define GBIF_HALT                 0x3c45u
 #define RBBM_SECVID_TSB_TRUSTED_BASE 0xf800u
 #define RBBM_SECVID_TSB_TRUSTED_SIZE 0xf802u
 #define RBBM_SECVID_TSB_CNTL      0xf803u
@@ -6882,6 +6903,17 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	}
 	const uint32_t misc_pwr = gmu_rd(0x27883u);
 	const uint32_t gmu_pwr = gmu_rd(GMU_PWR_CLK_STATUS);
+	const uint32_t halt = gr(GBIF_HALT), halt_ack = gr(GBIF_HALT_ACK);
+	/* Gen8 TCS0..9 status, plus RSC sequencer state. These are
+	 * snapshots only. Never program a TCS from the CPU. */
+	const uint32_t busy = gpu_rd(gpu_gmu, GPU_RSCC_BASE + 0x101u * 4);
+	const uint32_t rsc = gpu_rd(gpu_gmu, GPU_RSCC_BASE + 4u * 4);
+	uint32_t ready = 0, invalid = 0;
+	for (unsigned i = 0; i < 10; ++i) {
+		const uint32_t status = gpu_rd(gpu_gmu, GPU_RSCC_BASE + 4u * (0x34au + 0xa8u * i));
+		if (status == UINT32_MAX) invalid |= 1u << i;
+		else if (status & 1u) ready |= 1u << i;
+	}
 	const struct gpu_ifpc_path path = gpu_ifpc_snapshot_path();
 	lck_mtx_unlock(&gpu_oob_lock);
 	const uint32_t ao_intr  = gpu_gmu ? gmu_rd(GMU_AO_HOST_INTR_STATUS) : 0u;
@@ -6909,7 +6941,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    "log=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x "
 	    "path=%u hyst=%x fence_shadow=%x need_fence=%u need_flush=%u save_list=%u range=%08x "
 	    "sub_gdsc=%08x sub_cfg=%08x misc_pwr=%08x gmu_pwr=%08x "
-	    "saved=%u complete=%u pipe_mask=%x slice_mask=%x endpoints=%x/%x final_reg=%x",
+	    "saved=%u complete=%u pipe_mask=%x slice_mask=%x endpoints=%x/%x final_reg=%x "
+	    "init_policy=%u rpmh_boot=%x/%x/%x/%x gbif_boot=%x/%x/%x gbif_live=%x/%x "
+	    "rsc=%x busy=%x tcs_ready=%x invalid=%x",
 	    gx_gdsc, gx_cfg, ao_intr, g2h, fctrl, fst, (unsigned long long)xo4,
 	    gpu_gcc71 ? gpu_rd(gpu_gcc71, GCC_GEMNOC_GFX - GCC_GPU_CFG_AHB + 4u) : 0u,
 	    ph[0], ph[1], ph[2], ph[3], p_sp, p_uche, gx_l8_before, gx_l8_after,
@@ -6917,7 +6951,9 @@ gpu_ifpc_diag_read SYSCTL_HANDLER_ARGS
 	    gl[0], gl[1], gl[2], gl[3], gl[4], gl[5], gl[6], gl[7],
 	    path.sampled, path.hyst, path.fence, path.fence_next, path.flush_next, path.saved_list, path.range,
 	    sub_gdsc, sub_cfg, misc_pwr, gmu_pwr, path.entries, path.complete,
-	    path.pipes, path.slices, path.first, path.last, path.final_reg);
+	    path.pipes, path.slices, path.first, path.last, path.final_reg,
+	    gmu_boot_policy, rpmh_before, rpmh_init, rpmh_started, rpmh_gx,
+	    gbif_before, gbif_init, gbif_started, halt, halt_ack, rsc, busy, ready, invalid);
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

@@ -43,6 +43,7 @@ char PE_builtin_boot_args[] =
     // before SS3, falling back to WFI on a refusal or a short return.
     "platform-sleep=1 platform-sleep-psci=0x0200c354 platform-sleep-wake-after=12 "
     "noidle=1 darkwake=4097 baldur-a840-memnoc=1 baldur-a840-sleep-bw0=1 "
+    "baldur-a840-gmu-init=1 "
 #endif
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
     "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,"

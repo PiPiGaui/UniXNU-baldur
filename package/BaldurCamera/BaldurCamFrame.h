@@ -11,8 +11,14 @@
 #define BALDUR_CAM_HEIGHT 480U
 #define BALDUR_CAM_ROW (2U * BALDUR_CAM_WIDTH)
 #define BALDUR_CAM_FRAMES 32U
+#define BALDUR_CAM_MAX_FRAMES 900U
 struct BaldurCamRequest {
 	uint32_t session, index;
+};
+/* The original eight-byte begin request still selects 32 frames. */
+struct BaldurCamStart {
+	struct BaldurCamRequest id;
+	uint32_t count;
 };
 struct BaldurCamFrame {
 	struct BaldurCamRequest id;
