@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // AV1 Main at 30 fps. See the R176l record for fixture and CRC generation.
-// clang -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations -framework Foundation \
-//   -framework AVFoundation -framework CoreVideo -framework CoreMedia \
-//   -framework VideoToolbox -lz baldur-av1-probe.m -o baldur-av1-probe
-#import <AVFoundation/AVFoundation.h>
+// Build the probe, player and inspection utility with build-baldur-av1.sh.
+#include "baldur-av1-deps.h"
 #import <VideoToolbox/VideoToolbox.h>
 #include <stdatomic.h>
 #include <zlib.h>
@@ -337,11 +335,13 @@ static bool play(AVPlayer *player, AVPlayerItemVideoOutput *output, const Clip *
     return count == clip->count && !invalid && checked == 3;
 }
 
-static bool playerTest(const char *path, const Clip *clip, OSType format, const char *action)
+static bool playerTest(const char *path, const Clip *clip, OSType format, const char *action, bool useView)
 {
     const bool playback = !strcmp(action, "play");
     NSURL *url = [NSURL fileURLWithPath:@(path)];
-    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    __attribute__((objc_precise_lifetime)) BaldurAv1Source *source = useView ? [BaldurAv1Source new] : nil;
+    AVPlayerItem *item = useView ? [source itemAtPath:path] : [AVPlayerItem playerItemWithURL:url];
+    if (!item) return false;
     AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
         (id)kCVPixelBufferPixelFormatTypeKey: @(format),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
@@ -375,11 +375,13 @@ static bool playerTest(const char *path, const Clip *clip, OSType format, const 
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
-        if (argc != 6 || (strcmp(argv[1], "seek") && strcmp(argv[1], "resize") &&
+        const bool useView = argc == 7 && !strcmp(argv[6], "--original");
+        if ((argc != 6 && !useView) || (useView && (!strcmp(argv[1], "seek") || !strcmp(argv[1], "resize"))) ||
+            (strcmp(argv[1], "seek") && strcmp(argv[1], "resize") &&
                           strcmp(argv[1], "locate") && strcmp(argv[1], "play") &&
                           strcmp(argv[1], "direct") && strcmp(argv[1], "all")) ||
             (strcmp(argv[2], "8") && strcmp(argv[2], "10"))) {
-            fprintf(stderr, "usage: baldur-av1-probe seek|resize|locate|play|direct|all 8|10 1080p.mp4 4k.mp4 reference.crc\n");
+            fprintf(stderr, "usage: baldur-av1-probe seek|resize|locate|play|direct|all 8|10 1080p.mp4 4k.mp4 reference.crc [--original]\n");
             return 2;
         }
         setbuf(stdout, NULL);
@@ -394,7 +396,7 @@ int main(int argc, const char *argv[])
                                                      kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
             if (!strcmp(argv[1], "seek") || !strcmp(argv[1], "resize"))
                 ok = run(&small, &large, format, !strcmp(argv[1], "resize"));
-            else ok = playerTest(argv[4], &large, format, argv[1]);
+            else ok = playerTest(argv[4], &large, format, argv[1], useView);
         } else fprintf(stderr, "invalid AV1 clip, timing, sync sample or reference\n");
         for (int i = 0; i < small.count; ++i) if (small.samples[i]) CFRelease(small.samples[i]);
         for (int i = 0; i < large.count; ++i) if (large.samples[i]) CFRelease(large.samples[i]);
