@@ -5,6 +5,16 @@ set -eu
 src=$(cd "$(dirname "$0")" && pwd)
 kernel=$(cd "${1:?pass FreeRTOS-Kernel source directory}" && pwd)
 out=${2:-freertos.elf}
+case "${3:-flat}" in
+    flat) cached=0 ;;
+    cached) cached=1 ;;
+    *) echo 'expected flat or cached' >&2; exit 2 ;;
+esac
+blocks=${4:-8}
+case "$blocks" in
+    ''|0*|*[!0-9]*) echo 'expected a block count from 1 to 128' >&2; exit 2 ;;
+esac
+[ "$blocks" -le 128 ] || exit 2
 port=$kernel/portable/GCC/ARM_AARCH64_SRE
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp"/*.h "$tmp"/*.o && rmdir "$tmp"' EXIT
@@ -19,7 +29,7 @@ for file in "$src/boot.S" "$src/main.c" "$kernel/tasks.c" "$kernel/list.c" "$por
 do
     case "$file" in
         *.S) opts="" ;;
-        "$src/main.c") opts="-mgeneral-regs-only -Wall -Wextra -Werror" ;;
+        "$src/main.c") opts="-DGUEST_CACHED=$cached -DBLOCKS=$blocks -mgeneral-regs-only -Wall -Wextra -Werror" ;;
         *) opts="-mgeneral-regs-only -Wno-asm-operand-widths" ;;
     esac
     clang --target=aarch64-none-elf -DGUEST -Oz -ffreestanding -fno-stack-protector \
