@@ -44,5 +44,5 @@ CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
 # Board archives reached through [kernel] archives (package/Baldur*).
 # build-baldur-armcpu.py replaces the canonical build/armcpu/libArmCpu.a, so it
 # is not listed here.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a -Wl,-force_load,{tree}/build/baldur-source-storage/libBaldurSourceStorage.a -Wl,-force_load,{tree}/build/baldur-platform-ipc/libBaldurPlatformIpc.a -Wl,-force_load,{tree}/build/baldur-a840/libBaldurA840.a -Wl,-force_load,{tree}/build/baldur-dpu-display/libBaldurDpuDisplay.a -Wl,-force_load,{tree}/build/baldur-touch/libBaldurTouch.a -Wl,-force_load,{tree}/build/baldur-usb-dp/libBaldurUsbDp.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a"
 CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1 -DXNU_BALDUR_GOP=1"

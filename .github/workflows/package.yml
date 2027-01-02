@@ -30,13 +30,13 @@ on:
         options: ["m2v", "native"]
         default: "m2v"
       unixnu_ref:
-        description: "UniXNU core ref (pinned to the GopFramebuffer 53f49cd ABI this board's display archive patches)"
+        description: "UniXNU core ref (pinned to the run54 P1 baseline with GopFramebuffer 94af491)"
         type: string
-        # R177p's scripts/build-baldur-gop-display.py transforms the pinned
-        # drivers/GopFramebuffer/NativeLegacyDisplay.cpp from 53f49cd (Dec 19).
-        # Core main later bumped the submodule to 94af491/c24022f/9c23b508 with
+        # The iPadOS 27 P1 scripts/build-baldur-gop-display.py transforms the pinned
+        # drivers/GopFramebuffer/NativeLegacyDisplay.cpp from 94af491 (Dec 25).
+        # Core main later bumped the submodule to c24022f/9c23b508 with
         # failStart() and 4-layer changes that invalidate ~30 patch anchors.
-        default: "8ae737274428b16cd2f53d6148d3fe5086c14837"
+        default: "988d8affbe863b62a4101cef5164b8acfd1e555e"
       uefi_repo:
         description: "Mu-Silicium repository for the board UEFI checkout"
         type: string
