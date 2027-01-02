@@ -75,6 +75,14 @@ archives = [
   "build-baldur-early-console.py",
   "build-baldur-usb-cdc.py",
   "build-baldur-a840.py",
+  # R177p's NativeLegacyDisplay archive calls board hooks defined by these
+  # archives (baldur_dpu_*, baldur_spmi_*, baldur_ufs_boot_update,
+  # baldur_external_attach, baldur_touch_keyboard_overlay, native_ufs_dpu_*).
+  "build-baldur-source-storage.py",
+  "build-baldur-platform-ipc.py",
+  "build-baldur-dpu-display.py",
+  "build-baldur-touch.py",
+  "build-baldur-usb-dp.py",
   "build-baldur-gop-display.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
