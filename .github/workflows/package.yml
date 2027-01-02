@@ -363,6 +363,10 @@ jobs:
           GPU_BACKEND: ${{ inputs.gpu_backend }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
           RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
+          # macos-15 runners top out at Xcode 26.3 (Apple clang 17). UniXNU core
+          # builds append newer warning flags (e.g. -Wno-unnecessary-virtual-specifier)
+          # under -Werror; demote unknown warning options so those flags only warn.
+          CCC_OVERRIDE_OPTIONS: "+-Wno-error=unknown-warning-option"
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             export UNIXNU_LAB_PASSWORD="password"
