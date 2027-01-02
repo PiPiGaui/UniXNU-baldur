@@ -30,9 +30,13 @@ on:
         options: ["m2v", "native"]
         default: "m2v"
       unixnu_ref:
-        description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
+        description: "UniXNU core ref (pinned to the GopFramebuffer 53f49cd ABI this board's display archive patches)"
         type: string
-        default: ""
+        # R177p's scripts/build-baldur-gop-display.py transforms the pinned
+        # drivers/GopFramebuffer/NativeLegacyDisplay.cpp from 53f49cd (Dec 19).
+        # Core main later bumped the submodule to 94af491/c24022f/9c23b508 with
+        # failStart() and 4-layer changes that invalidate ~30 patch anchors.
+        default: "8ae737274428b16cd2f53d6148d3fe5086c14837"
       uefi_repo:
         description: "Mu-Silicium repository for the board UEFI checkout"
         type: string
@@ -222,6 +226,13 @@ jobs:
               ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
             ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+            # llvm-as is the one keg-only LLVM tool the build invokes from PATH on arm64;
+            # expose just that symlink (no clang shadowing) via ~/.local/bin.
+            ln -sf "$LLVM_PREFIX/bin/llvm-as" "$LOCAL_BIN/llvm-as"
+            {
+              echo "$LOCAL_BIN"
+            } >> "$GITHUB_PATH"
+            export PATH="$LOCAL_BIN:$PATH"
           fi
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -334,6 +345,11 @@ jobs:
         working-directory: device
         run: UNIXNU_UEFI="$PWD/../uefi-baldur" python3 scripts/sync-uefi-baldur.py
 
+      - name: apply reviewed 24A446 prelink anchors
+        if: inputs.os == '27'
+        working-directory: device
+        run: python3 scripts/apply-prelink-reviewed-anchors.py --unixnu ../UniXNU
+
       - name: stage Adreno 840v2 Turnip Mesa patches
         if: inputs.gpu_backend == 'm2v'
         working-directory: device
@@ -351,6 +367,10 @@ jobs:
           GPU_BACKEND: ${{ inputs.gpu_backend }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
           RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
+          # macos-15 runners top out at Xcode 26.3 (Apple clang 17). UniXNU core
+          # builds append newer warning flags (e.g. -Wno-unnecessary-virtual-specifier)
+          # under -Werror; demote unknown warning options so those flags only warn.
+          CCC_OVERRIDE_OPTIONS: "+-Wno-error=unknown-warning-option"
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             export UNIXNU_LAB_PASSWORD="password"
