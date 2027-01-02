@@ -36,7 +36,7 @@ on:
         # drivers/GopFramebuffer/NativeLegacyDisplay.cpp from 53f49cd (Dec 19).
         # Core main later bumped the submodule to 94af491/c24022f/9c23b508 with
         # failStart() and 4-layer changes that invalidate ~30 patch anchors.
-        default: "8ae737274428"
+        default: "8ae737274428b16cd2f53d6148d3fe5086c14837"
       uefi_repo:
         description: "Mu-Silicium repository for the board UEFI checkout"
         type: string
