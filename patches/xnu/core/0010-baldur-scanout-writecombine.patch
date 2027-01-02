@@ -106,7 +106,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index c61d7c2..029eb36 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2809,6 +2809,16 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+@@ -2809,6 +2809,27 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
  
  		panic_fault_address = fault_addr;
  	} else if (is_alignment_fault(fault_code)) {
@@ -117,7 +117,18 @@ index c61d7c2..029eb36 100644
 +			for (unsigned zi = 0; zi < 8; zi++) {
 +				zline[zi] = 0ULL;
 +			}
-+			set_saved_state_pc(state, kpc + 4ULL);
++			/* set_saved_state_pc() is only declared for DEVELOPMENT/DTRACE
++			 * configs in xnu-12377; the RELEASE fileset reference build
++			 * needs the same PAC-aware PC update unconditionally. */
++			uint64_t nextPc = kpc + 4ULL;
++#if HAS_APPLE_PAC
++			MANIPULATE_SIGNED_THREAD_STATE(state,
++			    "mov	x1, %[pc]		\n"
++			    "str	x1, [x0, %[SS64_PC]]	\n",
++			    [pc] "r"(nextPc));
++#else
++			saved_state64(state)->pc = (unsigned long)nextPc;
++#endif
 +			return;
 +		}
  		if (recover) {
