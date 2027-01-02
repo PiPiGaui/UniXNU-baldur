@@ -82,6 +82,12 @@ archives = [
 [kernel.embedded_components]
 Adreno740 = "build-baldur-a840.py"
 
+# pl21 display binds by live metaclass name and the board selects no HID driver, so
+# the native kernel intentionally has no absolute original adapter branches. Keep the
+# profile policy's missing/stubbed bounds while omitting its legacy branch requirement.
+[kernel.prelink]
+regression_policy = "device:scripts/prelink-regression-24A446.json"
+
 [firmware]
 baseline = "mu_silicium"
 device = "baldur"
@@ -327,6 +333,8 @@ unixnu = "../UniXNU"
 remove = [
   "payload.runtime.appsync",
   "payload.runtime.apple_auth_compat",
+  # The base [kernel.prelink] regression_policy covers the 24A446 iPadOS kernelcache only.
+  "kernel.prelink.regression_policy",
 ]
 
 [os_overrides."macos-27.3-26C5035r".components]

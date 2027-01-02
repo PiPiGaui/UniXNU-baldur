@@ -334,6 +334,11 @@ jobs:
         working-directory: device
         run: UNIXNU_UEFI="$PWD/../uefi-baldur" python3 scripts/sync-uefi-baldur.py
 
+      - name: apply reviewed 24A446 prelink anchors
+        if: inputs.os == '27'
+        working-directory: device
+        run: python3 scripts/apply-prelink-reviewed-anchors.py --unixnu ../UniXNU
+
       - name: stage Adreno 840v2 Turnip Mesa patches
         if: inputs.gpu_backend == 'm2v'
         working-directory: device
