@@ -30,9 +30,13 @@ on:
         options: ["m2v", "native"]
         default: "m2v"
       unixnu_ref:
-        description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
+        description: "UniXNU core ref (pinned to the GopFramebuffer 53f49cd ABI this board's display archive patches)"
         type: string
-        default: ""
+        # R177p's scripts/build-baldur-gop-display.py transforms the pinned
+        # drivers/GopFramebuffer/NativeLegacyDisplay.cpp from 53f49cd (Dec 19).
+        # Core main later bumped the submodule to 94af491/c24022f/9c23b508 with
+        # failStart() and 4-layer changes that invalidate ~30 patch anchors.
+        default: "8ae737274428"
       uefi_repo:
         description: "Mu-Silicium repository for the board UEFI checkout"
         type: string
