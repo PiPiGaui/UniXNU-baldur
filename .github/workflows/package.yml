@@ -222,6 +222,13 @@ jobs:
               ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
             ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+            # llvm-as is the one keg-only LLVM tool the build invokes from PATH on arm64;
+            # expose just that symlink (no clang shadowing) via ~/.local/bin.
+            ln -sf "$LLVM_PREFIX/bin/llvm-as" "$LOCAL_BIN/llvm-as"
+            {
+              echo "$LOCAL_BIN"
+            } >> "$GITHUB_PATH"
+            export PATH="$LOCAL_BIN:$PATH"
           fi
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
